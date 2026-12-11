@@ -50,6 +50,25 @@ pub fn method() -> Method {
     Method::Grab
 }
 
+/// The identifier in tauri.conf.json. tauri-plugin-single-instance's D-Bus name on Linux is this plus ".SingleInstance".
+/// A well-known bus name's elements may hold "-" (a name never starts with a digit or has a "." at an end); the object
+/// path may not, so the plugin turns each "-" into "_" there (`single_instance_path`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const IDENTIFIER: &str = "com.sergiozullo.search-anything";
+
+/// The D-Bus name the single-instance plugin takes (no version on it: its `semver` feature is off).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn single_instance_name() -> String {
+    format!("{IDENTIFIER}.SingleInstance")
+}
+
+/// The object path the plugin serves at: the name with "." as "/" and "-" as "_" (object paths hold letters, digits
+/// and "_" only).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn single_instance_path() -> String {
+    format!("/{}", single_instance_name().replace('.', "/").replace('-', "_"))
+}
+
 /// What a desktop shortcut runs: this program (the AppImage itself, when it runs from one) with `--toggle`.
 pub fn toggle_command() -> String {
     let program = std::env::var_os("APPIMAGE")
@@ -72,12 +91,11 @@ fn quoted(word: &str) -> String {
 #[cfg(target_os = "linux")]
 pub fn hand_over() -> bool {
     // tauri-plugin-single-instance 2.5's object: the app's identifier + ".SingleInstance", and that as a path.
-    const NAME: &str = "com.abdurrahim.DigUp.SingleInstance";
-    const PATH: &str = "/com/abdurrahim/DigUp/SingleInstance";
+    let (name, path) = (single_instance_name(), single_instance_path());
     let Ok(connection) = zbus::blocking::Connection::session() else { return false };
     let args: Vec<String> = std::env::args().collect();
     let folder = std::env::current_dir().map(|folder| folder.display().to_string()).unwrap_or_default();
-    connection.call_method(Some(NAME), PATH, Some("org.SingleInstance.DBus"), "ExecuteCallback", &(args, folder)).is_ok()
+    connection.call_method(Some(name.as_str()), path.as_str(), Some("org.SingleInstance.DBus"), "ExecuteCallback", &(args, folder)).is_ok()
 }
 
 /// GNOME's custom shortcuts (Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts), which its
@@ -88,7 +106,7 @@ pub mod gnome {
 
     const MEDIA_KEYS: &str = "org.gnome.settings-daemon.plugins.media-keys";
     const CUSTOM: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
-    const OURS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/digup/";
+    const OURS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/search-anything/";
 
     /// A GNOME session with its settings daemon's shortcut settings.
     pub fn available() -> bool {
@@ -121,7 +139,7 @@ pub mod gnome {
         if new {
             set("binding", &to_gnome(accelerator)?)?;
         }
-        set("name", "DigUp")?;
+        set("name", "Search Anything")?;
         set("command", command)?;
         if new {
             // Listed last, so GNOME never reads half an entry.
@@ -208,7 +226,7 @@ pub mod kde {
 
     const SERVICE: &str = "org.kde.kglobalaccel";
     /// The component, the action, and their names as System Settings shows them (sent as a slice: `as` on D-Bus).
-    const ACTION: [&str; 4] = ["com.abdurrahim.DigUp", "toggle-panel", "DigUp", "Show or Hide the Search Panel"];
+    const ACTION: [&str; 4] = ["com.sergiozullo.search-anything", "toggle-panel", "Search Anything", "Show or Hide the Search Panel"];
     // KGlobalAccel's flags (kglobalacceld.h), and Qt's modifiers in a key code.
     const SET_PRESENT: u32 = 2;
     const IS_DEFAULT: u32 = 8;
@@ -338,5 +356,35 @@ pub mod kde {
             _ => char::from_u32(key as u32).map(String::from).unwrap_or_else(|| format!("{key:#x}")),
         });
         parts.join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names `hand_over` calls must be the ones the plugin serves, which it derives from the configured identifier.
+    #[test]
+    fn the_single_instance_names_follow_the_configured_identifier() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"], IDENTIFIER);
+        assert_eq!(single_instance_name(), "com.sergiozullo.search-anything.SingleInstance");
+    }
+
+    #[test]
+    fn the_object_path_holds_only_what_d_bus_allows() {
+        let path = single_instance_path();
+        assert_eq!(path, "/com/sergiozullo/search_anything/SingleInstance");
+        assert!(path.split('/').skip(1).all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')));
+    }
+
+    #[test]
+    fn the_bus_name_is_a_valid_well_known_name() {
+        let name = single_instance_name();
+        assert!(name.len() <= 255 && name.split('.').count() >= 2);
+        assert!(name.split('.').all(|part| {
+            !part.is_empty() && !part.starts_with(|c: char| c.is_ascii_digit())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }));
     }
 }

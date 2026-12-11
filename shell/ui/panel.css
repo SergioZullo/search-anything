@@ -344,7 +344,7 @@ html, body {
 .reason svg { width: 16px; height: 16px; fill: none; stroke: var(--ember); stroke-width: 2; stroke-linecap: round; flex: none; }
 .reason-text { margin: 4px 0 0 24px; font-size: 12px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.buttons { display: flex; gap: 8px; margin-top: 12px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 
 .buttons button {
   font: inherit;

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Writes the third-party notices DigUp's Windows and Linux packages carry: the license of every library they ship, from
+"""Writes the third-party notices DigUp's Windows, Linux and Mac packages carry: the license of every library they ship, from
 the libraries' own license files (llama.cpp's and PDFium's from Vendor/, ffmpeg's, dav1d's and zlib's from the small
 ffmpeg scripts/build-ffmpeg.sh makes, Swift's from the toolchain or scripts/licenses), and of every Rust crate the app
 is built from (Cargo's own record of them, normal dependencies only: build tools and macros don't end up in the app).
 
-    scripts/notices.py linux|windows <out.txt>
+    scripts/notices.py linux|windows|mac <out.txt>
 
 Run it from the packaging scripts, after scripts/fetch-vendor.sh, scripts/build-llama.sh and scripts/build-ffmpeg.sh.
 It stops if a license it needs is missing: the packages don't go out without their notices.
@@ -69,16 +69,46 @@ def miniz_license():
     sys.exit("notices: Vendor/miniz/LICENSE is missing (run scripts/fetch-vendor.sh)")
 
 
+def host_triple():
+    """The Rust target of the machine building the Mac app."""
+    return {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}[platform_machine()]
+
+
+def platform_machine():
+    import platform
+    return platform.machine()
+
+
 def rust_crates(platform):
     """The crates in the app's binary for the platform: Cargo's resolve graph from the app, through normal
-    dependencies, without proc-macro crates (they run while compiling)."""
+    dependencies, without proc-macro crates (they run while compiling). On the Mac, from the shell and from the Rust
+    engine (two programs), without this repository's own crates (their license is DigUp's, the first one below)."""
+    if platform == "mac":
+        return mac_crates()
     target = {"linux": "x86_64-unknown-linux-gnu", "windows": "x86_64-pc-windows-msvc"}[platform]
+    return crates_below(ROOT / "shell/src-tauri", target, None)
+
+
+def mac_crates():
+    target = host_triple()
+    found = crates_below(ROOT / "shell/src-tauri", target, None) + \
+        crates_below(ROOT / "rust", target, "search-anything-engine")
+    unique = {(c["name"], c["version"]): c for c in found if c.get("source")}
+    return [unique[key] for key in sorted(unique)]
+
+
+def crates_below(folder, target, package_name):
     metadata = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
-        cwd=ROOT / "shell/src-tauri", check=True, capture_output=True, encoding="utf-8").stdout)
+        cwd=folder, check=True, capture_output=True, encoding="utf-8").stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    root = metadata["resolve"]["root"]
+    if package_name:
+        root = next((i for i, package in packages.items() if package["name"] == package_name), None)
+        if root is None:
+            sys.exit(f"notices: no package {package_name} in {folder}")
+    else:
+        root = metadata["resolve"]["root"]
     seen, stack = set(), [root]
     while stack:
         current = stack.pop()
@@ -96,6 +126,40 @@ def rust_crates(platform):
     return sorted((packages[i] for i in seen), key=lambda package: (package["name"], package["version"]))
 
 
+SPDX = ROOT / "scripts/licenses/spdx"
+
+
+def spdx_text(identifier):
+    """The standard text of an SPDX license, without the source line at the top of its file."""
+    path = SPDX / f"{identifier}.txt"
+    return read(path).split("\n----\n", 1)[1].strip()
+
+
+def standard_text(crate):
+    """(text, what was chosen) for a crate without a license file: the first ID of its license expression that has a
+    text in scripts/licenses/spdx (all of them for an AND). Stops, naming the crate, when there is none."""
+    expression = crate.get("license") or ""
+    name = f"{crate['name']} {crate['version']}"
+    if " AND " in expression:
+        alternatives = [[i.strip(" ()") for i in expression.split(" AND ")]]
+    else:
+        alternatives = [[i.split(" WITH ")[0].strip(" ()")] for i in re.split(r"\s+OR\s+|/", expression)]
+    for ids in alternatives:
+        if all((SPDX / f"{i}.txt").is_file() for i in ids) and ids != [""]:
+            authors = [re.sub(r"\s*<[^>]*>", "", a).strip() for a in crate.get("authors") or []]
+            holder = ", ".join(a for a in authors if a) or f"the authors of {crate['name']}"
+            texts = []
+            for i in ids:
+                text = spdx_text(i)
+                text = re.sub(r"Copyright \(c\) <year> <(owner|copyright holders)>\.?", f"Copyright (c) {holder}", text)
+                texts.append(text if "Copyright" in text else f"Copyright (c) {holder}\n\n{text}")
+            note = f"license text for {' and '.join(ids)}"
+            if len(alternatives) > 1:
+                note += f", chosen from \"{expression}\""
+            return "\n\n".join(texts), note
+    sys.exit(f"notices: no license file for {name} ({expression or 'no license'}), and no text of its license in {SPDX}")
+
+
 def rust_section(platform):
     crates = rust_crates(platform)
     by_text = {}   # a license file's text, its spacing aside → the text and the crates that ship it (printed once)
@@ -110,9 +174,19 @@ def rust_section(platform):
             text = read(path)
             by_text.setdefault(" ".join(text.split()), (text, []))[1].append(label)
     parts = [RULE, f"Rust crates in the app ({len(crates)}), each under its own license", RULE, "",
-             "The app around DigUp's search on Windows and Linux is written in Rust with Tauri (https://tauri.app). "
+             "The app around DigUp's search is written in Rust with Tauri (https://tauri.app). "
              "These are the crates it is built from, with the license files they ship; a text several crates share "
              "is printed once, after their names.", ""]
+    if platform == "mac":
+        # A crate that ships no license file gets the standard text of the license its Cargo.toml declares, from
+        # scripts/licenses/spdx. The notices don't go out when none of its license IDs has a text there.
+        for label, crate in without:
+            text, chosen = standard_text(crate)
+            by_text.setdefault(" ".join(text.split()), (text, []))[1].append(f"{label}: {chosen}")
+        without = []
+        for label, crate in [(l, c) for c in crates if c["name"] == "notify" for l in [f"notify {c['version']}"]]:
+            by_text.setdefault("cc0 standard", (spdx_text("CC0-1.0"), []))[1].append(
+                f"{label} (CC0-1.0, the standard text)")
     for text, labels in sorted(by_text.values(), key=lambda item: item[1][0]):
         parts += ["-" * 80, *labels, "-" * 80, "", text, ""]
     if without:
@@ -126,8 +200,44 @@ def rust_section(platform):
     return "\n".join(parts)
 
 
+def mac_swift_guard():
+    """digup links Apple's frameworks and nothing else; Sparkle (Package.resolved) belongs to the old app, which this
+    build doesn't carry. A new pin stops the build until someone has read its license into the notices."""
+    pins = json.loads(read(ROOT / "Package.resolved"))["pins"]
+    new = [pin["identity"] for pin in pins if pin["identity"] != "sparkle"]
+    if new:
+        sys.exit("notices: Package.resolved has " + ", ".join(new) + ": add its license to the Mac notices")
+
+
+def write_mac(out):
+    mac_swift_guard()
+    llama = VENDOR / "llama.cpp"
+    parts = [
+        "Search Anything for the Mac includes code from these projects, under their own licenses. Thank you.",
+        "",
+        "Search Anything is a fork of DigUp (https://github.com/ARahim3/DigUp), which is MIT licensed; its license is "
+        "the first one below. The model it uses, EmbeddingGemma 2 (https://huggingface.co/google/embeddinggemma-2, "
+        "Google DeepMind), isn't part of this download: the app downloads ggml-org's GGUF conversion of it "
+        "(https://huggingface.co/ggml-org/embeddinggemma-2-GGUF, one pinned revision) from Hugging Face on first launch. "
+        "Both model cards name the Apache 2.0 license (checked at the source on 2026-12-11, at the pinned revision "
+        "and at the current one).",
+        "",
+        "The Swift helper (digup) links Apple's own frameworks and SQLite from macOS, and no other library; the Rust "
+        "engine and the app's window are built from the crates listed last.",
+        "",
+        section("DigUp", need(ROOT / "LICENSE")),
+        section("llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), the embedding runtime, with one small "
+                "change in scripts/llama.cpp-no-logits.patch, linked into both helpers",
+                need(llama / "LICENSE"),
+                *[f"{path.name}:\n\n{read(path)}" for path in sorted((llama / "licenses").glob("*")) if path.is_file()]),
+        rust_section("mac"),
+    ]
+    out.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    print(f"{out}: {out.stat().st_size // 1024} KB")
+
+
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("linux", "windows"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("linux", "windows", "mac"):
         sys.exit(__doc__)
     platform, out = sys.argv[1], Path(sys.argv[2])
     ffmpeg, dav1d = build_ffmpeg_versions()
@@ -135,6 +245,9 @@ def main():
     pdfium = VENDOR / "pdfium"
     ffmpeg_licenses = VENDOR / "ffmpeg/licenses"
     windows = platform == "windows"
+    if platform == "mac":
+        write_mac(out)
+        return
 
     parts = [
         "DigUp for Windows and Linux includes code from these projects, under their own licenses. Thank you.",

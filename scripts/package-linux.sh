@@ -18,13 +18,15 @@ for library in _CFURLSessionInterface curl CoreFoundation _FoundationICU Foundat
   late+=(-Xlinker "-l$library")
 done
 swift build -c release --product digup --static-swift-stdlib --scratch-path .build/static "${late[@]}"
+# The Rust engine, which the app runs beside digup for code and plain text (one owner per file: see ARCHITECTURE.md).
+cargo build --release --manifest-path rust/Cargo.toml -p search-anything-engine --bin search-anything-engine
 
 # What the packages carry beside the shell (shell/src-tauri/helper): the helper finds llama.cpp's backends and ffmpeg
 # in its own folder, and each library finds the others there ($ORIGIN, not the build's folders).
 helper=shell/src-tauri/helper
 rm -rf "$helper"
 mkdir -p "$helper"
-cp .build/static/release/digup Vendor/pdfium/lib/libpdfium.so Vendor/ffmpeg/bin/ffmpeg Vendor/ffmpeg/bin/ffprobe "$helper/"
+cp .build/static/release/digup rust/target/release/search-anything-engine Vendor/pdfium/lib/libpdfium.so Vendor/ffmpeg/bin/ffmpeg Vendor/ffmpeg/bin/ffprobe "$helper/"
 for file in Vendor/llama/lib/*.so*; do
   name=${file##*/}
   if [[ -L $file && $name =~ \.so\.[0-9]+$ ]]; then
@@ -33,7 +35,7 @@ for file in Vendor/llama/lib/*.so*; do
     cp "$file" "$helper/"      # llama.cpp's backends (libggml-cpu-*.so), loaded by path
   fi
 done
-for file in "$helper"/digup "$helper"/*.so*; do
+for file in "$helper"/digup "$helper"/search-anything-engine "$helper"/*.so*; do
   patchelf --set-rpath '$ORIGIN' "$file"
 done
 

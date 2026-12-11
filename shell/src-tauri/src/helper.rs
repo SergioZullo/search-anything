@@ -1,8 +1,10 @@
-//! DigUp's helper processes, which do all the work: `digup search-service` answers the panel (a JSON request per line
+//! The helper processes (DigUp's engine, `digup`, still), which do all the work: `digup search-service` answers the panel (a JSON request per line
 //! in, the reply on a line out with the request's id; lines without an id are events), and `digup index-service` keeps
 //! the index current (commands in, events out) and exits when it's done. Sources/digup has both protocols. Each one's
 //! output is read on a thread of its own, which waits for the process when its output ends, so none is left a zombie.
 
+use crate::engines::Engine;
+use crate::options::Options;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -16,7 +18,70 @@ use tokio::sync::oneshot;
 
 type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
 
-/// How a helper is started.
+/// The one place the helper's command lines are made, for the services (`launch`) and for the runs that wait for the
+/// helper's answer (`command`). Each is told `--index` and the model's folder, always: the helper's own defaults are
+/// DigUp's index and DigUp's models, and this app must never reach them.
+#[derive(Clone)]
+pub struct Helper {
+    program: PathBuf,
+    index: PathBuf,
+    models: PathBuf,
+    /// The model runs on the processor (Settings): `DIGUP_DEVICE=cpu`.
+    processor_only: bool,
+}
+
+impl Helper {
+    /// The Swift helper, `digup`, in the app's own index folder.
+    pub fn new(options: &Options, processor_only: bool) -> Helper {
+        Helper::for_engine(options, Engine::Swift, processor_only)
+    }
+
+    /// An engine's helper. The Rust engine keeps its indexes in `text/` below the app's index folder, so the two never
+    /// share a file; both are always told `--index` and where the model is.
+    pub fn for_engine(options: &Options, engine: Engine, processor_only: bool) -> Helper {
+        let (program, index) = match engine {
+            Engine::Swift => (options.helper.clone(), options.index.clone()),
+            Engine::Rust => (options.engine.clone(), crate::options::text_index(&options.index)),
+        };
+        Helper { program, index, models: options.models.folder.clone(), processor_only }
+    }
+
+    pub fn program(&self) -> &std::path::Path {
+        &self.program
+    }
+
+    /// `args` (the helper's command first) with `--index <folder>` after the command.
+    pub fn arguments(&self, args: Vec<String>) -> Vec<String> {
+        let mut args = args.into_iter();
+        let mut all: Vec<String> = args.next().into_iter().collect();
+        all.extend(["--index".to_string(), self.index.display().to_string()]);
+        all.extend(args);
+        all
+    }
+
+    /// What every helper gets: where the model is, and `DIGUP_DEVICE=cpu` when the person chose the processor.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let mut env = vec![("DIGUP_MODELS".to_string(), self.models.display().to_string())];
+        if self.processor_only {
+            env.push(("DIGUP_DEVICE".to_string(), "cpu".to_string()));
+        }
+        env
+    }
+
+    /// A service or a download, to run in `background` (below the person's own programs for the processor).
+    pub fn launch(&self, args: Vec<String>, log: PathBuf, background: bool) -> Launch {
+        Launch { program: self.program.clone(), args: self.arguments(args), env: self.env(), log: Some(log), background, stamp: String::new() }
+    }
+
+    /// A run that ends with its answer (`estimate`, `speed`), for the caller to start and wait on.
+    pub fn command(&self, args: Vec<String>) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(self.arguments(args)).envs(self.env());
+        command
+    }
+}
+
+/// How a helper is started (made by `Helper::launch`).
 #[derive(Clone)]
 pub struct Launch {
     pub program: PathBuf,
@@ -26,10 +91,29 @@ pub struct Launch {
     pub log: Option<PathBuf>,
     /// Work in the background (indexing, the download): below the person's own programs for the processor.
     pub background: bool,
+    /// What else decides whether a running helper is the one wanted: the contents of the files its arguments name (the
+    /// Rust engine reads its filters and limits from files, so the same arguments can mean different work).
+    pub stamp: String,
 }
 
 impl Launch {
+    /// The same launch under `taskpolicy -c utility` (a Mac): the whole program, the threads llama.cpp makes included,
+    /// runs capped at the utility class (DECISIONS 10). Elsewhere it is returned as it is. `--index` is still among the
+    /// arguments, which `spawn` insists on.
+    pub fn at_utility(self) -> Launch {
+        if !cfg!(target_os = "macos") {
+            return self;
+        }
+        let mut args = vec!["-c".to_string(), "utility".to_string(), self.program.display().to_string()];
+        args.extend(self.args);
+        Launch { program: PathBuf::from("/usr/sbin/taskpolicy"), args, background: false, ..self }
+    }
+
     fn spawn(&self) -> Result<(Child, ChildStdin, ChildStdout), String> {
+        // A launch made some other way would fall back to DigUp's index: it doesn't start.
+        if !self.args.iter().any(|arg| arg == "--index") {
+            return Err("the helper was not told which index to use".to_string());
+        }
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -117,6 +201,9 @@ pub struct SearchService {
     running: Arc<Mutex<Option<Searching>>>,
     next_id: AtomicU64,
     on_event: EventSink,
+    /// What a new process is told first (the Rust searcher forgets its folders when it ends by itself, which is
+    /// normal when idle).
+    on_start: Option<Arc<dyn Fn() -> Vec<Value> + Send + Sync>>,
 }
 
 struct Searching {
@@ -134,7 +221,25 @@ impl SearchService {
             running: Arc::default(),
             next_id: AtomicU64::new(1),
             on_event: Arc::new(on_event),
+            on_start: None,
         }
+    }
+
+    /// Requests sent to every process as it starts, before anything else.
+    pub fn told_on_start(mut self, requests: impl Fn() -> Vec<Value> + Send + Sync + 'static) -> SearchService {
+        self.on_start = Some(Arc::new(requests));
+        self
+    }
+
+    /// Whether a process is running now: whoever only wants to tell it something doesn't start one.
+    pub fn is_running(&self) -> bool {
+        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(searching) = running.as_mut() {
+            if !matches!(searching.child.try_wait(), Ok(None)) {
+                *running = None;
+            }
+        }
+        running.is_some()
     }
 
     /// Sends a request and waits for its reply.
@@ -142,7 +247,7 @@ impl SearchService {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         request["id"] = json!(id);
         let reply = self.send(id, &request)?;
-        let reply = reply.await.map_err(|_| "DigUp's helper stopped".to_string())?;
+        let reply = reply.await.map_err(|_| "the search helper stopped".to_string())?;
         match reply.get("ok") {
             Some(Value::Bool(false)) => Err(reply["error"].as_str().unwrap_or("the helper failed").to_string()),
             _ => Ok(reply),
@@ -157,7 +262,14 @@ impl SearchService {
             }
         }
         if running.is_none() {
-            *running = Some(self.start()?);
+            let mut started = self.start()?;
+            if let Some(requests) = &self.on_start {
+                for mut request in requests() {
+                    request["id"] = json!(self.next_id.fetch_add(1, Ordering::Relaxed));
+                    let _ = writeln!(started.stdin, "{request}").and_then(|_| started.stdin.flush());
+                }
+            }
+            *running = Some(started);
         }
         let searching = running.as_mut().unwrap();
         let (sender, receiver) = oneshot::channel();
@@ -165,7 +277,7 @@ impl SearchService {
         if let Err(error) = writeln!(searching.stdin, "{request}").and_then(|_| searching.stdin.flush()) {
             searching.pending.lock().unwrap().remove(&id);
             *running = None;
-            return Err(format!("DigUp's helper isn't answering: {error}"));
+            return Err(format!("the search helper isn't answering: {error}"));
         }
         Ok(receiver)
     }
@@ -222,6 +334,7 @@ struct Indexing {
     child: Child,
     stdin: ChildStdin,
     args: Vec<String>,
+    stamp: String,
     number: u64,
     /// Asked to sync, and it hasn't started that sync yet: owed if it exits first (it was leaving as it was asked).
     owed: bool,
@@ -235,7 +348,7 @@ impl IndexService {
     pub fn run(&self, launch: &Launch) -> Result<(), String> {
         let mut running = self.running.lock().unwrap();
         if let Some(indexing) = running.as_mut() {
-            if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args {
+            if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args && indexing.stamp == launch.stamp {
                 indexing.owed = true;
                 return writeln!(indexing.stdin, "sync").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
             }
@@ -267,22 +380,35 @@ impl IndexService {
                 }
             }
         });
-        *running = Some(Indexing { child, stdin, args: launch.args.clone(), number, owed: false });
+        *running = Some(Indexing { child, stdin, args: launch.args.clone(), stamp: launch.stamp.clone(), number, owed: false });
         Ok(())
     }
 
-    /// Code search's folders changed: the running helper syncs the code index (`run` would sync the main one), or one
-    /// starts (it syncs both).
-    pub fn sync_code(&self, launch: &Launch) -> Result<(), String> {
-        {
-            let mut running = self.running.lock().unwrap();
-            if let Some(indexing) = running.as_mut() {
-                if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args {
-                    return writeln!(indexing.stdin, "sync code").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
-                }
-            }
+    /// Whether a helper is running with exactly this launch: only then can it be told something (a `changed` list).
+    pub fn is_running_as(&self, launch: &Launch) -> bool {
+        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.as_mut().is_some_and(|indexing| {
+            matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args && indexing.stamp == launch.stamp
+        })
+    }
+
+    /// One command line to the running helper (`changed ["/a"]`, `sync`). It counts as asked to sync, so one that is
+    /// leaving as it is told is started again (`owed`).
+    pub fn tell(&self, line: &str) -> Result<(), String> {
+        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(indexing) = running.as_mut() else { return Err("no helper is running".to_string()) };
+        if !matches!(indexing.child.try_wait(), Ok(None)) {
+            return Err("no helper is running".to_string());
         }
-        self.run(launch)
+        indexing.owed = true;
+        writeln!(indexing.stdin, "{line}").and_then(|_| indexing.stdin.flush()).map_err(|error| error.to_string())
+    }
+
+    /// One command line to the running helper that is not a request to sync (`backfill off`).
+    pub fn command(&self, line: &str) -> Result<(), String> {
+        let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(indexing) = running.as_mut() else { return Err("no helper is running".to_string()) };
+        writeln!(indexing.stdin, "{line}").and_then(|_| indexing.stdin.flush()).map_err(|error| error.to_string())
     }
 
     pub fn stop(&self) {
@@ -407,5 +533,115 @@ mod job {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper(processor_only: bool) -> Helper {
+        Helper {
+            program: "/opt/digup".into(),
+            index: "/data/index".into(),
+            models: "/data/Models".into(),
+            processor_only,
+        }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn every_command_the_helper_is_given_carries_index_after_its_name() {
+        for name in ["search-service", "index-service", "download-model", "estimate", "speed"] {
+            let launch = helper(false).launch(strings(&[name, "--x", "folder"]), "log".into(), true);
+            assert_eq!(launch.args, strings(&[name, "--index", "/data/index", "--x", "folder"]), "{name}");
+            let command = helper(false).command(strings(&[name, "--x"]));
+            let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args, strings(&[name, "--index", "/data/index", "--x"]), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_helper_is_told_where_the_models_are() {
+        let launch = helper(false).launch(strings(&["index-service"]), "log".into(), true);
+        assert_eq!(launch.env, vec![("DIGUP_MODELS".to_string(), "/data/Models".to_string())]);
+        let command = helper(false).command(strings(&["speed"]));
+        let models = command.get_envs().find(|(key, _)| *key == "DIGUP_MODELS").and_then(|(_, value)| value);
+        assert_eq!(models.map(|value| value.to_string_lossy().into_owned()), Some("/data/Models".to_string()));
+    }
+
+    #[test]
+    fn the_processor_choice_reaches_every_helper() {
+        let launch = helper(true).launch(strings(&["search-service"]), "log".into(), false);
+        assert!(launch.env.contains(&("DIGUP_DEVICE".to_string(), "cpu".to_string())));
+    }
+
+    #[test]
+    fn the_rust_engine_has_its_own_program_and_an_index_folder_below_the_apps() {
+        let options = Options::parse(["--index", "/data/index", "--models", "/m", "--helper", "/h/digup", "--engine", "/h/engine"]
+            .map(String::from), crate::places::Os::Mac, &crate::places::Env::default()).unwrap();
+        let rust = Helper::for_engine(&options, Engine::Rust, false);
+        let launch = rust.launch(strings(&["index-service", "--supervise"]), "log".into(), false);
+        assert_eq!(launch.program, PathBuf::from("/h/engine"));
+        assert_eq!(launch.args, strings(&["index-service", "--index", "/data/index/text", "--supervise"]));
+        let swift = Helper::for_engine(&options, Engine::Swift, false).launch(strings(&["index-service"]), "log".into(), false);
+        assert_eq!(swift.program, PathBuf::from("/h/digup"));
+        assert_eq!(swift.args, strings(&["index-service", "--index", "/data/index"]));
+    }
+
+    #[test]
+    fn under_utility_on_a_mac_the_launch_is_taskpolicy_and_still_carries_the_index() {
+        let launch = helper(false).launch(strings(&["index-service", "--x"]), "log".into(), true).at_utility();
+        if cfg!(target_os = "macos") {
+            assert_eq!(launch.program, PathBuf::from("/usr/sbin/taskpolicy"));
+            assert_eq!(launch.args[..4], strings(&["-c", "utility", "/opt/digup", "index-service"])[..]);
+            assert!(launch.args.windows(2).any(|pair| pair == ["--index", "/data/index"]));
+            assert!(!launch.background, "the nice would only add to the utility cap");
+        } else {
+            assert_eq!(launch.program, PathBuf::from("/opt/digup"));
+        }
+    }
+
+    fn stand_in_indexer(stamp: &str) -> Launch {
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), r#"echo '{"event":"started","pid":'$$'}'; while read l; do :; done"#.into(), "x".into(), "--index".into()],
+                 env: Vec::new(), log: None, background: false, stamp: stamp.into() }
+    }
+
+    #[test]
+    fn a_running_indexer_is_restarted_only_when_what_it_reads_changed() {
+        let pids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = pids.clone();
+        let service = IndexService::new(move |event| {
+            if let Some(pid) = event["pid"].as_u64() {
+                seen.lock().unwrap().push(pid);
+            }
+        });
+        let wait = |count: usize| {
+            for _ in 0..100 {
+                if pids.lock().unwrap().len() >= count {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        service.run(&stand_in_indexer("filters one")).unwrap();
+        wait(1);
+        service.run(&stand_in_indexer("filters one")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(pids.lock().unwrap().len(), 1, "the same filters: told to sync, not started again");
+        service.run(&stand_in_indexer("filters two")).unwrap();
+        wait(2);
+        assert_eq!(pids.lock().unwrap().len(), 2, "other filters: a new process");
+        service.stop();
+    }
+
+    #[test]
+    fn a_launch_without_index_does_not_start() {
+        let launch = Launch { program: "/bin/echo".into(), args: strings(&["search-service"]), env: Vec::new(), log: None,
+                              background: false, stamp: String::new() };
+        assert_eq!(launch.spawn().err(), Some("the helper was not told which index to use".to_string()));
     }
 }

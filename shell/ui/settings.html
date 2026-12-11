@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>DigUp Settings</title>
+  <title>Search Anything Settings</title>
   <link rel="stylesheet" href="setup.css">
   <link rel="stylesheet" href="settings.css">
 </head>
@@ -10,6 +10,7 @@
   <nav class="tabs" id="tabs" role="tablist">
     <button role="tab" data-tab="general">General</button>
     <button role="tab" data-tab="folders">Folders</button>
+    <button role="tab" data-tab="filters">Filters</button>
     <button role="tab" data-tab="code">Code</button>
     <button role="tab" data-tab="storage">Storage</button>
   </nav>
@@ -18,14 +19,14 @@
       <label class="option" id="login-option" hidden>
         <input type="checkbox" id="login">
         <span class="text">
-          <span class="name">Open DigUp at login</span>
-          <span class="info">DigUp lives in the tray and keeps your folders indexed.</span>
+          <span class="name">Open Search Anything at login</span>
+          <span class="info">Search Anything lives in the tray and keeps your folders indexed.</span>
         </span>
       </label>
 
       <div class="option" id="tray-click-option" hidden>
         <span class="text">
-          <span class="name">Clicking DigUp's tray icon</span>
+          <span class="name">Clicking Search Anything's tray icon</span>
           <label class="choice"><input type="radio" name="tray-click" value="window"> Opens the window</label>
           <label class="choice"><input type="radio" name="tray-click" value="panel"> Shows the search panel</label>
           <span class="info">Right-click it for the menu.</span>
@@ -37,7 +38,7 @@
         <span class="text">
           <span class="name">Center the search panel</span>
           <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
-            Centered, it opens where it does on a Mac, but DigUp then keeps a transparent window over the whole screen:
+            Centered, it opens where it does on a Mac, but Search Anything then keeps a transparent window over the whole screen:
             about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
             on computers without graphics acceleration.</span>
         </span>
@@ -47,7 +48,7 @@
         <input type="checkbox" id="processor">
         <span class="text">
           <span class="name">Run the model on the processor</span>
-          <span class="info">DigUp uses the graphics card where it measured faster. If searches find nothing or the wrong
+          <span class="info">Search Anything uses the graphics card where it measured faster. If searches find nothing or the wrong
             files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
             indexing on.</span>
         </span>
@@ -60,6 +61,7 @@
       <p class="shortcut-note" id="shortcut-note" hidden></p>
       <code class="command" id="shortcut-command" hidden></code>
 
+      <div id="updates">
       <h3>Updates</h3>
       <label class="option">
         <input type="checkbox" id="update-checks">
@@ -72,6 +74,12 @@
         <button class="link" id="update-version"></button>
         <button id="check-now">Check Now</button>
       </div>
+      </div>
+
+      <h3>Open files with</h3>
+      <div class="card list" id="open-with-rows"></div>
+      <p class="note">Right-click a result and choose Open With… to pick the app for a type of file. Double-click then opens
+        that type in it.</p>
     </section>
 
     <section class="tab" id="folders" role="tabpanel" hidden>
@@ -94,23 +102,135 @@
 
       <h3>Skip these file types</h3>
       <input class="field" id="types" type="text" placeholder="e.g. heic, txt" spellcheck="false" autocomplete="off">
-      <p class="note">DigUp reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
+      <p class="note">Search Anything reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
         certificates and password files are never read, nor are hidden folders.</p>
 
-      <label class="option hours-option">
-        <input type="checkbox" id="hours">
-        <span class="text">
-          <span class="name">Index only at set hours</span>
-          <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
-            they begin. Search works all day.</span>
-          <span class="times" id="times" hidden>From <input type="time" id="hours-start"> to
-            <input type="time" id="hours-end"></span>
-        </span>
-      </label>
+      <div class="group" id="computer-use">
+        <h3>Computer use</h3>
+        <div class="speed-row" role="radiogroup" aria-labelledby="speed-name">
+          <span class="field-name" id="speed-name">Speed</span>
+          <div class="speed-options">
+            <label class="speed-option"><input type="radio" name="share" value="quiet"><span class="seg">Quiet</span>
+              <span class="info">Uses up to 25% of the graphics chip</span></label>
+            <label class="speed-option"><input type="radio" name="share" value="balanced"><span class="seg">Balanced</span>
+              <span class="info">Uses up to 50% of the graphics chip</span></label>
+            <label class="speed-option"><input type="radio" name="share" value="full"><span class="seg">Full</span>
+              <span class="info">Uses up to 100% of the graphics chip</span></label>
+          </div>
+        </div>
+
+        <div class="slider-row">
+          <label class="field-name" for="memory">Memory</label>
+          <input type="range" id="memory" min="0" max="0" step="1">
+          <output id="memory-value" for="memory"></output>
+        </div>
+        <p class="note memory-note">PDFs, pictures, audio and video are read by another part that can use more.</p>
+
+        <div class="number-row">
+          <label class="field-name" for="threads">Processor threads</label>
+          <input class="number" type="number" id="threads" min="1" max="8" step="1" inputmode="numeric" autocomplete="off">
+        </div>
+
+        <div class="option">
+          <input type="checkbox" id="quiet-active">
+          <span class="text">
+            <label class="name" for="quiet-active">Slow down while I'm using the computer</label>
+            <span class="info">While a key or the mouse was used in the last 2 seconds, indexing uses the Quiet speed.</span>
+          </span>
+        </div>
+        <div class="option">
+          <input type="checkbox" id="low-power">
+          <span class="text">
+            <label class="name" for="low-power">Wait in Low Power Mode</label>
+            <span class="info">Indexing waits while the battery saver is on.</span>
+          </span>
+        </div>
+        <div class="option">
+          <input type="checkbox" id="battery">
+          <span class="text">
+            <label class="name" for="battery">Index on battery</label>
+            <span class="times" id="battery-times" hidden><label for="battery-below">Wait below</label>
+              <span class="unit"><input class="number" type="number" id="battery-below" min="0" max="95" step="1" inputmode="numeric" autocomplete="off">%</span></span>
+          </span>
+        </div>
+        <p class="note" id="limits-fit" role="status" hidden></p>
+
+        <label class="option hours-option">
+          <input type="checkbox" id="hours">
+          <span class="text">
+            <span class="name">Index only at set hours</span>
+            <span class="info">Files are read only between these times, and what changed meanwhile is picked up when
+              they begin. Search works all day.</span>
+            <span class="times" id="times" hidden>From <input type="time" id="hours-start"> to
+              <input type="time" id="hours-end"></span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <section class="tab" id="filters" role="tabpanel" hidden>
+      <h3><label for="ignore">Ignore list</label></h3>
+      <textarea class="field code-field" id="ignore" rows="10" spellcheck="false" autocomplete="off" autocorrect="off"
+        autocapitalize="off" wrap="off" aria-describedby="ignore-note"></textarea>
+      <p class="note" id="ignore-note">One rule per line, written like a .gitignore. It applies to every folder you chose and
+        everything inside them.</p>
+      <div class="problems" id="ignore-problems" role="status" aria-live="polite"></div>
+
+      <details class="examples">
+        <summary>Examples</summary>
+        <button class="example" type="button" data-line="node_modules/"><code>node_modules/</code>
+          <span>any folder with this name</span></button>
+        <button class="example" type="button" data-line="*.min.js"><code>*.min.js</code>
+          <span>files by ending</span></button>
+        <button class="example" type="button" data-line="/build/"><code>/build/</code>
+          <span>only at the top of a chosen folder</span></button>
+        <button class="example" type="button" data-line="docs/**/*.pdf"><code>docs/**/*.pdf</code>
+          <span>PDFs anywhere below docs</span></button>
+        <button class="example" type="button" data-line="!keep.log"><code>!keep.log</code>
+          <span>brings one back</span></button>
+      </details>
+
+      <h3>Leave out</h3>
+      <div id="presets"></div>
+
+      <h3>File types in code folders</h3>
+      <div class="types-mode" role="radiogroup" aria-label="File types in code folders">
+        <label class="choice"><input type="radio" name="types-mode" value="all"> All types</label>
+        <label class="choice"><input type="radio" name="types-mode" value="only"> Only these</label>
+      </div>
+      <div id="type-panel" hidden>
+        <div class="chips" id="chips"></div>
+        <p class="problem-line" id="types-empty" hidden>Choose at least one type, or All types.</p>
+        <label class="field-name" for="type-add">Add other types</label>
+        <input class="field" id="type-add" type="text" placeholder="e.g. vb, Dockerfile" spellcheck="false" autocomplete="off">
+      </div>
+
+      <h3>Preview the effect</h3>
+      <div class="preview-row">
+        <button id="preview-run" type="button">Preview the effect</button>
+        <p class="preview-line" id="preview-line" role="status" aria-live="polite"></p>
+        <p class="note preview-note" id="preview-note" hidden></p>
+        <details class="unavailable" id="unavailable" hidden>
+          <summary id="unavailable-summary"></summary>
+          <div class="path-list" id="unavailable-list"></div>
+        </details>
+        <table class="reasons" id="reasons" hidden>
+          <thead><tr><th scope="col">Left out because</th><th scope="col">Files</th></tr></thead>
+          <tbody id="reasons-body"></tbody>
+        </table>
+      </div>
+
+      <div class="savebar">
+        <p class="note saved" id="filters-saved" hidden>Saved. Files that are now left out disappear from search in a moment.</p>
+        <div class="buttons">
+          <button id="filters-revert" type="button" disabled>Revert</button>
+          <button class="primary" id="filters-save" type="button" disabled>Save</button>
+        </div>
+      </div>
     </section>
 
     <section class="tab" id="code" role="tabpanel" hidden>
-      <p class="intro">DigUp can find code by what it does. Type “code:” in the search panel and say what the code does,
+      <p class="intro">Search Anything can find code by what it does. Type “code:” in the search panel and say what the code does,
         or pick Code in the window. Results open in your editor at the line.</p>
       <div class="card status-card" id="code-status" hidden>
         <div class="status-text">
@@ -125,7 +245,7 @@
 
       <h3>Open code in</h3>
       <select class="field" id="code-editor"></select>
-      <p class="note">DigUp reads what git keeps in these folders: source, configuration, a repository's docs and
+      <p class="note">Search Anything reads what git keeps in these folders: source, configuration, a repository's docs and
         notebooks. It leaves out what git ignores, dependencies and build output, data files, keys and password files.
         Code gets an index of its own and shows up only when you search for code.</p>
 
@@ -146,13 +266,15 @@
         <div class="fact"><span>Status</span><span id="model-status"></span></div>
         <div class="fact"><span>Location</span><button class="path-button" id="model-path"></button></div>
       </div>
+      <p class="note" id="model-shared" hidden>This model is shared with DigUp: Search Anything reads DigUp's copy and doesn't
+        download another.</p>
       <h3>Index</h3>
       <div class="card facts">
         <div class="fact"><span>Size on disk</span><span id="index-size"></span></div>
         <div class="fact"><span>Location</span><button class="path-button" id="index-path"></button></div>
       </div>
       <h3>Privacy</h3>
-      <p class="privacy-text">DigUp reads the folders you choose and keeps what it learns in its index, on this
+      <p class="privacy-text">Search Anything reads the folders you choose and keeps what it learns in its index, on this
         computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
         about your files.</p>
       <p class="note"><span id="version"></span> <button class="link inline" id="licenses" hidden>Licenses</button></p>
@@ -161,6 +283,8 @@
     <p class="note problem" id="problem" hidden></p>
   </main>
   <script src="shortcut.js"></script>
+  <script src="filters-core.js"></script>
+  <script src="folders-core.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

@@ -78,6 +78,33 @@ pub fn start(program: &Path, args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How long `start_checked` waits to see whether the program fails at once.
+const CHECK_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// As `start`, but a program that ends within `CHECK_FOR` with a failing exit code is an error: `open -a App file` says "no
+/// such app" or "can't open" that way and nothing else. One still running after that is an app that started.
+pub fn start_checked(program: &Path, args: &[String]) -> std::io::Result<()> {
+    let mut command = outside(program);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn()?;
+    let began = std::time::Instant::now();
+    while began.elapsed() < CHECK_FOR {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("{} ended with {status}", program.display()))) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Opens `path` in its default app. On Linux through `xdg-open` started here (the opener plugin can't be told the
 /// environment); the plugin where that isn't there, and everywhere else.
 pub fn open(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
@@ -87,6 +114,16 @@ pub fn open(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
     }
     use tauri_plugin_opener::OpenerExt;
     app.opener().open_path(path, None::<&str>).map_err(|error| error.to_string())
+}
+
+/// Opens a web or mail address in the person's browser or mail app (the caller has checked it is http, https or mailto).
+pub fn open_url(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if start(Path::new("xdg-open"), &[url.to_string()]).is_ok() {
+        return Ok(());
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
 }
 
 /// Shows `path` in the file manager, selected. On Linux the file manager is asked over D-Bus (it starts through the
@@ -122,6 +159,14 @@ fn show_items(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_fails_at_once_is_an_error_and_one_that_succeeds_or_stays_is_not() {
+        assert!(start_checked(Path::new("/usr/bin/false"), &[]).is_err());
+        assert!(start_checked(Path::new("/usr/bin/true"), &[]).is_ok());
+        assert!(start_checked(Path::new("/nonexistent/program"), &[]).is_err());
+    }
 
     #[test]
     fn the_appimages_entries_come_off_a_list() {

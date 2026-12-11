@@ -1,0 +1,174 @@
+complete: true  why: None  errors: 0  lines: 133
+import System
+import System.Collections.Generic
+import static System.Math
+import Money = Acme.Billing.Money
+#0 namespace Acme.Orders  parent -  lines 6-133  body -
+    qualified: Acme.Orders
+    signature: namespace Acme.Orders
+#1 record Parcel  parent 0  lines 11-11  body -
+    qualified: Acme.Orders.Parcel
+    signature: public record Parcel(string Id, decimal Weight)
+    modifiers: public
+    doc: A parcel on its way.
+         parameter Id: The tracking number.
+         parameter Weight: Kilograms.
+#2 interface IPriced  parent 0  lines 14-18  body 15
+    qualified: Acme.Orders.IPriced
+    signature: public interface IPriced
+    modifiers: public
+    doc: Anything that can be priced.
+#3 method Price  parent 2  lines 17-17  body -
+    qualified: Acme.Orders.IPriced.Price
+    signature: decimal Price()
+    doc: The price in euros, before tax.
+#4 class BaseService  parent 0  lines 21-24  body 22
+    qualified: Acme.Orders.BaseService
+    signature: public abstract class BaseService
+    modifiers: public abstract
+    doc: The base of every service in this file.
+#5 enum OrderState  parent 0  lines 26-32  body 27
+    qualified: Acme.Orders.OrderState
+    signature: public enum OrderState
+    modifiers: public
+#6 enum member Pending  parent 5  lines 29-29  body -
+    qualified: Acme.Orders.OrderState.Pending
+    signature: Pending = 0
+    doc: Waiting for payment.
+#7 enum member Paid  parent 5  lines 30-30  body -
+    qualified: Acme.Orders.OrderState.Paid
+    signature: Paid
+#8 enum member Cancelled  parent 5  lines 31-31  body -
+    qualified: Acme.Orders.OrderState.Cancelled
+    signature: Cancelled
+#9 delegate OrderChanged  parent 0  lines 34-34  body -
+    qualified: Acme.Orders.OrderChanged
+    signature: public delegate void OrderChanged(Order order, OrderState before)
+    modifiers: public
+#10 class OrderService  parent 0  lines 40-121  body 43
+    qualified: Acme.Orders.OrderService
+    signature: public partial class OrderService(ILogger<OrderService> log, int limit) : BaseService, IPriced
+    modifiers: public partial
+    bases: BaseService | IPriced
+    attribute: ApiController
+    attribute: Route("orders")
+    doc: Handles orders: finding, pricing and cancelling them.
+         remarks: Safe to call from several threads. See Order and Price.
+#11 constant MaxLines  parent 10  lines 44-44  body -
+    qualified: Acme.Orders.OrderService.MaxLines
+    signature: public const int MaxLines = 200
+    modifiers: public const
+#12 field Grace  parent 10  lines 45-45  body -
+    qualified: Acme.Orders.OrderService.Grace
+    signature: public static readonly TimeSpan Grace = TimeSpan.FromDays(14)
+    modifiers: public static readonly
+#13 region Events  parent 10  lines 48-53  body -
+    qualified: Acme.Orders.OrderService.Events
+    signature: #region Events
+#14 event Changed  parent 10  lines 51-51  body -
+    qualified: Acme.Orders.OrderService.Changed
+    signature: public event OrderChanged? Changed
+    modifiers: public
+    doc: Raised after an order changes state.
+#15 region Pricing  parent 10  lines 55-80  body -
+    qualified: Acme.Orders.OrderService.Pricing
+    signature: #region Pricing
+#16 method Price  parent 10  lines 57-57  body 57
+    qualified: Acme.Orders.OrderService.Price
+    signature: public decimal Price()
+    modifiers: public
+    doc: inherits documentation
+#17 indexer this  parent 10  lines 59-62  body 60
+    qualified: Acme.Orders.OrderService.this
+    signature: public Order this[int index] { get; }
+    modifiers: public
+#18 operator operator +  parent 10  lines 64-64  body 64
+    qualified: Acme.Orders.OrderService.operator +
+    signature: public static OrderService operator +(OrderService a, OrderService b)
+    modifiers: public static
+#19 operator implicit operator int  parent 10  lines 66-66  body 66
+    qualified: Acme.Orders.OrderService.implicit operator int
+    signature: public static implicit operator int(OrderService s)
+    modifiers: public static
+#20 method Find  parent 10  lines 74-79  body 76
+    qualified: Acme.Orders.OrderService.Find
+    signature: public T? Find<T>(IEnumerable<T> items, Func<T, bool> pred) where T : class
+    modifiers: public
+    attribute: Obsolete("use Find2")
+    doc: Picks the first match.
+         type parameter T: The item type.
+         parameter items: What to look in.
+         parameter pred: The test. Must not be null.
+         returns: The match, or null.
+         throws ArgumentNullException: When pred is missing.
+#21 method CancelAsync  parent 10  lines 85-98  body 88
+    qualified: Acme.Orders.OrderService.CancelAsync
+    signature: public async Task<bool> CancelAsync(int id, CancellationToken ct = default)
+    modifiers: public async
+    attribute: HttpPost("orders/{id}/cancel")
+    attribute: ProducesResponseType(StatusCodes.Status204NoContent)
+    doc: Cancels an order that has not shipped.
+         parameter id: The order's id.
+         returns: True when it was cancelled.
+#22 local function CanCancel  parent 21  lines 89-92  body 90
+    qualified: Acme.Orders.OrderService.CancelAsync.CanCancel
+    signature: bool CanCancel(Order o)
+#23 method Trace  parent 10  lines 102-102  body 102
+    qualified: Acme.Orders.OrderService.Trace
+    signature: public void Trace(string message)
+    modifiers: public
+#24 method Trace  parent 10  lines 104-104  body 104
+    qualified: Acme.Orders.OrderService.Trace
+    signature: public void Trace(string message)
+    modifiers: public
+#25 method IPriced.Price  parent 10  lines 107-107  body 107
+    qualified: Acme.Orders.OrderService.IPriced.Price
+    signature: decimal IPriced.Price()
+#26 constructor OrderService  parent 10  lines 109-109  body 109
+    qualified: Acme.Orders.OrderService.OrderService
+    signature: public OrderService() : this(null!, 0)
+    modifiers: public
+#27 destructor ~OrderService  parent 10  lines 111-111  body 111
+    qualified: Acme.Orders.OrderService.~OrderService
+    signature: ~OrderService()
+#28 property Name  parent 10  lines 113-113  body -
+    qualified: Acme.Orders.OrderService.Name
+    signature: public string Name { get; init; }
+    modifiers: public
+#29 class Order  parent 10  lines 115-120  body 116
+    qualified: Acme.Orders.OrderService.Order
+    signature: public class Order
+    modifiers: public
+#30 property Id  parent 29  lines 117-117  body -
+    qualified: Acme.Orders.OrderService.Order.Id
+    signature: public int Id { get; set; }
+    modifiers: public
+#31 property State  parent 29  lines 118-118  body -
+    qualified: Acme.Orders.OrderService.Order.State
+    signature: public OrderState State { get; set; }
+    modifiers: public
+#32 property Age  parent 29  lines 119-119  body -
+    qualified: Acme.Orders.OrderService.Order.Age
+    signature: public TimeSpan Age { get; set; }
+    modifiers: public
+#33 struct Cents  parent 0  lines 123-128  body 124
+    qualified: Acme.Orders.Cents
+    signature: public readonly struct Cents(long value) : IEquatable<Cents>
+    modifiers: public readonly
+    bases: IEquatable<Cents>
+#34 property Value  parent 33  lines 125-125  body -
+    qualified: Acme.Orders.Cents.Value
+    signature: public long Value { get; }
+    modifiers: public
+#35 method Equals  parent 33  lines 127-127  body 127
+    qualified: Acme.Orders.Cents.Equals
+    signature: public bool Equals(Cents other)
+    modifiers: public
+#36 class Cache  parent 0  lines 130-133  body 131
+    qualified: Acme.Orders.Cache
+    signature: public class Cache<TKey, TValue> where TKey : notnull where TValue : class, new()
+    modifiers: public
+#37 method Get  parent 36  lines 132-132  body 132
+    qualified: Acme.Orders.Cache.Get
+    signature: public TValue Get(TKey key)
+    modifiers: public

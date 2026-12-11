@@ -1,0 +1,1 @@
+Sixteen week marathon training plan. Run three times a week, with one long run on Sunday that grows from ten to thirty two kilometres. Rest on Fridays. Taper during the last two weeks and eat plenty of carbohydrates before race day.

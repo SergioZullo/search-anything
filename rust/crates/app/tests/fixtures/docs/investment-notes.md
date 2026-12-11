@@ -1,0 +1,1 @@
+Notes about long term investing. Low cost index funds beat most active managers over decades. Diversify across countries, rebalance once a year, and never invest money you will need within five years.

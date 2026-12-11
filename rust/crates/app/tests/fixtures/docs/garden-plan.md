@@ -1,0 +1,1 @@
+Vegetable garden plan for spring. Plant peas and spinach in March, tomatoes and peppers after the last frost, and beans in May. Rotate the beds every year and spread compost in autumn to improve the soil.

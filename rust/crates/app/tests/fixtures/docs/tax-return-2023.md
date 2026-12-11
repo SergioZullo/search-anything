@@ -1,0 +1,1 @@
+Notes for the 2023 tax return. Collect the salary statements, the receipts for the home office, and the donation certificates. The deadline for filing is the end of March unless an extension is requested. Keep copies for ten years.

@@ -1,0 +1,1 @@
+Lisbon trip itinerary. Day one: the Alfama district and the castle. Day two: Belem tower and the pastry shop. Day three: a train to Sintra. Book tram tickets in advance and carry comfortable shoes for the hills.

@@ -1,7 +1,9 @@
-// DigUp's setup window: what to search and the shortcut, with the model downloading in the background from the moment
-// it opens (the shell starts that), as the Mac app's onboarding does. Folders show what's in them and how long their
-// first pass takes (`digup estimate`; the times once the helper has timed this computer with the model), and open to
-// their subfolders. Indexing starts as the folders step is left; the last step shows it going (the download, then the
+// Search Anything's setup window: what to search and the shortcut, with the model downloading in the background from the moment
+// it opens (the shell starts that), as the Mac app's onboarding does. The usual folders are listed, none of them checked, and
+// nothing is searched until a folder is checked or added. A folder is looked at (what it holds, and how long its first pass
+// takes: `digup estimate`; the times once the helper has timed this computer with the model) only once it is checked, never
+// before: macOS asks the person's leave the first time a protected folder is read, and it must ask only for what was chosen,
+// when it was chosen. Checked folders open to their subfolders. Indexing starts as the folders step is left; the last step shows it going (the download, then the
 // files, with the time left) until Done opens the window. Choose Folders… later is the folders step alone, with Save.
 // `?code`: the folders step for code search (Settings → Code → Add Folders…, as the Mac app's code folder list): folders
 // with code, each with the time its code takes to read and its index's size, open to their repositories.
@@ -23,6 +25,8 @@ let firstTime = true;
 // it would (Choose Folders… later opens on the folders page, and starts at once).
 let estimatesStarted = false;
 let codeEstimatesStarted = false;
+const asked = new Set();         // key(folder) of folders the helper was asked about (only ever checked ones)
+const access = new Map();        // key(folder) → the shell's look at a folder the helper couldn't read (folders_access)
 let info = { offered: [], chosen: [], skipped: [], hotkey: "", model: { state: "checking" }, state: {}, auto: false };
 const codeMode = new URLSearchParams(location.search).has("code");
 
@@ -110,6 +114,7 @@ function addRow(path) {
 /// this computer has been timed.
 async function estimate(paths) {
   if (!paths.length) return;
+  for (const path of paths) asked.add(key(path));
   estimating += 1;
   renderFolders();
   try {
@@ -118,6 +123,7 @@ async function estimate(paths) {
       estimates.set(key(answer.folder), answer);
       if (answer.readable !== false) calibrated = answer.calibrated !== false;
     }
+    await lookAtRefused(answers.filter((answer) => answer.readable === false).map((answer) => answer.folder));
     for (const path of paths) {
       if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
     }
@@ -126,6 +132,23 @@ async function estimate(paths) {
   }
   estimating -= 1;
   renderFolders();
+}
+
+/// Why the helper couldn't read these folders (checked ones): the system refusing, or the folder gone.
+async function lookAtRefused(folders) {
+  if (!folders.length) return;
+  try {
+    for (const report of await invoke("folders_access", { folders: folders.map(native) })) access.set(key(report.folder), report);
+  } catch {
+    // They show as "Can't read it".
+  }
+}
+
+/// Looks at the folders that are checked and not looked at yet (a click on a checkbox, or the page opening on folders
+/// already chosen). A folder that isn't checked is not opened.
+function lookAtChosen() {
+  const wanted = foldersToLookAt(rows, (row) => selection.isSearched(row), (row) => asked.has(key(row)));
+  if (wanted.length) estimate(wanted);
 }
 
 /// What a folder adds as checked now: all of it but its unchecked subfolders, or just its checked ones.
@@ -177,6 +200,7 @@ function renderFolders() {
                                                     + "the ones that hold your repositories."));
   list.closest("main").scrollTop = scroll;
   renderFooter();
+  if (estimatesStarted) lookAtChosen();
 }
 
 function folderBox(row) {
@@ -204,12 +228,23 @@ function folderBox(row) {
   // Unchecked, a folder shows all it holds (what checking it would take); else what's searched of it.
   const part = mark === "off" ? wholePart(answer) : partOf(row);
   if (answer?.failed) text.append(element("div", "counts", "Couldn't look inside it; it can still be searched."));
-  else if (answer?.readable === false) text.append(element("div", "counts problem", "Can't read it"));
+  else if (answer?.readable === false) {
+    const why = access.get(key(row));
+    text.append(element("div", "counts problem", why?.state === "refused" ? REFUSED_TEXT : "Can't read it"));
+  }
   else if (part && Object.values(part.files).some((count) => count > 0)) text.append(element("div", "counts", countsText(part.files)));
-  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing DigUp searches in it") : native(row)));
+  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing Search Anything searches in it") : native(row)));
   header.append(disclosure, check, text);
   if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
-  else if (!answer) header.append(element("div", "time", "…"));
+  else if (answer?.readable === false && access.get(key(row))?.pane) {
+    const allow = element("button", "allow", "Open Privacy Settings");
+    allow.onclick = (event) => {
+      event.stopPropagation();
+      invoke("open_privacy_settings", { folder: native(row) }).catch(() => {});
+    };
+    header.append(allow);
+  }
+  else if (!answer && asked.has(key(row))) header.append(element("div", "time", "…"));
   header.onclick = (event) => {
     if (event.target.closest("button, input")) return;
     selection.setFolder(row, mark !== "on");
@@ -290,7 +325,7 @@ function countsText(files) {
     part(files.doc, "document", "documents"),
     part(files.audio, "recording", "recordings"),
     part(files.video, "video", "videos"),
-  ].filter(Boolean).join(" · ") || "Nothing DigUp searches in it";
+  ].filter(Boolean).join(" · ") || "Nothing Search Anything searches in it";
 }
 
 /// "360 KB", "12 MB": an index's size, roughly.
@@ -309,25 +344,21 @@ function roughDuration(seconds) {
 
 $("add-folder").addEventListener("click", async () => {
   const picked = (await invoke("pick_folders")).map(canon);
-  const added = [];
   for (const path of picked) {
     // A subfolder of a folder listed opens there, checked; any other folder is listed, checked.
     const listed = rows.find((row) => inside(path, row) && same(parentOf(path), row));
     if (listed) open.add(key(listed));
-    else if (!rows.some((row) => same(row, path))) {
-      addRow(path);
-      added.push(path);
-    }
+    else addRow(path);   // (a folder already listed is just checked)
     selection.setSubfolder(path, true);
   }
-  renderFolders();
-  estimate(added);
+  renderFolders();   // looks at what was just chosen (lookAtChosen)
 });
 
 // MARK: The code step (a first launch that finds folders with code)
 
 const codeChosen = new Set();
 const codeEstimates = new Map();
+const codeAsked = new Set();     // key(folder) of code folders the helper was asked about (only checked ones)
 
 function renderCode() {
   const list = $("code-list");
@@ -338,6 +369,7 @@ function renderCode() {
     const toggle = () => {
       if (on) codeChosen.delete(folder); else codeChosen.add(folder);
       renderCode();
+      estimateCode();   // what was just checked
     };
     const text = element("div", "text");
     text.append(element("div", "name", nameOf(folder)));
@@ -350,7 +382,7 @@ function renderCode() {
                            answer.seconds < 1 ? "under a second" : `about ${roughDuration(answer.seconds)}`);
       if (answer.bytes > 0) time.append(element("small", "", roughBytes(answer.bytes)));
       row.append(time);
-    } else if (!answer) {
+    } else if (!answer && codeAsked.has(key(folder))) {
       row.append(element("div", "time", "…"));
     }
     row.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
@@ -360,9 +392,14 @@ function renderCode() {
   renderFooter();
 }
 
+/// Looks at the code folders that are checked and not looked at yet; one that isn't checked is not opened.
 async function estimateCode() {
+  const wanted = foldersToLookAt(info.codeOffered, (folder) => codeChosen.has(folder), (folder) => codeAsked.has(key(folder)));
+  if (!wanted.length) return;
+  for (const folder of wanted) codeAsked.add(key(folder));
+  if (PAGES[page] === "code") renderCode();
   try {
-    const answers = await invoke("estimate", { folders: info.codeOffered.map(native), code: true });
+    const answers = await invoke("estimate", { folders: wanted.map(native), code: true });
     for (const answer of answers) codeEstimates.set(key(answer.folder), answer);
   } catch {
     // The folders show without their times.
@@ -376,16 +413,13 @@ function render() {
   PAGES.forEach((name, index) => { $(name).hidden = index !== page; });
   $("back").hidden = firstTime ? page === 0 || page === PAGES.length - 1 : false;
   $("back").textContent = firstTime ? "Back" : "Cancel";
-  $("next").textContent = !firstTime ? "Save" : page === PAGES.length - 1 ? "Done"
-    : PAGES[page] === "folders" && selection.chosen.length ? "Start indexing" : "Continue";
-  $("next").disabled = page === 1 && !selection.folders().length;
   $("model").hidden = codeMode || page === 0 || page === PAGES.length - 1;
   renderFooter();
   if (PAGES[page] === "ready") renderProgress();
   if (PAGES[page] === "code") renderCode();
   if (PAGES[page] === "folders" && !estimatesStarted) {
     estimatesStarted = true;
-    estimate([...rows]);
+    renderFolders();   // lists the folders, and looks at those already chosen (none, on a first launch)
   }
   if (PAGES[page] === "code" && !codeEstimatesStarted) {
     codeEstimatesStarted = true;
@@ -394,10 +428,14 @@ function render() {
 }
 
 function renderFooter() {
-  $("next").disabled = page === 1 && !selection.folders().length;
+  // The button follows the choice: it waits for a folder, and says "Start indexing" once there is one.
+  const step = foldersStep({ firstTime, searched: selection.folders().length, last: page === PAGES.length - 1 });
+  const onFolders = PAGES[page] === "folders";
+  $("next").disabled = onFolders && step.disabled;
+  $("next").textContent = !firstTime || onFolders || page === PAGES.length - 1 ? step.label : "Continue";
   let summary = "";
   if (PAGES[page] === "folders") {
-    if (!selection.folders().length) summary = "Choose at least one folder";
+    if (!selection.folders().length) summary = HINT_NO_FOLDER;
     else if (estimating > 0 || rows.some((row) => selection.isSearched(row) && !estimates.has(key(row)))) summary = "Looking at your folders…";
     // Turning code search on: what reading the code takes, and its index.
     else if (codeMode && !info.chosen.length) {
@@ -407,7 +445,7 @@ function renderFooter() {
     // Later (Choose Folders…) the folders searched already aren't read again: no first pass to tell.
     else if (!firstTime) summary = "";
     else if (calibrated) summary = `First pass: about ${roughDuration(selectionPart().seconds)}`;
-    else summary = "Times show once DigUp has timed this computer";
+    else summary = "Times show once Search Anything has timed this computer";
   }
   if (PAGES[page] === "code") {
     const chosen = [...codeChosen].map((folder) => codeEstimates.get(key(folder))).filter(Boolean);
@@ -476,6 +514,7 @@ $("back").addEventListener("click", () => {
 /// Debug runs (--debug-setup): every offered folder, every page, then Done.
 async function clickThrough() {
   while (page < PAGES.length - 1) {
+    if ($("next").disabled && PAGES[page] === "folders") return;   // nothing chosen (--roots gave none): it waits for a person
     $("next").click();
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
@@ -501,7 +540,7 @@ function renderProgress() {
     fraction = model.total ? model.bytes / model.total : 0;
     const rate = downloadRate();
     time = `${Math.floor(fraction * 100)}%` + (rate > 0 && model.total ? ` · about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
-    note = "865 MB, once. DigUp starts reading your files when it's in; until then, search finds files by name.";
+    note = "865 MB, once. Search Anything starts reading your files when it's in; until then, search finds files by name.";
     if (model.problem) note = `${model.problem}; trying again.`;
   } else if (model.state === "waiting") {
     label = "Waiting for the network to download the model";
@@ -512,14 +551,14 @@ function renderProgress() {
   } else if (state.measuring) {
     label = "Checking this computer's speed";
     busy = true;
-    note = "DigUp times its model on this computer once, to tell how long indexing takes here.";
+    note = "Search Anything times its model on this computer once, to tell how long indexing takes here.";
   } else if (state.activity === "indexing" && state.indexing) {
     const { done: count, total } = state.indexing;
     label = "Reading your files";
     fraction = total ? count / total : 0;
     const seconds = timeLeft();
     time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
-    note = "You can search right away: results fill in as DigUp reads your files, newest first.";
+    note = "You can search right away: results fill in as Search Anything reads your files, newest first.";
   } else if (state.activity === "finishing" && progress.rest) {
     const { done: count, total, files } = progress.rest;
     label = `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`;
@@ -627,7 +666,7 @@ function showModel(model) {
 
 // This computer was timed: the folders' times are its own now.
 tauri.event.listen("speed", () => {
-  if (rows.length && estimatesStarted) estimate([...rows]);
+  if (rows.length && estimatesStarted) estimate(rows.filter((row) => asked.has(key(row))));
 });
 
 // MARK: The shortcut
@@ -643,9 +682,9 @@ function showKeys(hotkey) {
 /// desktops).
 function showShortcut(shortcut) {
   const notes = {
-    gnome: "DigUp adds it to GNOME's keyboard shortcuts. To change it later: Settings → Keyboard → View and Customize " +
+    gnome: "Search Anything adds it to GNOME's keyboard shortcuts. To change it later: Settings → Keyboard → View and Customize " +
       "Shortcuts → Custom Shortcuts.",
-    kde: "DigUp adds it to KDE's shortcuts. To change it later: System Settings → Shortcuts → DigUp.",
+    kde: "Search Anything adds it to KDE's shortcuts. To change it later: System Settings → Shortcuts → Search Anything.",
     by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in " +
       "its keyboard settings that runs:",
   };
@@ -657,7 +696,7 @@ function showShortcut(shortcut) {
   $("change-shortcut").hidden = shortcut?.method !== "grab";
 }
 
-// Where DigUp grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
+// Where Search Anything grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
 $("change-shortcut").addEventListener("click", () => {
   $("change-shortcut").hidden = true;
   $("recording").hidden = false;
@@ -681,22 +720,19 @@ async function start() {
   firstTime = !info.setUp;
   if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
   if (codeMode) {
-    $("folders").querySelector("h2").textContent = "Which code should DigUp search?";
+    $("folders").querySelector("h2").textContent = "Which code should be searched?";
     $("folders-subtitle").textContent = "Pick the folders with your code, and open one to leave out some of its "
-      + "repositories. DigUp reads what git keeps (not dependencies or build output) into an index of its own, so "
+      + "repositories. Search Anything reads what git keeps (not dependencies or build output) into an index of its own, so "
       + "code shows up only when you search for code.";
   }
   progress.state = info.state || {};
-  // The usual folders, then any chosen before (a chosen subfolder of a folder listed shows inside it). On a first
-  // launch they start checked, all but Downloads (much of what lands there is passing through).
+  // The usual folders are listed as suggestions, then any chosen before (a chosen subfolder of a folder listed shows inside
+  // it). Only what was chosen before is checked: on a first launch nothing is, and nothing is searched (or opened to count)
+  // until the person checks a folder or adds one. A dev run's `--roots` are the folders chosen.
   for (const path of info.offered) addRow(path);
   for (const path of info.chosen) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
-  if (firstTime && !info.chosen.length) {
-    selection.chosen = info.offered.filter((path) => info.auto || !/[\\/]Downloads$/i.test(path)).map(canon);
-  } else {
-    selection.chosen = info.chosen.map(canon);
-    selection.skipped = (info.skipped || []).map(canon);
-  }
+  selection.chosen = info.chosen.map(canon);
+  selection.skipped = (info.skipped || []).map(canon);
   // A folder with some of its subfolders chosen or skipped starts open, so it shows which.
   for (const row of rows) {
     if ([...selection.chosen, ...selection.skipped].some((path) => same(parentOf(path), row))) open.add(key(row));
@@ -708,8 +744,8 @@ async function start() {
     showShortcut(info.shortcut);
   }
   if (!firstTime) page = 1;   // Choose Folders…: the folders, with Save
-  const asked = PAGES.indexOf(new URLSearchParams(location.search).get("page"));   // dev snapshots: ?page=folders
-  if (asked >= 0) page = asked;
+  const wanted = PAGES.indexOf(new URLSearchParams(location.search).get("page"));   // dev snapshots: ?page=folders
+  if (wanted >= 0) page = wanted;
   render();
   // The time left changes between events.
   setInterval(() => { if (PAGES[page] === "ready") renderProgress(); }, 1000);

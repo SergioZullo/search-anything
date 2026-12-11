@@ -1,0 +1,22 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Characters the way Swift counts them (extended grapheme clusters).
+unicode-segmentation = "1"
+# NFKC for `SearchText.normalized`, NFD for comparing by canonical equivalence.
+unicode-normalization = "0.1"
+# A notebook is JSON; Swift reads it with JSONSerialization.
+serde_json = "1"
+serde = "1"
+
+[dev-dependencies]
+# The parity example opens an index the Swift engine built, read-only.
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[lints]
+workspace = true

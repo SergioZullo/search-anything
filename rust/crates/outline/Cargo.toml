@@ -1,0 +1,23 @@
+[package]
+name = "outline"
+description = "What a code file is made of: its types, members, base types, attributes and doc comments, with their lines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tree-sitter = "0.26"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+# Checks that an outline written out reads back equal (it is stored by content hash).
+serde_json = "1"

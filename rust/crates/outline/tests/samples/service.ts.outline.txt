@@ -1,0 +1,92 @@
+complete: true  why: None  errors: 0  lines: 66
+import @angular/core
+import ./order
+import ./util
+import fs
+import ./more
+#0 function add  parent -  lines 8-10  body 8
+    qualified: add
+    signature: function add(a: number, b: number): number
+    modifiers: export
+    doc: Adds two numbers.
+#1 class OrderService  parent -  lines 13-35  body 14
+    qualified: OrderService
+    signature: class OrderService<T extends Order> extends BaseService<T> implements IPriced, Disposable
+    modifiers: export
+    bases: BaseService<T> | IPriced | Disposable
+    attribute: Injectable()
+    doc: Orders are cached for a minute.
+#2 property label  parent 1  lines 15-15  body -
+    qualified: OrderService.label
+    signature: label: string
+    attribute: Input()
+#3 constructor constructor  parent 1  lines 18-20  body 18
+    qualified: OrderService.constructor
+    signature: constructor(private readonly repo: Repo)
+#4 method cancel  parent 1  lines 23-26  body 24
+    qualified: OrderService.cancel
+    signature: async cancel(id: number): Promise<void>
+    modifiers: async
+    attribute: Post("orders/:id/cancel")
+    doc: Cancels an order.
+#5 property size  parent 1  lines 28-30  body 28
+    qualified: OrderService.size
+    signature: get size(): number
+    modifiers: get
+#6 method handler  parent 1  lines 32-34  body 32
+    qualified: OrderService.handler
+    signature: handler = (event: Event) =>
+#7 interface IPriced  parent -  lines 37-40  body 37
+    qualified: IPriced
+    signature: interface IPriced extends Base
+    modifiers: export
+    bases: Base
+#8 method price  parent 7  lines 38-38  body -
+    qualified: IPriced.price
+    signature: price(): number
+#9 property label  parent 7  lines 39-39  body -
+    qualified: IPriced.label
+    signature: label: string
+#10 type alias OrderId  parent -  lines 42-42  body -
+    qualified: OrderId
+    signature: type OrderId = string | number
+    modifiers: export
+#11 enum State  parent -  lines 44-47  body 44
+    qualified: State
+    signature: enum State
+    modifiers: export
+#12 enum member Pending  parent 11  lines 45-45  body -
+    qualified: State.Pending
+    signature: Pending
+#13 enum member Paid  parent 11  lines 46-46  body -
+    qualified: State.Paid
+    signature: Paid = 2
+#14 function handler  parent -  lines 49-51  body 49
+    qualified: handler
+    signature: const handler = async (req: Request) =>
+    modifiers: export
+#15 constant config  parent -  lines 53-53  body 53
+    qualified: config
+    signature: const config
+    modifiers: export
+#16 class default  parent -  lines 56-58  body 56
+    qualified: default
+    signature: class
+    modifiers: export default
+#17 method run  parent 16  lines 57-57  body 57
+    qualified: default.run
+    signature: run()
+#18 namespace legacy  parent -  lines 60-62  body 60
+    qualified: legacy
+    signature: module "legacy"
+#19 function old  parent 18  lines 61-61  body -
+    qualified: legacy.old
+    signature: function old(): void
+    modifiers: export
+#20 namespace Tools  parent -  lines 64-66  body 64
+    qualified: Tools
+    signature: namespace Tools
+#21 class Hammer  parent 20  lines 65-65  body 65
+    qualified: Tools.Hammer
+    signature: class Hammer
+    modifiers: export

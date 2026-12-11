@@ -1,0 +1,1599 @@
+{
+ "about": "Recorded from the original (Swift) digup index-service and search-service on 30 documents (tests/fixtures/docs) and a small code folder; paths replaced by <DOCS>, <CODE>, <REPO>; times by 0.",
+ "index_service": [
+  {
+   "checked": 0,
+   "code": false,
+   "event": "scanning"
+  },
+  {
+   "checked": 0,
+   "code": false,
+   "event": "scanning",
+   "root": "<DOCS>"
+  },
+  {
+   "checked": 30,
+   "code": false,
+   "event": "scanning"
+  },
+  {
+   "added": 30,
+   "changed": 0,
+   "code": false,
+   "code_files": 0,
+   "code_pending": 0,
+   "code_searchable": 0,
+   "code_vectors": 0,
+   "event": "sync",
+   "files": 30,
+   "left_out": {},
+   "moved": 0,
+   "ms": 0,
+   "new": 30,
+   "pending": 30,
+   "removed": 0,
+   "searchable": 0,
+   "started": 0.0,
+   "unchanged": 0,
+   "unfinished": 0,
+   "vectors": 0
+  },
+  {
+   "checked": 0,
+   "code": true,
+   "event": "scanning"
+  },
+  {
+   "checked": 0,
+   "code": true,
+   "event": "scanning",
+   "root": "<CODE>"
+  },
+  {
+   "checked": 39,
+   "code": true,
+   "event": "scanning",
+   "root": "<CODE>"
+  },
+  {
+   "checked": 74,
+   "code": true,
+   "event": "scanning"
+  },
+  {
+   "added": 37,
+   "changed": 0,
+   "code": true,
+   "code_files": 37,
+   "code_pending": 37,
+   "code_searchable": 0,
+   "code_vectors": 0,
+   "event": "sync",
+   "files": 30,
+   "left_out": {
+    "<REPO>/.dev/engine/rec-src": {
+     "data file": 2,
+     "folders developer folder": 1,
+     "folders vendored or built code": 4,
+     "ignored by git": 2,
+     "key or password file": 2
+    }
+   },
+   "moved": 0,
+   "ms": 0,
+   "new": 37,
+   "pending": 30,
+   "removed": 0,
+   "searchable": 0,
+   "started": 0.0,
+   "unchanged": 0,
+   "unfinished": 0,
+   "vectors": 0
+  },
+  {
+   "code": false,
+   "done": 1,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/sourdough-pizza.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 2,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/cat-health.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 3,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/moving-boxes.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 4,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/language-exchange.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 5,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/solar-panels.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 6,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/recycling-rules.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 7,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/medical-appointments.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 8,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/guitar-chords.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 9,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/kids-birthday.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 10,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/coffee-brewing.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 11,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/job-interview-prep.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 12,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/bike-repair.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 13,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/investment-notes.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 14,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/photography-basics.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 15,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/wedding-checklist.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 16,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/sleep-hygiene.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 17,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/python-virtualenv.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 18,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/chess-openings.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 19,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/vacation-lisbon.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 20,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/meeting-notes-budget.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 21,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/wifi-setup.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 22,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/book-notes-sapiens.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 23,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/car-maintenance.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 24,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/garden-plan.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 25,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/spanish-vocabulary.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 26,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/marathon-training.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 27,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/lease-agreement.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 28,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/tax-return-2023.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 29,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/tomato-soup.txt",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "done": 30,
+   "event": "file",
+   "kind": "doc",
+   "new": true,
+   "note": "1 chunks",
+   "path": "<DOCS>/sourdough-starter.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 30
+  },
+  {
+   "code": false,
+   "event": "summary",
+   "ms": 0,
+   "new": true,
+   "states": {
+    "done": 30
+   }
+  },
+  {
+   "code": true,
+   "done": 1,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 3 cells",
+   "path": "<CODE>/ml-experiments/notebooks/finetune_lora.ipynb",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 2,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 6 cells",
+   "path": "<CODE>/ml-experiments/notebooks/explore.ipynb",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 3,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 20 lines",
+   "path": "<CODE>/ml-experiments/data/clean.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 4,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 20 lines",
+   "path": "<CODE>/ml-experiments/eval/metrics.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 5,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "3 stretches, 74 lines",
+   "path": "<CODE>/ml-experiments/train.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 6,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 4 lines",
+   "path": "<CODE>/ml-experiments/README.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 7,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "made by a program (\u201cDO NOT EDIT\u201d)",
+   "path": "<CODE>/ml-experiments/proto/model_pb2.py",
+   "seconds": 0.0,
+   "state": "skipped",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 8,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 26 lines",
+   "path": "<CODE>/billing-service/billing/webhooks.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 9,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 26 lines",
+   "path": "<CODE>/billing-service/billing/invoices.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 10,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "2 stretches, 63 lines",
+   "path": "<CODE>/billing-service/billing/retry.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 11,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 17 lines",
+   "path": "<CODE>/billing-service/billing/money.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 12,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 4 lines",
+   "path": "<CODE>/billing-service/billing/__init__.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 13,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "2 stretches, 57 lines",
+   "path": "<CODE>/billing-service/billing/gateway.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 14,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 31 lines",
+   "path": "<CODE>/billing-service/README.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 15,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "holds a private key",
+   "path": "<CODE>/billing-service/tests/fixtures.py",
+   "seconds": 0.0,
+   "state": "skipped",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 16,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 16 lines",
+   "path": "<CODE>/billing-service/tests/test_retry.py",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 17,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 6 lines",
+   "path": "<CODE>/billing-service/deploy/fly.toml",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 18,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 8 lines",
+   "path": "<CODE>/billing-service/Makefile",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 19,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 11 lines",
+   "path": "<CODE>/billing-service/config/settings.yaml",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 20,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "2 stretches, 48 lines",
+   "path": "<CODE>/todo-web/src/api/auth.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 21,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 11 lines",
+   "path": "<CODE>/todo-web/src/hooks/useDebounce.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 22,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 23 lines",
+   "path": "<CODE>/todo-web/src/hooks/useFetch.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 23,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 35 lines",
+   "path": "<CODE>/todo-web/src/components/TodoList.tsx",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 24,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 20 lines",
+   "path": "<CODE>/todo-web/src/utils/relativeTime.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 25,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 16 lines",
+   "path": "<CODE>/todo-web/src/server/upload.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 26,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 18 lines",
+   "path": "<CODE>/todo-web/src/server/rateLimit.ts",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 27,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "minified (13105 characters a line)",
+   "path": "<CODE>/todo-web/src/legacy/analytics.js",
+   "seconds": 0.0,
+   "state": "skipped",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 28,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 6 lines",
+   "path": "<CODE>/todo-web/README.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 29,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 25 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/ExifDate.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 30,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 24 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/Renamer.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 31,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 33 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/FolderWatcher.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 32,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 17 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/PlaceNames.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 33,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 27 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/Thumbnailer.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 34,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "2 stretches, 48 lines",
+   "path": "<CODE>/photo-organizer/Sources/PhotoOrganizer/DuplicateFinder.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 35,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 11 lines",
+   "path": "<CODE>/photo-organizer/Package.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 36,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 9 lines",
+   "path": "<CODE>/photo-organizer/README.md",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "done": 37,
+   "event": "file",
+   "kind": "code",
+   "new": true,
+   "note": "1 stretches, 10 lines",
+   "path": "<CODE>/photo-organizer/Tests/PhotoOrganizerTests/RenamerTests.swift",
+   "seconds": 0.0,
+   "state": "done",
+   "total": 37
+  },
+  {
+   "code": true,
+   "event": "summary",
+   "ms": 0,
+   "new": true,
+   "states": {
+    "done": 34,
+    "skipped": 3
+   }
+  },
+  {
+   "code_files": 37,
+   "code_pending": 0,
+   "code_searchable": 34,
+   "code_vectors": 40,
+   "event": "idle",
+   "files": 30,
+   "pending": 0,
+   "searchable": 30,
+   "unfinished": 0,
+   "vectors": 30
+  },
+  {
+   "event": "exit"
+  },
+  {
+   "checked": 0,
+   "code": false,
+   "event": "scanning"
+  },
+  {
+   "checked": 0,
+   "code": false,
+   "event": "scanning",
+   "root": "<DOCS>"
+  },
+  {
+   "checked": 30,
+   "code": false,
+   "event": "scanning"
+  },
+  {
+   "added": 0,
+   "changed": 0,
+   "code": false,
+   "code_files": 37,
+   "code_pending": 0,
+   "code_searchable": 34,
+   "code_vectors": 40,
+   "event": "sync",
+   "files": 30,
+   "left_out": {},
+   "moved": 0,
+   "ms": 0,
+   "new": 0,
+   "pending": 0,
+   "removed": 0,
+   "searchable": 30,
+   "started": 0.0,
+   "unchanged": 30,
+   "unfinished": 0,
+   "vectors": 30
+  },
+  {
+   "checked": 0,
+   "code": true,
+   "event": "scanning"
+  },
+  {
+   "checked": 0,
+   "code": true,
+   "event": "scanning",
+   "root": "<CODE>"
+  },
+  {
+   "checked": 39,
+   "code": true,
+   "event": "scanning",
+   "root": "<CODE>"
+  },
+  {
+   "checked": 74,
+   "code": true,
+   "event": "scanning"
+  },
+  {
+   "added": 0,
+   "changed": 0,
+   "code": true,
+   "code_files": 37,
+   "code_pending": 0,
+   "code_searchable": 34,
+   "code_vectors": 40,
+   "event": "sync",
+   "files": 30,
+   "left_out": {
+    "<REPO>/.dev/engine/rec-src": {
+     "data file": 2,
+     "folders developer folder": 1,
+     "folders vendored or built code": 4,
+     "ignored by git": 2,
+     "key or password file": 2
+    }
+   },
+   "moved": 0,
+   "ms": 0,
+   "new": 0,
+   "pending": 0,
+   "removed": 0,
+   "searchable": 30,
+   "started": 0.0,
+   "unchanged": 37,
+   "unfinished": 0,
+   "vectors": 30
+  },
+  {
+   "code_files": 37,
+   "code_pending": 0,
+   "code_searchable": 34,
+   "code_vectors": 40,
+   "event": "idle",
+   "files": 30,
+   "pending": 0,
+   "searchable": 30,
+   "unfinished": 0,
+   "vectors": 30
+  },
+  {
+   "event": "exit"
+  }
+ ],
+ "search_service": [
+  {
+   "event": "ready",
+   "index": "<REPO>/.dev/engine/rec"
+  },
+  {
+   "reply": {
+    "id": 1,
+    "ok": true
+   },
+   "request": {
+    "code_roots": [
+     "<REPO>/.dev/engine/rec-src"
+    ],
+    "id": 1,
+    "op": "folders",
+    "roots": [
+     "<REPO>/.dev/engine/docs"
+    ]
+   }
+  },
+  {
+   "reply": {
+    "code_vectors": 0,
+    "encoder": "stopped",
+    "files": 30,
+    "id": 2,
+    "index": "<REPO>/.dev/engine/rec/index.sqlite",
+    "pending": 0,
+    "searchable": 30,
+    "unfinished": 0,
+    "vectors": 0
+   },
+   "request": {
+    "id": 2,
+    "op": "status"
+   }
+  },
+  {
+   "event": "encoder",
+   "seconds": 0.0,
+   "source": "google/embeddinggemma-2@bfcd298 llama.cpp-vectors1 text-q8_0+mmproj-q8_0",
+   "state": "ready"
+  },
+  {
+   "reply": {
+    "encoder": "ready",
+    "id": 3,
+    "ok": true,
+    "vectors": 30
+   },
+   "request": {
+    "id": 3,
+    "op": "prewarm"
+   }
+  },
+  {
+   "reply": {
+    "code_vectors": 0,
+    "id": 4,
+    "ok": true,
+    "vectors": 30
+   },
+   "request": {
+    "id": 4,
+    "op": "reload"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "cosine": 0.7754570245742798,
+      "excerpt": "def retry_with_backoff(attempts=5, base_delay=0.5, max_delay=30.0, retry_on=(ConnectionError, TimeoutError)):",
+      "info": {
+       "lines": "63",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 1,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 33,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/retry.py",
+      "score": 3.5885358203050797,
+      "segment": "lines",
+      "segment_id": 48,
+      "size": 2193,
+      "z": 2.5885358203050797
+     },
+     {
+      "cosine": 0.7623816728591919,
+      "excerpt": "def test_circuit_opens_after_threshold():",
+      "info": {
+       "lines": "16",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 2,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 16,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/tests/test_retry.py",
+      "score": 3.257100612590316,
+      "segment": "lines",
+      "segment_id": 55,
+      "size": 398,
+      "z": 2.257100612590316
+     },
+     {
+      "cosine": 0.7380735874176025,
+      "excerpt": "\u2026recent.length >= limit) { response.set(\"\u00abRetry\u00bb-After\", String(Math.ceil((recent[0\u2026",
+      "focus": 11,
+      "info": {
+       "lines": "18",
+       "repo": "<CODE>/todo-web"
+      },
+      "keyword_rank": 4,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 18,
+      "modified": 0.0,
+      "path": "<CODE>/todo-web/src/server/rateLimit.ts",
+      "score": 2.640937045977818,
+      "segment": "lines",
+      "segment_id": 66,
+      "size": 761,
+      "z": 1.6409370459778183
+     },
+     {
+      "cosine": 0.7100352644920349,
+      "excerpt": "from .gateway import PaymentDeclined, StripeGateway from .\u00abretry\u00bb import CircuitBreaker, \u00abretry\u00bb_with_backoff\u2026",
+      "focus": 2,
+      "info": {
+       "lines": "4",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 3,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 4,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/__init__.py",
+      "score": 1.9302190794327276,
+      "segment": "lines",
+      "segment_id": 51,
+      "size": 194,
+      "z": 0.9302190794327275
+     }
+    ],
+    "id": 5,
+    "meaning": true,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 4
+   },
+   "request": {
+    "code": true,
+    "id": 5,
+    "limit": 5,
+    "op": "search",
+    "q": "retry"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "cosine": 0.7883552312850952,
+      "excerpt": "\u2026\u00abfailing\u00bb.\"\"\" import functools import random import time def \u00abretry\u00bb_with_\u00abbackoff\u00bb(attempts\u2026",
+      "focus": 8,
+      "info": {
+       "lines": "63",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 2,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 33,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/retry.py",
+      "score": 3.243475618149541,
+      "segment": "lines",
+      "segment_id": 48,
+      "size": 2193,
+      "z": 2.593956565311212
+     },
+     {
+      "cosine": 0.7412691712379456,
+      "excerpt": "from .gateway import PaymentDeclined, StripeGateway from .\u00abretry\u00bb import CircuitBreaker, \u00abretry\u00bb_with_\u00abbackoff\u00bb\u2026",
+      "focus": 2,
+      "info": {
+       "lines": "4",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 1,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 4,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/__init__.py",
+      "score": 2.1287810633091846,
+      "segment": "lines",
+      "segment_id": 51,
+      "size": 194,
+      "z": 1.7752276727159109
+     }
+    ],
+    "id": 6,
+    "meaning": true,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 2
+   },
+   "request": {
+    "code": true,
+    "id": 6,
+    "limit": 5,
+    "op": "search",
+    "q": "retry failed payments with backoff"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "cosine": 0.8234035968780518,
+      "excerpt": "\u00abHow\u00bb to \u00abkeep\u00bb a sourdough \u00abstarter\u00bb \u00abalive\u00bb. Feed it flour and water\u2026",
+      "info": {
+       "chars": "281",
+       "chunks": "1"
+      },
+      "keyword_rank": 1,
+      "kind": "doc",
+      "loc": 1,
+      "modified": 0.0,
+      "path": "<DOCS>/sourdough-starter.md",
+      "score": 5.1236324482683395,
+      "segment": "chunk",
+      "segment_id": 60,
+      "size": 281,
+      "z": 4.034970340364705
+     },
+     {
+      "cosine": 0.7216587066650391,
+      "excerpt": "Pizza with a long fermented dough. Mix flour, water, salt and a little yeast, rest in the fridge for forty eight hours, stretch by hand and bake at the highest oven temperature on a stone.",
+      "info": {
+       "chars": "189",
+       "chunks": "1"
+      },
+      "kind": "doc",
+      "loc": 1,
+      "modified": 0.0,
+      "path": "<DOCS>/sourdough-pizza.md",
+      "score": 2.3386418904374886,
+      "segment": "chunk",
+      "segment_id": 31,
+      "size": 189,
+      "z": 2.3386418904374886
+     }
+    ],
+    "id": 7,
+    "meaning": true,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 1
+   },
+   "request": {
+    "id": 7,
+    "limit": 5,
+    "op": "search",
+    "q": "how do I keep my starter for bread alive"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "info": {
+       "chars": "189",
+       "chunks": "1"
+      },
+      "keyword_rank": 1,
+      "kind": "doc",
+      "modified": 0.0,
+      "path": "<DOCS>/sourdough-pizza.md",
+      "score": 2,
+      "segment": "name",
+      "segment_id": 2,
+      "size": 189
+     },
+     {
+      "info": {
+       "chars": "281",
+       "chunks": "1"
+      },
+      "keyword_rank": 2,
+      "kind": "doc",
+      "modified": 0.0,
+      "path": "<DOCS>/sourdough-starter.md",
+      "score": 2,
+      "segment": "name",
+      "segment_id": 16,
+      "size": 281
+     }
+    ],
+    "id": 8,
+    "meaning": false,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 2
+   },
+   "request": {
+    "id": 8,
+    "limit": 5,
+    "meaning": false,
+    "op": "search",
+    "q": "sourdough"
+   }
+  },
+  {
+   "reply": {
+    "id": 9,
+    "ok": true
+   },
+   "request": {
+    "code": true,
+    "id": 9,
+    "op": "embed_ahead",
+    "q": "parse config"
+   }
+  },
+  {
+   "reply": {
+    "code_vectors": 40,
+    "id": 10,
+    "ok": true,
+    "vectors": 30
+   },
+   "request": {
+    "id": 10,
+    "op": "reload"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "cosine": 0.7883552312850952,
+      "excerpt": "\u2026\u00abfailing\u00bb.\"\"\" import functools import random import time def \u00abretry\u00bb_with_\u00abbackoff\u00bb(attempts\u2026",
+      "focus": 8,
+      "info": {
+       "lines": "63",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 2,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 33,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/retry.py",
+      "score": 3.243475618149541,
+      "segment": "lines",
+      "segment_id": 48,
+      "size": 2193,
+      "z": 2.593956565311212
+     },
+     {
+      "cosine": 0.7412691712379456,
+      "excerpt": "from .gateway import PaymentDeclined, StripeGateway from .\u00abretry\u00bb import CircuitBreaker, \u00abretry\u00bb_with_\u00abbackoff\u00bb\u2026",
+      "focus": 2,
+      "info": {
+       "lines": "4",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 1,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 4,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/__init__.py",
+      "score": 2.1287810633091846,
+      "segment": "lines",
+      "segment_id": 51,
+      "size": 194,
+      "z": 1.7752276727159109
+     }
+    ],
+    "id": 11,
+    "meaning": true,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 2
+   },
+   "request": {
+    "code": true,
+    "id": 11,
+    "limit": 5,
+    "op": "search",
+    "q": "retry failed payments with backoff"
+   }
+  },
+  {
+   "reply": {
+    "hits": [
+     {
+      "cosine": 0.7754570245742798,
+      "excerpt": "def retry_with_backoff(attempts=5, base_delay=0.5, max_delay=30.0, retry_on=(ConnectionError, TimeoutError)):",
+      "info": {
+       "lines": "63",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 1,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 33,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/retry.py",
+      "score": 3.5885358203050797,
+      "segment": "lines",
+      "segment_id": 48,
+      "size": 2193,
+      "z": 2.5885358203050797
+     },
+     {
+      "cosine": 0.7623816728591919,
+      "excerpt": "def test_circuit_opens_after_threshold():",
+      "info": {
+       "lines": "16",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 2,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 16,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/tests/test_retry.py",
+      "score": 3.257100612590316,
+      "segment": "lines",
+      "segment_id": 55,
+      "size": 398,
+      "z": 2.257100612590316
+     },
+     {
+      "cosine": 0.7380735874176025,
+      "excerpt": "\u2026recent.length >= limit) { response.set(\"\u00abRetry\u00bb-After\", String(Math.ceil((recent[0\u2026",
+      "focus": 11,
+      "info": {
+       "lines": "18",
+       "repo": "<CODE>/todo-web"
+      },
+      "keyword_rank": 4,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 18,
+      "modified": 0.0,
+      "path": "<CODE>/todo-web/src/server/rateLimit.ts",
+      "score": 2.640937045977818,
+      "segment": "lines",
+      "segment_id": 66,
+      "size": 761,
+      "z": 1.6409370459778183
+     },
+     {
+      "cosine": 0.7100352644920349,
+      "excerpt": "from .gateway import PaymentDeclined, StripeGateway from .\u00abretry\u00bb import CircuitBreaker, \u00abretry\u00bb_with_backoff\u2026",
+      "focus": 2,
+      "info": {
+       "lines": "4",
+       "repo": "<CODE>/billing-service"
+      },
+      "keyword_rank": 3,
+      "kind": "code",
+      "loc": 1,
+      "loc_end": 4,
+      "modified": 0.0,
+      "path": "<CODE>/billing-service/billing/__init__.py",
+      "score": 1.9302190794327276,
+      "segment": "lines",
+      "segment_id": 51,
+      "size": 194,
+      "z": 0.9302190794327275
+     }
+    ],
+    "id": 12,
+    "meaning": true,
+    "ms": {
+     "embed": 0,
+     "search": 0
+    },
+    "strong": 4
+   },
+   "request": {
+    "code": true,
+    "id": 12,
+    "limit": 5,
+    "op": "search",
+    "q": "retry"
+   }
+  },
+  {
+   "reply": {
+    "id": 13,
+    "roots": [
+     {
+      "failed": 0,
+      "files": 30,
+      "indexed": 30,
+      "kinds": {
+       "doc": 30
+      },
+      "missing": false,
+      "path": "<DOCS>",
+      "pending": 0,
+      "skipped": 0,
+      "skipped_reasons": {},
+      "unfinished": 0,
+      "unreadable": false
+     }
+    ]
+   },
+   "request": {
+    "code": false,
+    "id": 13,
+    "op": "summaries"
+   }
+  },
+  {
+   "reply": {
+    "error": "unknown op nonsense",
+    "id": 14,
+    "ok": false
+   },
+   "request": {
+    "id": 14,
+    "op": "nonsense"
+   }
+  },
+  {
+   "reply": {
+    "id": 99,
+    "text": "\"\"\"Retrying calls to flaky services, and giving up on them for a while when they keep failing.\"\"\"\n\nimport functools\nimport random\nimport time\n\n\ndef retry_with_backoff(attempts=5, base_delay=0.5, max_delay=30.0, retry_on=(ConnectionError, TimeoutError)):\n    \"\"\"Calls the function again when it raises one of `retry_on`, waiting longer each time.\n\n    The wait doubles after every failure (0.5 s, 1 s, 2 s, ...) up to `max_delay`, with full jitter so that\n    many clients failing together don't all come back at the same moment.\n    \"\"\"\n\n    def decorate(fn):\n        @functools.wraps(fn)\n        def wrapper(*args, **kwargs):\n            for attempt in range(1, attempts + 1):\n                try:\n                    return fn(*args, **kwargs)\n                except retry_on:\n                    if attempt == attempts:\n                        raise\n                    delay = min(max_delay, base_delay * 2 ** (attempt - 1))\n                    time.sleep(random.uniform(0, delay))\n\n        return wrapper\n\n    return decorate\n\n\nclass CircuitOpen(Exception):\n    pass"
+   },
+   "request": {
+    "code": true,
+    "id": 99,
+    "op": "text",
+    "segment": 48
+   }
+  }
+ ]
+}

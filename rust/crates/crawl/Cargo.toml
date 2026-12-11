@@ -1,0 +1,25 @@
+[package]
+name = "crawl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The walker, and the .gitignore matcher it is built on.
+ignore = "0.4"
+# What settings store and read back.
+serde = { version = "1", features = ["derive"] }
+# Error types that say what went wrong.
+thiserror = "2"
+# Names that differ only in Unicode form are the same name (macOS keeps whatever form a file was created with).
+unicode-normalization = "0.1"
+# File types, and what counts as generated or minified.
+engine = { path = "../engine" }
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = "1"

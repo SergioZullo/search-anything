@@ -17,6 +17,7 @@ __pycache__/
 
 # Evals that name your own files
 evals/*.local.json
+evals/*.local.md
 
 .DS_Store
 
@@ -26,3 +27,9 @@ shell/src-tauri/gen/
 # What scripts/package-*.sh gather for the packages
 shell/src-tauri/helper/
 shell/src-tauri/THIRD-PARTY-NOTICES.txt
+
+# The Rust engine
+/rust/target/
+
+# Claude Code runtime state
+.claude/scheduled_tasks.lock

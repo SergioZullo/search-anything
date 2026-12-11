@@ -1,7 +1,9 @@
-// DigUp's Settings window, its tabs after the Mac app's (Sources/DigUpApp/SettingsWindow.swift). General: opening at
+// Search Anything's Settings window, its tabs after the Mac app's (Sources/DigUpApp/SettingsWindow.swift). General: opening at
 // login, centering the search panel where the desktop places windows itself (it costs memory, so it's a choice), where
 // the shortcut lives, and updates. Folders: how indexing goes (with Pause), each folder searched and how far along it is, the
-// folders and file types skipped, and the set hours. Code: code search's folders (added in setup's folder list for code),
+// folders and file types skipped, the set hours, and Computer use (speed, memory, threads, when indexing waits). Filters: the
+// ignore list, what code folders leave out, the code file types they read, and a preview of the count (filters-core.js).
+// Code: code search's folders (added in setup's folder list for code),
 // the editor its results open in, turning it off. Storage: the model, the index, privacy.
 "use strict";
 
@@ -12,9 +14,9 @@ const isWindows = /Win/.test(navigator.platform);
 const $ = (id) => document.getElementById(id);
 
 const notes = {
-  gnome: "DigUp added it to GNOME's keyboard shortcuts. To change it: Settings → Keyboard → View and Customize " +
+  gnome: "Search Anything added it to GNOME's keyboard shortcuts. To change it: Settings → Keyboard → View and Customize " +
     "Shortcuts → Custom Shortcuts.",
-  kde: "DigUp added it to KDE's shortcuts. To change it: System Settings → Shortcuts → DigUp.",
+  kde: "Search Anything added it to KDE's shortcuts. To change it: System Settings → Shortcuts → Search Anything.",
   by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in its " +
     "keyboard settings that runs:",
 };
@@ -22,6 +24,7 @@ const notes = {
 let info = {};
 let summaries = null;        // what's indexed under each folder (search-service's summaries)
 let removing = null;         // the folder whose removal is being confirmed
+let access = new Map();      // folder → the shell's look at it (folders_access): readable, refused, missing
 let codeSummaries = null;    // what's indexed under each code folder
 let removingCode = null;     // the code folder whose removal is being confirmed
 
@@ -33,6 +36,7 @@ function showTab(name) {
   }
   for (const tab of document.querySelectorAll(".tab")) tab.hidden = tab.id !== name;
   if (name === "folders") loadSummaries();
+  if (name === "filters") loadFilters();
   if (name === "code") loadCodeSummaries();
 }
 
@@ -61,16 +65,20 @@ function renderGeneral() {
 
 /// Updates: the daily check, and this version or the one waiting (updates.rs).
 function renderUpdates() {
+  // A build without an update feed shows none of this (updatesHere, from updates.rs).
+  const here = !(info.state && info.state.updatesHere === false);
+  $("updates").hidden = !here;
+  if (!here) return;
   $("update-checks").checked = info.updateChecks;
-  $("update-info").textContent = "Once a day DigUp asks GitHub for its newest version; nothing about your files is sent. "
+  $("update-info").textContent = "Once a day Search Anything asks GitHub for its newest version; nothing about your files is sent. "
     + (info.installsUpdates ? "Updates install with one click."
       : "A new version is downloaded from its release page and installed as this one was.");
   const update = info.state && info.state.update;
   const version = $("update-version");
   version.classList.toggle("available", Boolean(update));
-  version.textContent = !update ? `DigUp ${info.version}`
-    : update.state === "downloading" ? `Downloading DigUp ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
-    : update.state === "installing" ? `Installing DigUp ${update.version}…` : `DigUp ${update.version} is available`;
+  version.textContent = !update ? `Search Anything ${info.version}`
+    : update.state === "downloading" ? `Downloading Search Anything ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
+    : update.state === "installing" ? `Installing Search Anything ${update.version}…` : `Search Anything ${update.version} is available`;
 }
 
 $("licenses").onclick = () => invoke("open_licenses").catch(fail);
@@ -113,7 +121,7 @@ for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
   });
 }
 
-// MARK: The shortcut (where DigUp grabs it itself: Windows, X11; shortcut.js)
+// MARK: The shortcut (where Search Anything grabs it itself: Windows, X11; shortcut.js)
 
 let recording = false;
 
@@ -147,19 +155,32 @@ function renderStatus() {
 
 $("pause").onclick = () => invoke("pause_indexing", { paused: !(info.state || {}).paused }).catch(fail);
 
+/// Whether each chosen folder can be read now. Asked of folders chosen or added only, never of a suggestion.
+async function loadAccess(folders) {
+  if (!folders?.length) return;
+  try {
+    for (const report of await invoke("folders_access", { folders })) access.set(report.folder, report);
+  } catch {
+    // Without it the engines' own word on a folder is used (accessOf).
+  }
+}
+
 async function loadSummaries() {
   try {
     summaries = (await ask({ op: "summaries" })).roots || [];
   } catch {
     summaries = summaries || [];
   }
+  await loadAccess(info.folders);
   renderFolders();
 }
 
 function renderFolders() {
   const rows = $("folder-rows");
   rows.replaceChildren();
-  if (!info.folders?.length) rows.append(element("div", "empty", "No folders yet. Add the ones DigUp should search."));
+  if (!info.folders?.length) {
+    rows.append(element("div", "empty", "Nothing is searched yet. Choose Add Folders… to pick the folders Search Anything should search."));
+  }
   for (const folder of info.folders || []) {
     const summary = (summaries || []).find((item) => samePath(item.path, folder)) || null;
     rows.append(folderRow(folder, summary));
@@ -193,47 +214,41 @@ function renderFields() {
 
 /// A folder searched (with `code`, a code folder): its name, where it is, what's in it, how much of it is indexed, and
 /// Remove.
-/// One line per reason: what the crawl never queued from the folder, then what was skipped once read.
-function reasonLines(leftOut, skippedReasons) {
-  const crawl = {
-    "other type": "of types DigUp doesn't read",
-    "app or bundle": "inside apps or bundles",
-    "Photos library": "in a Photos library",
-    "link or special file": "links or special files",
-    "in the cloud, not downloaded": "only in the cloud, not downloaded",
-    "inside a code project": "inside code projects, where only screenshots count",
-    "dataset": "in folders that look like datasets",
-    "code or data file": "code or data files",
-    "excluded type": "of the file types you skip",
-  };
-  const byCount = (a, b) => b[1] - a[1];
-  const left = Object.entries(leftOut).sort(byCount).map(([reason, count]) =>
-    reason.startsWith("folders ") ? `${count.toLocaleString()} folders weren't opened (${reason.slice(8)})` : `${count.toLocaleString()} ${crawl[reason] || reason}`);
-  const skipped = Object.entries(skippedReasons).sort(byCount).map(([reason, count]) => `${count.toLocaleString()} skipped: ${reason}`);
-  return left.concat(skipped);
-}
-
 function folderRow(folder, summary, code = false) {
   const row = element("div", "row");
   const text = element("div", "text");
+  const standing = accessOf(summary, access.get(folder));
+  const refused = standing === "refused";
   const name = element("div", "name", nameOf(folder));
-  if (summary?.missing || summary?.unreadable) name.append(element("span", "flag", summary.missing ? "Not connected" : "No access"));
+  if (standing === "missing") name.append(element("span", "flag", "Not connected"));
+  else if (refused) name.append(element("span", "flag", "No access"));
   text.append(name, element("div", "path", shown(folder)));
-  if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
+  if (refused) text.append(element("div", "problem-line", REFUSED_TEXT));
+  else if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
+  if (code && !refused) text.append(structureOption(folder));
   const side = element("div", "side");
-  if (summary) {
-    side.append(element("div", "indexed", summary.missing || summary.unreadable ? "Kept for when it's back"
+  if (refused && access.get(folder)?.pane) {
+    // The system's own list of who may read what: the person allows it there.
+    const allow = element("button", "allow", "Open Privacy Settings");
+    allow.title = "Allow Search Anything to read this folder in System Settings";
+    allow.onclick = () => invoke("open_privacy_settings", { folder }).catch(fail);
+    side.append(allow);
+  }
+  if (summary && refused) {
+    if (summary.files) side.append(element("div", "states", `${summary.files.toLocaleString()} ${summary.files === 1 ? "file" : "files"} kept in the index`));
+  } else if (summary) {
+    side.append(element("div", "indexed", standing === "missing" ? "Kept for when it's back"
       : `${summary.indexed.toLocaleString()} of ${summary.files.toLocaleString()} indexed`));
-    // What the last sync never queued from this folder, by reason (the helper's left_out, through the status).
+    // What the last sync never queued from this folder, by reason (the helper's left_out, through the status). These are
+    // files the filters left out (their type, their place), not files that failed: those are "couldn't be read".
     const leftOutKey = Object.keys((info.state || {}).leftOut || {}).find((path) => samePath(path, folder));
     const leftOut = code || !leftOutKey ? {} : info.state.leftOut[leftOutKey];
-    const notRead = Object.values(leftOut).reduce((sum, count) => sum + count, 0);
     const states = [
       summary.pending ? `${summary.pending.toLocaleString()} waiting` : null,
       summary.unfinished ? `${summary.unfinished.toLocaleString()} long ${summary.unfinished === 1 ? "file" : "files"} to finish` : null,
       summary.skipped ? `${summary.skipped.toLocaleString()} skipped` : null,
       summary.failed ? `${summary.failed.toLocaleString()} couldn't be read` : null,
-      notRead ? `${notRead.toLocaleString()} not read` : null,
+      leftOutLabel(leftOut),
     ].filter(Boolean).join(" · ");
     if (states) {
       const line = element("div", "states", states);
@@ -261,6 +276,28 @@ function folderRow(folder, summary, code = false) {
     }
   }));
   return row;
+}
+
+/// One code folder's switch for reading its classes and methods. Off until chosen; the engine does it in the background
+/// once the folder's files are indexed.
+function structureOption(folder) {
+  const label = element("label", "structure");
+  const box = element("input");
+  box.type = "checkbox";
+  box.checked = (info.code?.structure || []).includes(folder);
+  box.addEventListener("change", async () => {
+    $("problem").hidden = true;
+    try {
+      await invoke("set_structure", { folder, on: box.checked });
+      const others = (info.code.structure || []).filter((path) => path !== folder);
+      info.code.structure = box.checked ? [...others, folder] : others;
+    } catch (error) {
+      box.checked = !box.checked;
+      fail(error);
+    }
+  });
+  label.append(box, "Understand classes and methods");
+  return label;
 }
 
 /// "Stop searching “Pictures”?", in place, as the Mac app asks.
@@ -354,6 +391,7 @@ async function loadCodeSummaries() {
     } catch {
       codeSummaries = codeSummaries || [];
     }
+    await loadAccess(info.code.folders);
   }
   renderCode();
 }
@@ -424,6 +462,33 @@ $("code-off-go").onclick = async () => {
   await refresh();
 };
 
+// MARK: Open files with
+
+/// The apps chosen for file types (Open With… on a result, "Always use this app"): each with Remove, and a note when the
+/// app is gone (that type then opens in the system's default).
+function renderOpenWith(list = info.openWith || []) {
+  info.openWith = list;
+  const rows = $("open-with-rows");
+  rows.replaceChildren();
+  if (!list.length) rows.append(element("div", "empty", "No file type has an app chosen."));
+  for (const choice of list) {
+    const row = element("div", "row");
+    const text = element("div", "text");
+    const name = element("div", "name", `.${choice.extension} files open in ${choice.name}`);
+    if (!choice.available) name.append(element("span", "flag", "no longer installed"));
+    text.append(name);
+    if (!choice.available) text.append(element("div", "path", "They open in the system's default app until you choose another."));
+    row.append(text, removeButton(`Open .${choice.extension} files in the system's default app again`, async () => {
+      try {
+        renderOpenWith(await invoke("clear_open_with", { extension: choice.extension }));
+      } catch (error) {
+        fail(error);
+      }
+    }));
+    rows.append(row);
+  }
+}
+
 // MARK: Storage
 
 function renderStorage() {
@@ -432,9 +497,10 @@ function renderStorage() {
   $("model-status").textContent = model.state === "downloading"
     ? `Downloading · ${model.total ? Math.floor((100 * model.bytes) / model.total) : 0}%` : states[model.state] || "";
   pathButton($("model-path"), storage.models);
+  $("model-shared").hidden = storage.modelsBorrowed !== true;
   $("index-size").textContent = bytes(storage.indexBytes || 0) + (storage.codeBytes ? ` (code ${bytes(storage.codeBytes)})` : "");
   pathButton($("index-path"), storage.index);
-  $("version").textContent = `DigUp ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
+  $("version").textContent = `Search Anything ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
   $("licenses").hidden = !info.licenses;
 }
 
@@ -506,6 +572,369 @@ function fail(error) {
   $("problem").hidden = false;
 }
 
+// MARK: Filters
+// The Filters tab: the ignore list (checked as one types), what code folders leave out, which code file types they keep,
+// and a preview of what that leaves. The logic is in filters-core.js. A failed call shows its message in the problem line
+// and leaves the tab's controls off.
+
+// The shell's commands for Filters and Computer use, in one place. A name or a shape that differs from what the shell
+// answers is fixed here and nowhere else.
+const commands = {
+  filtersGet: () => invoke("filters_get"),
+  filtersCheck: (ignore) => invoke("filters_check", { ignore }),
+  filtersCount: (draft) => invoke("filters_count", { draft }),
+  filtersSave: (draft) => invoke("filters_save", { draft }),
+  limitsGet: () => invoke("limits_get"),
+  limitsSave: (draft) => invoke("limits_save", { draft }),
+};
+
+let filters = null;               // { saved, draft, presetList } once filters_get has answered
+let problemTimer = null;          // the ignore list is checked 400 ms after the last key
+const checkLatest = sequencer();  // only the newest check's answer is shown
+const countLatest = sequencer();  // only the newest count's answer is shown
+let counting = false;             // a count is under way
+let counted = null;               // the last count, added up over its folders (countTotals)
+
+/// The presets' checkboxes, in the shell's order: a title, a line, and the first patterns in the code font.
+function renderPresets(list) {
+  const box = $("presets");
+  box.replaceChildren();
+  for (const preset of list) {
+    const id = `preset-${preset.key}`;
+    const input = element("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.addEventListener("change", () => edit((draft) => { draft.presets[preset.key] = input.checked; }));
+    const name = element("label", "name", preset.title);
+    name.htmlFor = id;
+    const text = element("span", "text");
+    text.append(name, element("span", "info", preset.line));
+    if (preset.patterns.length) text.append(element("code", "patterns", preset.patterns.slice(0, 3).join(", ")));
+    const row = element("div", "option");
+    row.append(input, text);
+    box.append(row);
+  }
+}
+
+/// A change to the draft: made on a copy, then the page follows it. Nothing happens before the file is read.
+function edit(change) {
+  if (!filters) return;
+  const next = structuredClone(filters.draft);
+  change(next);
+  filters.draft = next;
+  afterEdit();
+}
+
+function afterEdit() {
+  $("filters-saved").hidden = true;
+  countLatest.cancel();
+  if (counting || counted) {
+    counting = false;
+    counted = null;
+    $("preview-line").textContent = "The draft has changed. Preview again to count it.";
+    $("preview-note").hidden = true;
+    $("unavailable").hidden = true;
+    $("reasons").hidden = true;
+  }
+  updateFilterButtons();
+  renderTypeMode();
+  renderChips();
+}
+
+/// Save and Revert are on when something changed; Save also needs at least one type (or All types).
+function updateFilterButtons() {
+  const changed = Boolean(filters) && filtersChanged(filters.draft, filters.saved);
+  const ready = !filters || typesReady(filters.draft.codeTypes);
+  $("filters-save").disabled = !changed || !ready;
+  $("filters-revert").disabled = !changed;
+  $("types-empty").hidden = ready;
+}
+
+/// The controls are off until the file is read, and when it can't be.
+function setFilterControls(on) {
+  for (const control of document.querySelectorAll("#filters textarea, #filters input, #filters button.example, #preview-run")) {
+    control.disabled = !on;
+  }
+}
+
+function renderFilters() {
+  const draft = filters ? filters.draft : null;
+  $("ignore").value = draft ? draft.ignore : "";
+  for (const preset of filters ? filters.presetList : []) {
+    $(`preset-${preset.key}`).checked = Boolean(draft.presets[preset.key]);
+  }
+  for (const radio of document.querySelectorAll('input[name="types-mode"]')) {
+    radio.checked = Boolean(draft) && (radio.value === "all") === (draft.codeTypes === "all");
+  }
+  $("type-add").value = "";
+  counting = false;
+  counted = null;
+  countLatest.cancel();
+  $("preview-line").textContent = "";
+  $("preview-note").hidden = true;
+  $("unavailable").hidden = true;
+  $("reasons").hidden = true;
+  setFilterControls(Boolean(draft));
+  renderTypeMode();
+  renderChips();
+  updateFilterButtons();
+}
+
+function renderTypeMode() {
+  $("type-panel").hidden = !filters || filters.draft.codeTypes === "all";
+}
+
+/// One chip per usual type, then the others the person added. On: the type is read. Once a count is there, its number.
+function renderChips() {
+  const on = filters && filters.draft.codeTypes !== "all" ? filters.draft.codeTypes.only : [];
+  const extra = on.filter((type) => !USUAL_TYPES.includes(type));
+  $("chips").replaceChildren(...[...USUAL_TYPES, ...extra].map((type) => {
+    const pressed = on.includes(type);
+    const chip = element("button", "chip");
+    chip.type = "button";
+    chip.disabled = !filters;
+    chip.setAttribute("aria-pressed", String(pressed));
+    chip.append(element("span", "tick", pressed ? "✓" : ""), element("span", null, `.${type}`));
+    if (counted && counted.byType[type] != null) chip.append(element("span", "chip-count", counted.byType[type].toLocaleString("en-US")));
+    chip.onclick = () => edit((draft) => { draft.codeTypes = toggleType(draft.codeTypes, type, !pressed); });
+    return chip;
+  }));
+}
+
+function addTypeField() {
+  const text = $("type-add").value;
+  if (!filters || !text.trim()) return;
+  const added = addTypes(filters.draft.codeTypes, text);
+  if (added !== "all" && added.only.length > TYPES_LIMIT) {
+    fail(`A folder list can name at most ${TYPES_LIMIT} file types.`);
+    return;
+  }
+  $("type-add").value = "";
+  edit((draft) => { draft.codeTypes = added; });
+}
+
+async function loadFilters() {
+  if (filters) return;
+  try {
+    const answer = await commands.filtersGet();
+    const saved = readFilters(answer);
+    filters = { saved, draft: structuredClone(saved), presetList: readPresetList(answer) };
+    renderPresets(filters.presetList);
+    renderFilters();
+    checkIgnore();
+  } catch (error) {
+    fail(error);
+    renderFilters();
+  }
+}
+
+function onIgnoreInput() {
+  edit((draft) => { draft.ignore = $("ignore").value; });
+  checkLatest.cancel();
+  clearTimeout(problemTimer);
+  problemTimer = setTimeout(checkIgnore, 400);
+}
+
+async function checkIgnore() {
+  problemTimer = null;
+  if (!filters) return;
+  const id = checkLatest.next();
+  try {
+    const answer = await commands.filtersCheck(filters.draft.ignore);
+    if (!checkLatest.isCurrent(id)) return;
+    const result = problemLines(answer);
+    const rows = result.lines.map((line) => element("div", null, line.text));
+    if (result.more) rows.push(element("div", null, `${result.more.toLocaleString("en-US")} more lines have problems.`));
+    $("ignore-problems").replaceChildren(...rows);
+  } catch (error) {
+    if (checkLatest.isCurrent(id)) fail(error);
+  }
+}
+
+$("ignore").addEventListener("input", onIgnoreInput);
+for (const example of document.querySelectorAll(".example")) {
+  example.onclick = () => {
+    if (!filters) return;
+    const box = $("ignore");
+    box.value = box.value === "" || box.value.endsWith("\n") ? box.value + example.dataset.line : `${box.value}\n${example.dataset.line}`;
+    onIgnoreInput();
+  };
+}
+for (const radio of document.querySelectorAll('input[name="types-mode"]')) {
+  radio.addEventListener("change", () => edit((draft) => { draft.codeTypes = switchTypes(draft.codeTypes, radio.value); }));
+}
+$("type-add").addEventListener("keydown", (event) => { if (event.key === "Enter") addTypeField(); });
+$("type-add").addEventListener("blur", addTypeField);
+
+/// Counts what the draft would leave in, over the folders. The newest request wins; the shell ends an older one.
+async function runCount() {
+  if (!filters) return;
+  const id = countLatest.next();
+  counting = true;
+  counted = null;
+  $("preview-line").textContent = "Counting the files… Changing anything here cancels this.";
+  $("preview-note").hidden = true;
+  $("unavailable").hidden = true;
+  $("reasons").hidden = true;
+  renderChips();
+  try {
+    const answer = await commands.filtersCount(readFilters(filters.draft));
+    if (!countLatest.isCurrent(id)) return;
+    counting = false;
+    const totals = countTotals(answer);
+    counted = totals;
+    if (totals.noRoots) {
+      $("preview-line").textContent = "Choose folders first.";
+    } else {
+      $("preview-line").textContent = countSummary(totals.kept, totals.leftOut, totals.atLeast);
+      $("preview-note").textContent = "The count stopped after 30 seconds.";
+      $("preview-note").hidden = !totals.atLeast;
+      $("unavailable-summary").textContent = unavailableText(totals.unavailable.length);
+      $("unavailable-list").replaceChildren(...totals.unavailable.map((path) => element("div", "path", shown(path))));
+      $("unavailable").hidden = totals.unavailable.length === 0;
+      $("reasons-body").replaceChildren(...totals.rows.map((row) => {
+        const tr = element("tr");
+        tr.append(element("td", null, row.reason), element("td", "num", row.count.toLocaleString("en-US")));
+        return tr;
+      }));
+      $("reasons").hidden = totals.rows.length === 0;
+    }
+    renderChips();
+  } catch (error) {
+    if (!countLatest.isCurrent(id)) return;
+    counting = false;
+    $("preview-line").textContent = "";
+    fail(error);
+  }
+}
+$("preview-run").onclick = runCount;
+
+$("filters-save").onclick = async () => {
+  if (!filters || !filtersChanged(filters.draft, filters.saved) || !typesReady(filters.draft.codeTypes)) return;
+  const sent = readFilters(filters.draft);
+  try {
+    await commands.filtersSave(sent);
+    filters.saved = sent;
+    $("filters-saved").hidden = false;
+  } catch (error) {
+    fail(error);
+  }
+  updateFilterButtons();
+};
+
+$("filters-revert").onclick = () => {
+  if (!filters) return;
+  filters.draft = structuredClone(filters.saved);
+  $("filters-saved").hidden = true;
+  renderFilters();
+  checkIgnore();
+};
+
+// MARK: Computer use
+// The limits: speed, memory, threads and the three switches. Each change is saved 400 ms after the last one. The shell's
+// ranges set the controls' ranges; the values it really used and its texts about what it changed are shown when they came
+// back. The hours stay in Folders, as they were (limits_save ignores them).
+
+let limitsState = null;           // { saved, draft, ranges } once limits_get has answered
+let limitsTimer = null;
+const limitsLatest = sequencer();
+
+function megabytes(value) {
+  return `${value.toLocaleString("en-US")} MB`;
+}
+
+/// The shell's texts about what it changed to fit, each on its line; none when nothing changed.
+function showChanges(texts) {
+  const box = $("limits-fit");
+  box.replaceChildren(...texts.map((text) => element("div", null, text)));
+  box.hidden = texts.length === 0;
+}
+
+async function loadLimits() {
+  try {
+    const answer = await commands.limitsGet();
+    const saved = limitsOf(answer);
+    limitsState = { saved, draft: { ...saved }, ranges: limitRanges(answer) };
+  } catch (error) {
+    limitsState = null;
+    fail(error);
+  }
+  renderLimits();
+}
+
+function renderLimits() {
+  const draft = limitsState ? limitsState.draft : null;
+  const ranges = limitsState ? limitsState.ranges : limitRanges({});
+  for (const radio of document.querySelectorAll('input[name="share"]')) radio.checked = Boolean(draft) && radio.value === draft.share;
+  const slider = $("memory");
+  slider.min = "0";
+  slider.max = String(memoryStops(ranges.memoryMb));
+  slider.step = "1";
+  slider.value = String(draft ? memoryIndex(draft.memoryMb, ranges.memoryMb) : 0);
+  $("memory-value").textContent = draft ? megabytes(draft.memoryMb) : "";
+  $("threads").min = String(ranges.threads[0]);
+  $("threads").max = String(ranges.threads[1]);
+  $("threads").value = draft ? String(draft.threads) : "";
+  $("battery-below").min = String(ranges.minBatteryPercent[0]);
+  $("battery-below").max = String(ranges.minBatteryPercent[1]);
+  $("battery-below").value = draft ? String(draft.minBatteryPercent) : "";
+  $("quiet-active").checked = Boolean(draft && draft.quietWhenPersonActive);
+  $("low-power").checked = Boolean(draft && draft.pauseOnLowPower);
+  $("battery").checked = Boolean(draft && draft.indexOnBattery);
+  $("battery-times").hidden = !(draft && draft.indexOnBattery);
+  for (const control of document.querySelectorAll('#computer-use input[name="share"], #memory, #threads, #quiet-active, #low-power, #battery, #battery-below')) {
+    control.disabled = !draft;
+  }
+}
+
+/// A change to one limit: the draft takes it, and the save waits 400 ms.
+function editLimit(key, value) {
+  if (!limitsState || value == null) return;
+  limitsState.draft = setLimit(limitsState.draft, key, value);
+  showChanges([]);
+  clearTimeout(limitsTimer);
+  limitsTimer = setTimeout(saveLimits, 400);
+}
+
+async function saveLimits() {
+  limitsTimer = null;
+  if (!limitsState || !limitsChanged(limitsState.draft, limitsState.saved)) return;
+  const sent = { ...limitsState.draft };
+  const id = limitsLatest.next();
+  try {
+    const answer = await commands.limitsSave(sent);
+    if (!limitsLatest.isCurrent(id)) return;
+    limitsState.saved = { ...sent, ...limitsOf(answer) };
+    limitsState.ranges = limitRanges(answer);
+    if (!limitsChanged(limitsState.draft, sent)) limitsState.draft = { ...limitsState.saved };
+    renderLimits();
+    showChanges(limitChanges(answer));
+  } catch (error) {
+    if (!limitsLatest.isCurrent(id)) return;
+    if (!limitsChanged(limitsState.draft, sent)) limitsState.draft = { ...limitsState.saved };
+    renderLimits();
+    fail(error);
+  }
+}
+
+for (const radio of document.querySelectorAll('input[name="share"]')) {
+  radio.addEventListener("change", () => editLimit("share", radio.value));
+}
+$("memory").addEventListener("input", () => {
+  if (!limitsState) return;
+  const value = memoryAt(Number($("memory").value), limitsState.ranges.memoryMb);
+  $("memory-value").textContent = megabytes(value);
+  editLimit("memoryMb", value);
+});
+$("threads").addEventListener("input", () => editLimit("threads", wholeNumber($("threads").value)));
+$("battery-below").addEventListener("input", () => editLimit("minBatteryPercent", wholeNumber($("battery-below").value)));
+$("quiet-active").addEventListener("change", () => editLimit("quietWhenPersonActive", $("quiet-active").checked));
+$("low-power").addEventListener("change", () => editLimit("pauseOnLowPower", $("low-power").checked));
+$("battery").addEventListener("change", () => {
+  $("battery-times").hidden = !$("battery").checked;
+  editLimit("indexOnBattery", $("battery").checked);
+});
+
 // MARK: Start
 
 async function refresh() {
@@ -516,6 +945,7 @@ async function refresh() {
   renderFields();
   renderStorage();
   renderCode();
+  renderOpenWith();
   if (!$("folders").hidden) loadSummaries();
   if (!$("code").hidden) loadCodeSummaries();
 }
@@ -540,6 +970,11 @@ tauri.event.listen("state", ({ payload }) => {
 });
 
 async function start() {
+  // The Filters and Computer use controls are built and kept off until their answers come (each loads on its own, so a
+  // missing command leaves the rest of the page working).
+  renderFilters();
+  renderLimits();
+  loadLimits();
   await refresh();
   // Debug runs (--debug-settings): the page is up.
   if (info.debug) {

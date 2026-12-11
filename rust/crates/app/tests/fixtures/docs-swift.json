@@ -1,0 +1,235 @@
+{
+ "recorded_from": "Sources/digup (Swift) index and search --json -n 10 on tests/fixtures/docs",
+ "queries": [
+  {
+   "query": "how do I keep my starter for bread alive",
+   "hits": [
+    {
+     "file": "sourdough-starter.md",
+     "score": 5.1236324482683395,
+     "loc": 1
+    },
+    {
+     "file": "sourdough-pizza.md",
+     "score": 2.3386418904374886,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "what soup can I make with tomatoes",
+   "hits": [
+    {
+     "file": "tomato-soup.txt",
+     "score": 5.104458857163685,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "when is the deadline to file taxes",
+   "hits": [
+    {
+     "file": "tax-return-2023.md",
+     "score": 5.921706708975366,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how much deposit do I pay for the apartment",
+   "hits": [
+    {
+     "file": "lease-agreement.txt",
+     "score": 4.868436260692183,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "long run schedule for a marathon",
+   "hits": [
+    {
+     "file": "marathon-training.md",
+     "score": 5.270054891149174,
+     "loc": 1
+    },
+    {
+     "file": "car-maintenance.txt",
+     "score": 1.8465832727595544,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how to say the bill in spanish",
+   "hits": [
+    {
+     "file": "spanish-vocabulary.txt",
+     "score": 5.146696483382309,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "when should I plant tomatoes",
+   "hits": [
+    {
+     "file": "garden-plan.md",
+     "score": 5.14806665783829,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how often to change engine oil",
+   "hits": [
+    {
+     "file": "car-maintenance.txt",
+     "score": 4.8701262167180825,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "history of humankind and shared myths",
+   "hits": [
+    {
+     "file": "book-notes-sapiens.md",
+     "score": 6.753569913991355,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how to secure my home router",
+   "hits": [
+    {
+     "file": "wifi-setup.txt",
+     "score": 4.897685017290674,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "who needs a new laptop in the budget",
+   "hits": [
+    {
+     "file": "meeting-notes-budget.md",
+     "score": 4.792846934068312,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "what to see in Lisbon in three days",
+   "hits": [
+    {
+     "file": "vacation-lisbon.md",
+     "score": 5.9513070102427985,
+     "loc": 1
+    },
+    {
+     "file": "lease-agreement.txt",
+     "score": 0.7243658352476241,
+     "loc": 1
+    },
+    {
+     "file": "marathon-training.md",
+     "score": 0.7071067811865476,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "beginner chess opening ideas",
+   "hits": [
+    {
+     "file": "chess-openings.txt",
+     "score": 5.917678330921169,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "create a python environment and install packages",
+   "hits": [
+    {
+     "file": "python-virtualenv.md",
+     "score": 6.95534062346002,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how to fall asleep better",
+   "hits": [
+    {
+     "file": "sleep-hygiene.txt",
+     "score": 4.4108087598170425,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "what to prepare for a wedding",
+   "hits": [
+    {
+     "file": "wedding-checklist.md",
+     "score": 5.701797302790487,
+     "loc": 1
+    },
+    {
+     "file": "job-interview-prep.md",
+     "score": 1.8441240427124224,
+     "loc": 1
+    },
+    {
+     "file": "kids-birthday.md",
+     "score": 0.7071067811865476,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "how to blur the background in a photo",
+   "hits": [
+    {
+     "file": "photography-basics.txt",
+     "score": 5.558727003332414,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "index funds and diversification",
+   "hits": [
+    {
+     "file": "investment-notes.md",
+     "score": 6.688989276295755,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "patch a bicycle inner tube",
+   "hits": [
+    {
+     "file": "bike-repair.txt",
+     "score": 6.001598226822851,
+     "loc": 1
+    }
+   ]
+  },
+  {
+   "query": "questions to ask at the interview",
+   "hits": [
+    {
+     "file": "job-interview-prep.md",
+     "score": 6.118199338040958,
+     "loc": 1
+    }
+   ]
+  }
+ ]
+}

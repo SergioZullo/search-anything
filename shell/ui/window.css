@@ -413,6 +413,7 @@ svg { display: block; }
   position: relative;
 }
 
+.preview-picture.text { height: 300px; }
 .preview-picture .frame {
   position: relative;
   max-width: 100%;
@@ -576,7 +577,7 @@ svg { display: block; }
 }
 .why .excerpt b { color: var(--text); }
 
-.actions { margin-top: 14px; display: flex; gap: 8px; }
+.actions { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; }
 .actions button {
   padding: 5px 14px;
   font-size: 12.5px;

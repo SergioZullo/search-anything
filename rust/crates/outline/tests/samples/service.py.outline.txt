@@ -1,0 +1,41 @@
+complete: true  why: None  errors: 0  lines: 48
+import os
+import typing
+import decimal
+import .
+#0 class Base  parent -  lines 9-10  body 10
+    qualified: Base
+    signature: class Base
+    doc: The base of the services.
+#1 class OrderService  parent -  lines 13-39  body 16
+    qualified: OrderService
+    signature: class OrderService(Base, metaclass=Meta)
+    bases: Base
+    attribute: dataclass
+    attribute: register("orders")
+    doc: Handles orders.
+         
+         Finds, prices and cancels them.
+#2 method __init__  parent 1  lines 23-24  body 24
+    qualified: OrderService.__init__
+    signature: def __init__(self, repo)
+#3 method size  parent 1  lines 26-31  body 28
+    qualified: OrderService.size
+    signature: def size(self) -> int
+    attribute: property
+    doc: How many orders.
+#4 method cancel  parent 1  lines 33-36  body 35
+    qualified: OrderService.cancel
+    signature: async def cancel(order_id: int, *, force: bool = False) -> bool
+    modifiers: async
+    attribute: staticmethod
+    doc: Cancels an order.
+#5 class Options  parent 1  lines 38-39  body 39
+    qualified: OrderService.Options
+    signature: class Options
+#6 function top_level  parent -  lines 42-44  body 44
+    qualified: top_level
+    signature: def top_level(a, b=2)
+#7 function only_for_types  parent -  lines 48-48  body 48
+    qualified: only_for_types
+    signature: def only_for_types()

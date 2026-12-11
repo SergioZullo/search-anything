@@ -1,0 +1,22 @@
+[package]
+name = "governor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# NSProcessInfo: thermal state and Low Power Mode, through a safe wrapper.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "alloc", "NSProcessInfo"] }
+# The power-source dictionary that IOKit hands back.
+core-foundation = "0.10"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

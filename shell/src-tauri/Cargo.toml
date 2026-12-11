@@ -16,10 +16,24 @@ tauri-plugin-single-instance = "2.5.3"
 tauri-plugin-dialog = "2.8.2"
 tauri-plugin-autostart = "2.5.1"
 notify = "8.2.0"
+ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+# `time`: the wait for the slower of two searchers (searchers.rs) has an end.
+tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-updater = "2.13.3"
+# Colors for the preview (preview.rs). The pure-Rust regex engine (fancy-regex), not Oniguruma's C library; two-face adds
+# the syntaxes syntect lacks (C#, TypeScript, TOML, Kotlin, Swift, Vue, Svelte, SCSS…). Markdown is laid out by pulldown-cmark.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+
+# The Rust engine's own crates, as libraries: `crawl` for the ignore list's rules (the same ones the engine applies, so the
+# shell can hold the list for Swift's files too, and for the counts, the line checks and the watcher's relevance) and
+# `governor` for the limits' names and ranges, `engine` for the one rule that says how many hits are strong. Both are path dependencies of this repository, no new code from outside.
+engine = { path = "../../rust/crates/engine" }
+crawl = { path = "../../rust/crates/crawl" }
+governor = { path = "../../rust/crates/governor" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,6 +59,28 @@ opt-level = "s"
 panic = "abort"
 strip = true
 
+# The highlighter's regexes are its whole cost: at opt-level "s" a 3,000-line C# file took 0.6 s, so these few crates are
+# built for speed (the rest of the program stays small).
+[profile.release.package.fancy-regex]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.regex-syntax]
+opt-level = 3
+[profile.release.package.syntect]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+
 # Dragging a result out of the window: the system's drag on Windows and the Mac (on Linux, WebKit's own drag does it).
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 drag = "2.1.1"
+
+# The Mac's apps: which editors are installed (by bundle identifier) and which apps can open a file, from the system's
+# own list (NSWorkspace). Only the pieces mac.rs uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSEnumerator", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }

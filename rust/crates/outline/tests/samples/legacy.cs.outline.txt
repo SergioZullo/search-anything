@@ -1,0 +1,35 @@
+complete: true  why: None  errors: 0  lines: 28
+import System
+#0 namespace Acme  parent -  lines 3-28  body 4
+    qualified: Acme
+    signature: namespace Acme
+#1 namespace Legacy.Reports  parent 0  lines 5-22  body 6
+    qualified: Acme.Legacy.Reports
+    signature: namespace Legacy.Reports
+#2 class Writer  parent 1  lines 8-11  body 9
+    qualified: Acme.Legacy.Reports.Writer
+    signature: public sealed partial class Writer : IDisposable
+    modifiers: public sealed partial
+    bases: IDisposable
+    doc: Old report writer.
+#3 method Dispose  parent 2  lines 10-10  body 10
+    qualified: Acme.Legacy.Reports.Writer.Dispose
+    signature: public void Dispose()
+    modifiers: public
+#4 class Writer  parent 1  lines 13-21  body 14
+    qualified: Acme.Legacy.Reports.Writer
+    signature: public partial class Writer
+    modifiers: public partial
+#5 method Line  parent 4  lines 17-20  body 18
+    qualified: Acme.Legacy.Reports.Writer.Line
+    signature: public void Line(string text)
+    modifiers: public
+    doc: Writes one line. Does not flush.
+#6 class Extensions  parent 0  lines 24-27  body 25
+    qualified: Acme.Extensions
+    signature: internal static class Extensions
+    modifiers: internal static
+#7 method Shout  parent 6  lines 26-26  body 26
+    qualified: Acme.Extensions.Shout
+    signature: public static string Shout(this string s)
+    modifiers: public static

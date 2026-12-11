@@ -1,4 +1,4 @@
-// The search panel of DigUp's Windows and Linux shell (tried out on the Mac first). Every keystroke shows keyword
+// The search panel of Search Anything's Windows and Linux shell (tried out on the Mac first). Every keystroke shows keyword
 // results at once (the last word as a prefix); once typing pauses for 120 ms the meaning results replace them (the
 // query was embedded while you typed). Results far weaker than the best are folded under "N weaker matches". The
 // helper (`digup search-service`) does the work; the Mac app's panel (Sources/DigUpApp/SearchPanel.swift) is the
@@ -200,7 +200,7 @@ function renderList() {
     // More of this kind than the panel has room for: all of them in the window.
     if (group.total > group.rows.length && FILTER_OF[group.title]) {
       const more = element("div", "more", `Show all ${group.total} ${group.title.toLowerCase()}…`);
-      more.title = `Open them in the DigUp window (${MOD}O shows everything)`;
+      more.title = `Open them in the Search Anything window (${MOD}O shows everything)`;
       more.onclick = () => openInWindow(FILTER_OF[group.title]);
       $list.append(more);
     }
@@ -256,10 +256,11 @@ function thumbnail(hit) {
 }
 
 function renderPreview() {
+  cancelPreviews();   // the coloring of the one that was shown stops; a new preview asks for its own
   $preview.replaceChildren();
   if (!state.strong.length && !state.weaker.length) {
     if (state.isCode && !state.hasCode) {
-      $preview.append(message("Code search is off", "Choose folders with code in Settings → Code, and DigUp finds "
+      $preview.append(message("Code search is off", "Choose folders with code in Settings → Code, and Search Anything finds "
         + "code by what it does."));
     } else if (state.phase === "codeHint") {
       $preview.append(message("Search your code", "Say what the code does, or type a name that's in it."));
@@ -271,7 +272,7 @@ function renderPreview() {
     } else if (state.indexing) {
       const { done, total } = state.indexing;
       $preview.append(message("Nothing yet", `Still indexing (${done} of ${total} files). Until a file is read, `
-        + "DigUp finds it only by its name."));
+        + "Search Anything finds it only by its name."));
     } else if (state.isCode) {
       $preview.append(message("No good matches in your code", "Try saying what the code does, or a name that's in it."));
     } else {
@@ -336,12 +337,17 @@ function picture(hit) {
       return frame;
     }
     default: {
-      const passage = element("div", "passage" + (hit.kind === "code" ? " code" : ""));
-      passage.textContent = (hit.excerpt ?? "").replace(/[«»]/g, "");
-      ask({ op: "text", segment: hit.segment_id, code: state.isCode })
-        .then((reply) => { if (reply.text) passage.innerHTML = highlighted(reply.text, state.text); })
-        .catch(() => {});
-      return passage;
+      const stored = () => {
+        const passage = element("div", "passage" + (hit.kind === "code" ? " code" : ""));
+        passage.textContent = (hit.excerpt ?? "").replace(/[«»]/g, "");
+        ask({ op: "text", segment: hit.segment_id, code: state.isCode })
+          .then((reply) => { if (reply.text) passage.innerHTML = highlighted(reply.text, state.text); })
+          .catch(() => {});
+        return passage;
+      };
+      // Code and text documents: the file itself, in color (preview.js), else the stretch the index stored.
+      if (previewKind(hit, extensionOf(hit.path)) == null) return stored();
+      return richPreview(hit, state.text, stored, { big: !$big.hidden });
     }
   }
 }
@@ -364,7 +370,7 @@ function facts(hit) {
   open.onclick = openSelected;
   const reveal = element("button", "", `Show in ${FILE_MANAGER}`);
   reveal.onclick = revealSelected;
-  buttons.append(open, reveal);
+  buttons.append(open, ...openWithButtons(hit, popup, failed), reveal);
   box.append(buttons);
   return box;
 }
@@ -372,7 +378,7 @@ function facts(hit) {
 function renderFooter() {
   const strong = state.strong.length, weaker = state.weaker.length;
   let summary;
-  if (state.error) summary = `DigUp's helper: ${state.error}`;
+  if (state.error) summary = `Search Anything's helper: ${state.error}`;
   else if (state.phase === "words") {
     summary = state.encoder === "starting" ? "Matching words; meaning search is warming up…" : "Matching words…";
   } else if (state.phase === "wordsOnly") summary = "Words only: meaning search isn't available";
@@ -401,6 +407,7 @@ function toggleBig() {
 
 function closeBig() {
   if ($big.hidden) return;
+  cancelPreviews();
   $big.hidden = true;
   $big.replaceChildren();   // its video or sound stops with it
   render();

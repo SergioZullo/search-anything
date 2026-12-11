@@ -1,19 +1,25 @@
 //! What the shell is told at launch. The folders and the hotkey come from the command line until onboarding and the
 //! settings window exist.
 
+use crate::places::{self, Env, Models, Os};
 use std::path::PathBuf;
 
 /// The panel's hotkey unless told otherwise: ⇧⌘Space on a Mac (the Mac app's), Ctrl+Shift+Space elsewhere.
 pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
 
 pub struct Options {
-    /// DigUp's helper, `digup` (default: beside this program, where the installers put it).
+    /// The helper, `digup` (default: beside this program, where the installers put it).
     pub helper: PathBuf,
-    /// The index folder. None: the helper's own default (%LOCALAPPDATA%\DigUp\index on Windows,
-    /// ~/.local/share/digup/index on Linux).
-    pub index: Option<PathBuf>,
-    /// Where the model files are (DIGUP_MODELS for the helpers); None: the helper looks where it always does.
-    pub models: Option<PathBuf>,
+    /// The Rust engine, `search-anything-engine` (default: beside the helper, where the installers put it; `--engine`).
+    /// It owns code and plain text; a program that isn't there is said so and the Swift helper goes on alone.
+    pub engine: PathBuf,
+    /// The index folder: `--index`, else this app's own (places.rs). Every helper is told it, so none can fall back to
+    /// DigUp's.
+    pub index: PathBuf,
+    /// `--index` was given: a dev run.
+    pub index_given: bool,
+    /// Where the model files are (DIGUP_MODELS for the helpers) and where a download goes (places.rs).
+    pub models: Models,
     /// The folders to search and keep indexed, instead of the settings' (dev runs; setup is then skipped).
     pub roots: Vec<PathBuf>,
     /// Code search's folders, instead of the settings' (dev runs).
@@ -56,10 +62,19 @@ pub struct Options {
 
 impl Options {
     pub fn from_args() -> Result<Options, String> {
+        Options::parse(std::env::args().skip(1), Os::current(), &Env::current())
+    }
+
+    /// The arguments (without the program's name) on this system (`os`, `env`): where its data is comes from them.
+    pub fn parse(args: impl IntoIterator<Item = String>, os: Os, env: &Env) -> Result<Options, String> {
+        let mut index: Option<PathBuf> = None;
+        let mut models: Option<PathBuf> = None;
         let mut options = Options {
             helper: default_helper(),
-            index: None,
-            models: None,
+            engine: default_engine(),
+            index: PathBuf::new(),
+            index_given: false,
+            models: Models { folder: PathBuf::new(), borrowed: false },
             roots: Vec::new(),
             code_roots: Vec::new(),
             hotkey: None,
@@ -78,13 +93,14 @@ impl Options {
             debug_update_check: false,
             debug_update_install: false,
         };
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
             match arg.as_str() {
                 "--helper" => options.helper = value()?.into(),
-                "--index" => options.index = Some(value()?.into()),
-                "--models" => options.models = Some(value()?.into()),
+                "--engine" => options.engine = value()?.into(),
+                "--index" => index = Some(value()?.into()),
+                "--models" => models = Some(value()?.into()),
                 // Separated as PATH is: ":" here, ";" on Windows.
                 "--roots" => options.roots = std::env::split_paths(&value()?).collect(),
                 "--code-roots" => options.code_roots = std::env::split_paths(&value()?).collect(),
@@ -106,26 +122,30 @@ impl Options {
                 _ => return Err(format!("unknown argument {arg}")),
             }
         }
-        // On a Mac the shell is only tried out: the helper's default index there is the Mac app's.
-        if cfg!(target_os = "macos") && options.index.is_none() {
-            return Err("pass --index: on a Mac the default index belongs to the DigUp app".into());
-        }
+        options.index_given = index.is_some();
+        // The helper is always told which index: with none given and no home to put one in, the shell doesn't start (the
+        // helper's own default is DigUp's).
+        options.index = match index {
+            Some(index) => index,
+            None => places::default_index(os, env)
+                .ok_or("can't tell where the index goes: pass --index, or set HOME (LOCALAPPDATA on Windows)")?,
+        };
+        options.models = match models {
+            Some(folder) => Models { folder, borrowed: false },
+            None => {
+                let ours = places::data_folder(os, env).map(|data| data.join("Models"));
+                let ours = ours.ok_or("can't tell where the model goes: pass --models, or set HOME")?;
+                let digup = places::digup_folder(os, env).map(|data| data.join("Models"));
+                places::choose_models(None, &ours, digup.as_deref())
+            }
+        };
         Ok(options)
     }
-}
 
-impl Options {
-    /// The index folder the helpers use: the one given, else the helper's default (which the watcher must pass over).
-    pub fn index_folder(&self) -> Option<PathBuf> {
-        if self.index.is_some() {
-            return self.index.clone();
-        }
-        if cfg!(windows) {
-            return std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("DigUp").join("index"));
-        }
-        let data = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-        data.map(|data| data.join("digup").join("index"))
+    /// A dev run: its own index, folders or settings file. It leaves alone what an installed app keeps outside its
+    /// settings (the entry that opens it at login, GNOME's shortcut), which would otherwise point at the dev build.
+    pub fn dev_run(&self) -> bool {
+        self.index_given || !self.roots.is_empty() || self.settings.is_some()
     }
 }
 
@@ -140,4 +160,101 @@ fn default_helper() -> PathBuf {
         .into_iter()
         .find(|helper| helper.is_file())
         .unwrap_or_else(|| folder.join(name))
+}
+
+/// The Rust engine's program: where the helper is looked for, else where a dev build leaves it
+/// (`rust/target/release`, found by walking up from this program until a folder holds it).
+fn default_engine() -> PathBuf {
+    let name = if cfg!(windows) { "search-anything-engine.exe" } else { "search-anything-engine" };
+    let Some(folder) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else {
+        return PathBuf::from(name);
+    };
+    let installed = [folder.join("helper").join(name), folder.join("../lib/DigUp/helper").join(name), folder.join(name)];
+    if let Some(found) = installed.iter().find(|engine| engine.is_file()) {
+        return found.clone();
+    }
+    // A dev run: shell/src-tauri/target/<profile>/digup-shell, and rust/target/release/<engine> beside the shell's.
+    folder.ancestors().take(6).map(|up| up.join("rust/target/release").join(name)).find(|engine| engine.is_file())
+        .unwrap_or_else(|| folder.join(name))
+}
+
+/// The folder the Rust engine's indexes are in: below the app's own index folder, never beside it, so that no file is
+/// in both engines' hands.
+pub fn text_index(index: &std::path::Path) -> PathBuf {
+    index.join("text")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn the_engine_may_be_named_and_has_a_program_of_its_own_by_default() {
+        let options = parse(Os::Mac, &["--engine", "/x/engine"]).unwrap();
+        assert_eq!(options.engine, PathBuf::from("/x/engine"));
+        assert_ne!(parse(Os::Mac, &[]).unwrap().engine, parse(Os::Mac, &[]).unwrap().helper);
+    }
+
+    #[test]
+    fn the_engines_indexes_are_below_the_apps_index_folder() {
+        assert_eq!(text_index(Path::new("/i")), PathBuf::from("/i/text"));
+    }
+
+    fn env() -> Env {
+        Env { home: Some("/home/me".into()), local_app_data: Some(r"C:\Users\me\AppData\Local".into()), xdg_data_home: None }
+    }
+
+    fn parse(os: Os, args: &[&str]) -> Result<Options, String> {
+        Options::parse(args.iter().map(|arg| arg.to_string()), os, &env())
+    }
+
+    #[test]
+    fn with_no_arguments_a_mac_uses_its_own_index() {
+        let options = parse(Os::Mac, &[]).unwrap();
+        assert_eq!(options.index, PathBuf::from("/home/me/Library/Application Support/Search Anything/index.noindex"));
+        assert!(!options.index_given);
+    }
+
+    #[test]
+    fn with_no_arguments_windows_and_linux_use_their_own_index() {
+        assert_eq!(parse(Os::Windows, &[]).unwrap().index,
+                   Path::new(r"C:\Users\me\AppData\Local").join("Search Anything").join("index"));
+        assert_eq!(parse(Os::Linux, &[]).unwrap().index, PathBuf::from("/home/me/.local/share/search-anything/index"));
+    }
+
+    #[test]
+    fn the_index_asked_for_is_used_and_marks_a_dev_run() {
+        let options = parse(Os::Mac, &["--index", ".dev/x"]).unwrap();
+        assert_eq!(options.index, PathBuf::from(".dev/x"));
+        assert!(options.index_given && options.dev_run());
+    }
+
+    #[test]
+    fn roots_and_settings_alone_also_mark_a_dev_run_and_nothing_else_does() {
+        assert!(parse(Os::Mac, &["--roots", "/a"]).unwrap().dev_run());
+        assert!(parse(Os::Mac, &["--settings", "/s.json"]).unwrap().dev_run());
+        assert!(!parse(Os::Mac, &[]).unwrap().dev_run());
+        assert!(!parse(Os::Mac, &["--hotkey", "Alt+X", "--at-login"]).unwrap().dev_run());
+    }
+
+    #[test]
+    fn without_a_home_there_is_no_default_and_no_start() {
+        let none = Env::default();
+        assert!(Options::parse(Vec::new(), Os::Mac, &none).is_err());
+        assert!(Options::parse(["--index".to_string(), "i".to_string()], Os::Mac, &none).is_err(), "the model has no place either");
+        assert!(Options::parse(["--index", "i", "--models", "m"].map(String::from), Os::Mac, &none).is_ok());
+    }
+
+    #[test]
+    fn models_given_are_used_as_they_are() {
+        let options = parse(Os::Linux, &["--models", "/m"]).unwrap();
+        assert_eq!(options.models, Models { folder: "/m".into(), borrowed: false });
+    }
+
+    #[test]
+    fn the_models_folder_is_ours_when_digups_is_not_there() {
+        let options = parse(Os::Linux, &[]).unwrap();
+        assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/search-anything/Models"));
+    }
 }

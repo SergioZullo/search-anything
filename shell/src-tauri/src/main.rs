@@ -5,15 +5,24 @@
 // behavior.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod clipboard;
 mod code;
 mod editors;
+mod engines;
 mod helper;
 mod hotkey;
 mod hours;
 mod launch;
+mod mac;
+mod merge;
 mod moments;
 mod options;
+mod places;
+mod preview;
+mod preview_worker;
+mod razor;
+mod searchers;
 mod settings;
 mod status;
 mod tray_icon;
@@ -21,17 +30,19 @@ mod updates;
 mod watcher;
 mod wayland;
 
-use helper::{IndexService, Launch, ModelDownload, SearchService};
+use engines::{Engine, Turn, Turns};
+use helper::{Helper, IndexService, Launch, ModelDownload, SearchService};
+use searchers::{Folders, Searchers};
 use hotkey::Method;
 use options::{Options, DEFAULT_HOTKEY};
 use serde_json::{json, Value};
 use settings::Settings;
 use status::Status;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt;
@@ -52,6 +63,8 @@ struct Shell {
     options: Options,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
+    /// One save at a time, in the order the changes were made (`update_settings`).
+    save_lock: Mutex<()>,
     /// How the panel's shortcut reaches DigUp on this desktop (hotkey.rs).
     shortcut: Method,
     /// The desktop places windows itself (GTK on Wayland), so the panel sits where it puts it unless the person has it
@@ -59,14 +72,33 @@ struct Shell {
     wayland: bool,
     /// The panel's window now: PANEL, or CENTERED_PANEL when it fills the screen.
     panel_label: Mutex<&'static str>,
-    search: SearchService,
-    index: IndexService,
+    /// The two searchers behind one `ask` (searchers.rs).
+    searchers: Searchers,
+    /// The two indexing helpers: the Swift engine's (documents and media) and the Rust engine's (code and plain text).
+    swift_index: IndexService,
+    rust_index: IndexService,
+    /// Whose turn it is to index: never both at once (engines.rs).
+    turns: Mutex<Turns>,
+    /// One start of indexing at a time: working out what the Swift engine has to read walks folders.
+    run_lock: Mutex<()>,
+    /// What the Swift engine would be started with, once the Rust engine has said idle.
+    swift_launch_ready: Mutex<Option<Launch>>,
+    /// Files the Swift engine's index holds, as its events say: its searcher isn't started while there are none.
+    swift_files: Arc<AtomicU64>,
+    /// When the Rust engine's indexing process died lately (not by its own exits, which its supervisor answers).
+    rust_crashes: Mutex<Vec<Instant>>,
+    /// A count of what the filters keep that is running (a newer one, or 30 seconds, ends it).
+    count_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The Rust engine's program is missing, and that was said.
+    engine_said: AtomicBool,
     model: ModelDownload,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
     model_state: Mutex<Value>,
     /// What indexing is doing, from the index helper's events (status.rs).
     status: Mutex<Status>,
     watcher: Mutex<Option<FolderWatcher>>,
+    /// The Rust engine's watchers: plain text in the main folders, and code.
+    rust_main_watcher: Mutex<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
     code_watcher: Mutex<Option<FolderWatcher>>,
     /// The tray menu's first line (what's going on), Index Now, and Pause or Resume Indexing.
@@ -124,6 +156,20 @@ impl Shell {
         self.settings.lock().unwrap().code_folders.clone()
     }
 
+    /// Changes the settings and writes them. The lock on the settings is held for the change only: the file is written from a
+    /// copy, after it is let go, so that a slow disk doesn't hold up everything that reads a setting. Saves wait for each
+    /// other, so that the file always ends as the last change left it.
+    fn update_settings<R>(&self, change: impl FnOnce(&mut Settings) -> Result<R, String>) -> Result<R, String> {
+        let _saving = self.save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (done, copy) = {
+            let mut settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let done = change(&mut settings)?;
+            (done, settings.clone())
+        };
+        copy.save(&self.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        Ok(done)
+    }
+
     fn is_set_up(&self) -> bool {
         !self.options.roots.is_empty() || self.settings.lock().unwrap().set_up
     }
@@ -152,57 +198,74 @@ impl Shell {
         shortcut_text(&self.hotkey())
     }
 
-    /// A background helper (indexing, the download), below the person's own programs for the processor.
-    /// `download-model`: fetches what's missing of the model, verifies what's there, says done.
+    /// The helper's command lines (helper.rs): every one carries `--index` and the model's folder.
+    fn helper(&self) -> Helper {
+        Helper::new(&self.options, self.settings.lock().unwrap().processor_only)
+    }
+
+    /// `download-model`: fetches what's missing of the model, verifies what's there, says done. It always says where to
+    /// (`--to`): the helper's own default is DigUp's folder.
     fn download_launch(&self) -> Launch {
-        let mut download = vec!["download-model".to_string()];
-        if let Some(models) = &self.options.models {
-            download.extend(["--to".to_string(), models.display().to_string()]);
-        }
-        self.launch(download, "model.log")
+        let to = self.options.models.folder.display().to_string();
+        self.launch(vec!["download-model".to_string(), "--to".to_string(), to], "model.log")
     }
 
-    /// What every helper gets: where the model is, and `DIGUP_DEVICE=cpu` when the person chose the processor.
-    fn helper_env(&self) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> =
-            self.options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect();
-        if self.settings.lock().unwrap().processor_only {
-            env.push(("DIGUP_DEVICE".to_string(), "cpu".to_string()));
-        }
-        env
-    }
-
+    /// A background helper (indexing, the download), below the person's own programs for the processor.
     fn launch(&self, args: Vec<String>, log: &str) -> Launch {
-        Launch {
-            program: self.options.helper.clone(),
-            args,
-            env: self.helper_env(),
-            log: Some(self.logs.join(log)),
-            background: true,
-        }
+        self.helper().launch(args, self.logs.join(log), true)
     }
 
-    fn index_arguments(&self) -> Vec<String> {
-        self.options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]).collect()
+    /// The Rust engine's filters and limits are files beside the settings (never in the index folder).
+    fn config_files(&self) -> (PathBuf, PathBuf) {
+        let folder = self.settings_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        (folder.join("engine-config.json"), folder.join("engine-limits.json"))
     }
 
-    /// `index-service` for the folders as they are now.
-    fn index_launch(&self) -> Launch {
-        let settings = self.settings.lock().unwrap().clone();
-        let mut args = vec!["index-service".to_string(), "--backfill".to_string()];
-        if self.prune.swap(false, Ordering::SeqCst) {
-            args.push("--prune".into());
+    /// `index-service` of the Rust engine for the folders and filters as they are now: its config and limits are written
+    /// first, whole and atomically, and a running one is told apart by their contents (`Launch::stamp`). `Err` says why it
+    /// can't start.
+    fn rust_launch(&self, prune: bool) -> Result<Launch, String> {
+        if !self.options.engine.is_file() {
+            return Err(format!("the engine for code and text files isn't there ({})", self.options.engine.display()));
         }
-        args.extend(self.index_arguments());
-        args.extend(folder_arguments(&settings, &self.code_folders()));
-        args.extend(self.folders());
-        self.launch(args, "index.log")
+        let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let config = serde_json::to_vec_pretty(&engines::rust_config(&settings, &self.folders(), &self.code_folders()))
+            .map_err(|error| error.to_string())?;
+        let limits = serde_json::to_vec_pretty(&engines::rust_limits(&settings)).map_err(|error| error.to_string())?;
+        let (config_file, limits_file) = self.config_files();
+        for (file, bytes) in [(&config_file, &config), (&limits_file, &limits)] {
+            if std::fs::read(file).ok().as_deref() != Some(bytes.as_slice()) {
+                engines::write_atomic(file, bytes).map_err(|error| format!("can't write {}: {error}", file.display()))?;
+            }
+        }
+        let args = engines::rust_index_arguments(&config_file, &limits_file, prune);
+        // Its supervisor puts the real work under `taskpolicy` itself.
+        let mut launch = Helper::for_engine(&self.options, Engine::Rust, settings.processor_only).launch(args, self.logs.join("engine-index.log"), false);
+        launch.stamp = format!("{}\n{}", String::from_utf8_lossy(&config), String::from_utf8_lossy(&limits));
+        Ok(launch)
+    }
+
+    /// `index-service` of the Swift engine: the main folders, with what is left out and what the Rust engine owns. None when
+    /// no file in them could be the Swift engine's (it isn't started then), or there are no main folders.
+    fn swift_launch(&self, prune: bool) -> Option<Launch> {
+        let main = self.folders();
+        if main.is_empty() {
+            return None;
+        }
+        let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let lines = engines::ignore_lines(&settings);
+        let roots: Vec<PathBuf> = main.iter().map(PathBuf::from).collect();
+        if !engines::swift_could_have_files(&lines, &roots) {
+            return None;
+        }
+        let listed = engines::left_out_folders(&lines, &roots);
+        let args = engines::swift_index_arguments(&settings, &main, prune, &listed);
+        Some(Helper::new(&self.options, settings.processor_only).launch(args, self.logs.join("index.log"), true).at_utility())
     }
 
     /// Where the code index is (deleted when code search is turned off).
     fn code_index_files(&self) -> Vec<PathBuf> {
-        let Some(index) = self.options.index_folder() else { return Vec::new() };
-        ["", "-wal", "-shm"].iter().map(|end| index.join(format!("code.sqlite{end}"))).collect()
+        vec![options::text_index(&self.options.index).join("code")]
     }
 
     fn model_ready(&self) -> bool {
@@ -214,15 +277,15 @@ impl Shell {
         self.wayland && self.settings.lock().unwrap().center_panel
     }
 
-    /// A dev run: its own index, folders or settings file. It leaves alone what an installed DigUp keeps outside its
+    /// A dev run: its own index, folders or settings file. It leaves alone what an installed app keeps outside its
     /// settings (the entry that opens it at login, GNOME's shortcut), which would otherwise point at the dev build.
     fn dev_run(&self) -> bool {
-        self.options.index.is_some() || !self.options.roots.is_empty() || self.options.settings.is_some()
+        self.options.dev_run()
     }
 
-    /// DigUp may open at login: not on a Mac (the DigUp app has its own login item) and not in a dev run.
+    /// The app may open at login (on a Mac too: its login item is its own): not in a dev run.
     fn opens_at_login(&self) -> bool {
-        !cfg!(target_os = "macos") && !self.dev_run()
+        !self.dev_run()
     }
 
     /// What the pages show about indexing and the model (status.rs).
@@ -231,26 +294,22 @@ impl Shell {
         let mut snapshot = self.status.lock().unwrap().snapshot(!self.folders().is_empty(), &model);
         snapshot["hasCode"] = json!(!self.code_folders().is_empty());
         snapshot["update"] = self.updates.snapshot();
+        snapshot["updatesHere"] = json!(self.updates.here());
         snapshot
     }
 }
 
-/// What both helpers are told besides the folders: what's skipped in them, and code search's folders.
-fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String> {
-    let mut args = Vec::new();
-    for folder in &settings.skipped {
-        args.extend(["--exclude".to_string(), folder.clone()]);
+/// What the searchers search, from the settings (or the launch arguments' folders in dev runs).
+fn search_folders(shell: &Shell) -> Folders {
+    let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    Folders {
+        roots: shell.folders(),
+        skipped: settings.skipped.clone(),
+        types: settings.skip_types.clone(),
+        code_roots: shell.code_folders(),
+        code_skipped: settings.code_skipped.clone(),
+        ignore: engines::ignore_lines(&settings),
     }
-    for extension in &settings.skip_types {
-        args.extend(["--exclude-ext".to_string(), extension.clone()]);
-    }
-    for folder in code_folders {
-        args.extend(["--code-root".to_string(), folder.clone()]);
-    }
-    for folder in &settings.code_skipped {
-        args.extend(["--code-exclude".to_string(), folder.clone()]);
-    }
-    args
 }
 
 // MARK: Commands
@@ -262,36 +321,50 @@ async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, Stri
     if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
         return Err(format!("not a question the panel asks: {op}"));
     }
-    shell.search.ask(request).await
+    shell.searchers.ask(request).await
 }
 
 /// What indexing these folders would take, one answer per folder (`digup estimate --json`): files by kind, the first
 /// pass's seconds, the rest of long files, subfolders. For setup.
 #[tauri::command]
 async fn estimate(shell: State<'_, Arc<Shell>>, folders: Vec<String>, code: Option<bool>) -> Result<Vec<Value>, String> {
-    let helper = shell.options.helper.clone();
+    let helper = shell.helper();
     // Code folders: what the code index would read in them (its time and size, repository by repository).
     let code = if code == Some(true) { vec!["--code".to_string()] } else { Vec::new() };
-    // The index's costs.json: what indexing costs on this computer, once it has indexed enough.
-    let index = shell.index_arguments();
     shell.estimating.fetch_add(1, Ordering::SeqCst);
     let answers = tauri::async_runtime::spawn_blocking(move || {
-        let mut command = std::process::Command::new(&helper);
-        command.arg("estimate").args(&folders).args(&index).args(&code).arg("--json");
+        // With --index (added by the helper's command line): the index's costs.json, what indexing costs on this
+        // computer, once it has indexed enough.
+        let mut command = helper.command(["estimate".to_string()].into_iter().chain(folders).chain(code).chain(["--json".to_string()]).collect());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
-            .map_err(|error| format!("can't run {}: {error}", helper.display()))?;
+            .map_err(|error| format!("can't run {}: {error}", helper.program().display()))?;
         helper::adopt(&child);
-        let output = child.wait_with_output().map_err(|error| format!("can't run {}: {error}", helper.display()))?;
+        let output = child.wait_with_output().map_err(|error| format!("can't run {}: {error}", helper.program().display()))?;
         Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
     })
     .await;
     shell.estimating.fetch_sub(1, Ordering::SeqCst);
     answers.map_err(|error| error.to_string())?
+}
+
+/// Whether each of these folders can be read now (`access.rs`), for Settings and setup: the system refusing is told apart
+/// from a folder that is gone. Only folders the person chose or added are passed in (a protected folder that nobody picked
+/// would make macOS ask for it).
+#[tauri::command]
+async fn folders_access(folders: Vec<String>) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || access::report(&folders)).await.map_err(|error| error.to_string())
+}
+
+/// Opens the System Settings pane that lets this folder be read (Files & Folders, or Full Disk Access).
+#[tauri::command]
+fn open_privacy_settings(app: AppHandle, folder: String) -> Result<(), String> {
+    let pane = access::pane_for(&folder).ok_or("This computer has no privacy setting to open for a folder.")?;
+    launch::open_url(&app, pane)
 }
 
 /// What the setup window starts from: the folders it offers, the hotkey, the model, the folders already chosen.
@@ -341,12 +414,11 @@ async fn pick_folders(app: AppHandle) -> Vec<String> {
 #[tauri::command]
 fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
     -> Result<(), String> {
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    shell.update_settings(|settings| {
         settings.folders = folders;
         settings.skipped = skipped;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-    }
+        Ok(())
+    })?;
     apply_folders(&app);
     Ok(())
 }
@@ -357,9 +429,10 @@ fn apply_setup_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Ve
 fn finish_setup(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     let first = !shell.is_set_up();
     if first {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.set_up = true;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.set_up = true;
+            Ok(())
+        })?;
     }
     // The first setup has DigUp open at login (it lives in the tray; Settings turns that off), as the Mac app does.
     if first && shell.opens_at_login() {
@@ -389,30 +462,190 @@ fn finish_setup(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), Stri
     Ok(())
 }
 
-/// Opens a result in its default app: at `page` (a PDF's, from 1) or at `seconds` (a recording's or video's) when that
-/// app can be told where.
+/// Opens a result in the app chosen for its type (Settings), else in its default app: at `page` (a PDF's, from 1) or at
+/// `seconds` (a recording's or video's) when that app can be told where.
 #[tauri::command]
-fn open_path(app: AppHandle, path: String, page: Option<u32>, seconds: Option<f64>) -> Result<(), String> {
+fn open_path(app: AppHandle, shell: State<'_, Arc<Shell>>, path: String, page: Option<u32>, seconds: Option<f64>) -> Result<(), String> {
     hide_panel(app.clone());
+    if open_in_chosen(&shell, &path, None, false) {
+        return Ok(());
+    }
     if (page.is_some() || seconds.is_some()) && moments::open_at(&path, page, seconds) {
         return Ok(());
     }
     launch::open(&app, &path)
 }
 
-/// Opens a code result at its line in the editor chosen in Settings (or the first one installed), else in its default
-/// app.
+/// Opens a code result at its line: in the app chosen for its type, else in the editor chosen in Settings (or the first
+/// one installed), else in its default app. An app that has gone is passed over.
 #[tauri::command]
 fn open_code(app: AppHandle, shell: State<'_, Arc<Shell>>, path: String, line: u32) -> Result<(), String> {
     hide_panel(app.clone());
-    let choice = shell.settings.lock().unwrap().code_editor.clone();
-    if let Some((editor, program)) = editors::chosen(&choice) {
-        match editor.open(&program, &path, line.max(1)) {
-            Ok(()) => return Ok(()),
-            Err(error) => eprintln!("digup-shell: {} didn't start: {error}", program.display()),
-        }
+    if open_in_chosen(&shell, &path, Some(line.max(1)), true) {
+        return Ok(());
     }
     launch::open(&app, &path)
+}
+
+/// Tries the choices for this file in order (editors::ways) until one starts; false when only the system's default is
+/// left, which the caller opens.
+fn open_in_chosen(shell: &Shell, path: &str, line: Option<u32>, code: bool) -> bool {
+    let (choice, editor) = {
+        let settings = shell.settings.lock().unwrap();
+        (settings.open_with_for(path).map(str::to_owned), code.then(|| settings.code_editor.clone()))
+    };
+    for way in editors::ways(choice.as_deref(), editor.as_deref(), &editors::installed(), &editors::app_is_there,
+                             &mac::bundle_for_id) {
+        if way == editors::Way::System {
+            break;
+        }
+        match editors::start(&way, path, line) {
+            Ok(()) => return true,
+            Err(error) => eprintln!("digup-shell: {way:?} didn't start: {error}"),
+        }
+    }
+    false
+}
+
+/// The apps the system can open this file with, its default first (at most 30; none on Windows and Linux for now), and
+/// after them the apps of ours that are offered for this type when installed (editors.rs `COMPANIONS`: EazyMD for
+/// Markdown, text and csv), each once:
+/// `[{"id": "com.apple.Preview", "name": "Preview", "path": "/System/Applications/Preview.app"}, …]`.
+/// Off the main thread: the system is asked, and each app's bundle is read.
+#[tauri::command]
+async fn apps_for(path: String, code: Option<bool>) -> Result<Vec<mac::App>, String> {
+    tauri::async_runtime::spawn_blocking(move || listed_apps(&path, code == Some(true))).await.map_err(|error| error.to_string())
+}
+
+/// What `apps_for` lists, and what `open_with` accepts: the system's apps, the companions offered for the type and, for a
+/// code file, the code editors found.
+fn listed_apps(path: &str, code: bool) -> Vec<mac::App> {
+    let apps = editors::with_companions(mac::apps_for(Path::new(path)), path, &mac::bundle_for_id);
+    if code { editors::with_editors(apps, &editors::installed()) } else { apps }
+}
+
+/// The app that has an action of its own for this file ("Open in EazyMD" for Markdown), when it's installed.
+#[tauri::command]
+async fn direct_app_for(path: String) -> Result<Option<mac::App>, String> {
+    tauri::async_runtime::spawn_blocking(move || editors::direct_app(&path, &mac::bundle_for_id)).await.map_err(|error| error.to_string())
+}
+
+/// "Open With…": opens `path` in `app` (an id or a path from `apps_for`, or a code editor's id from Settings' list), at
+/// `line` when it's an editor. An app that wasn't listed is refused, and so is a path that isn't absolute. When the app
+/// won't start the file opens in the system's default instead.
+#[tauri::command]
+async fn open_with(handle: AppHandle, path: String, app: String, line: Option<u32>) -> Result<(), String> {
+    if !Path::new(&path).is_absolute() {
+        return Err("That file's path isn't complete.".to_string());
+    }
+    let (opening, file) = (handle.clone(), path.clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let listed = listed_apps(&file, false);
+        let target = editors::resolve_app(&app, &editors::installed(), &listed).ok_or_else(|| "That app can't open this file.".to_string())?;
+        Ok::<_, String>(editors::open_target(&target, &file, line.map(|line| line.max(1))))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    hide_panel(handle);
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("digup-shell: the app didn't start ({error}); opening in the default app");
+            launch::open(&opening, &path).map_err(|error| format!("The app didn't start: {error}"))
+        }
+    }
+}
+
+/// A link in a Markdown preview, clicked: opened in the person's browser or mail app. Only http, https and mailto: the
+/// page is told nothing else is followable, and this is asked again here.
+#[tauri::command]
+fn open_link(app: AppHandle, url: String) -> Result<(), String> {
+    let url = preview::safe_href(&url).ok_or("That link can't be opened from here.")?;
+    launch::open_url(&app, &url)
+}
+
+/// The text of a file with its colors, for the previews (preview.rs): only a regular file inside the folders searched. The
+/// file is read here; its colors come from a worker process that can be killed (preview_worker.rs), one request at a time.
+/// The reply has a `ticket`: the page passes it back with `full: true` to ask for the colors of the whole file when the first
+/// reply didn't finish (a larger budget, and cancelled if the window asked for another preview meanwhile).
+#[tauri::command]
+async fn preview_text(window: tauri::Window, shell: State<'_, Arc<Shell>>, path: String, around: Option<u32>, format: Option<bool>,
+                      full: Option<bool>, ticket: Option<u64>) -> Result<Value, String> {
+    let roots: Vec<PathBuf> = shell.folders().into_iter().chain(shell.code_folders()).map(PathBuf::from).collect();
+    let skipped: Vec<PathBuf> = {
+        let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        settings.skipped.iter().chain(&settings.code_skipped).map(PathBuf::from).collect()
+    };
+    let options = preview::Options { around: around.map(|line| line as usize), format: format.unwrap_or(false) };
+    let label = window.label().to_string();
+    let full = full.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || preview_worker::preview(&label, &path, &roots, &skipped, &options, full, ticket))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// The page chose something that isn't a text preview (or another one): the coloring for this window stops.
+#[tauri::command]
+fn preview_cancel(window: tauri::Window) {
+    preview_worker::pool().ticket(window.label());
+}
+
+/// The apps chosen for file types, as Settings lists them: `[{"extension": "pdf", "app": <bundle path or editor id>,
+/// "name": "Preview", "available": true}]`, by extension. An app that has gone is listed with `available: false`.
+fn open_with_list(settings: &Settings) -> Vec<Value> {
+    let installed = editors::installed();
+    settings
+        .open_with
+        .iter()
+        .map(|(extension, app)| {
+            let editor = installed.iter().map(|found| found.editor).chain(editors::EDITORS).find(|editor| editor.id == app);
+            let companion = editors::COMPANIONS.iter().find(|companion| companion.id == app);
+            let available = installed.iter().any(|found| found.editor.id == app)
+                || editors::companion_bundle(app, &mac::bundle_for_id).is_some() || editors::app_is_there(Path::new(app));
+            let name = editor.map(|editor| editor.name.to_string()).or(companion.map(|companion| companion.name.to_string()))
+                .unwrap_or_else(|| mac::App::named_by(Path::new(app)));
+            json!({"extension": extension, "app": app, "name": name, "available": available})
+        })
+        .collect()
+}
+
+/// Settings → file types: `app` now opens files with this extension. Accepted only when it is an installed code editor or
+/// companion app (an id), or an app the system lists for a file of this type: `path` is such a file, as the page has it.
+/// Replies with the list as `settings_info`'s `openWith`. Off the main thread, and the settings are locked only for the
+/// change, not for asking the system or writing the file.
+#[tauri::command]
+async fn set_open_with(shell: State<'_, Arc<Shell>>, extension: String, app: String, path: String) -> Result<Vec<Value>, String> {
+    let shell = shell.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&path).is_absolute() || settings::extension_of(&path) != settings::extension_key(&extension) {
+            return Err("That file isn't of this type.".to_string());
+        }
+        let listed = listed_apps(&path, false);
+        if !editors::may_choose(&app, &editors::installed(), &listed, &mac::bundle_for_id) {
+            return Err("That app isn't one this file type can be opened with.".to_string());
+        }
+        shell.update_settings(|settings| settings.set_open_with(&extension, &app))?;
+        let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Ok(open_with_list(&settings))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Settings → file types: this extension opens in the system's default again. Replies as `set_open_with` does.
+#[tauri::command]
+async fn clear_open_with(shell: State<'_, Arc<Shell>>, extension: String) -> Result<Vec<Value>, String> {
+    let shell = shell.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        shell.update_settings(|settings| {
+            settings.clear_open_with(&extension);
+            Ok(())
+        })?;
+        let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Ok(open_with_list(&settings))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Ctrl+C on a result: the file on the clipboard, to paste in a file manager, a mail or a chat.
@@ -514,6 +747,127 @@ fn debug_report(app: AppHandle, shell: State<'_, Arc<Shell>>, report: Value) {
     }
 }
 
+// MARK: Filters and limits (the Settings page's commands)
+
+/// What the filters page edits before it saves.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct FiltersDraft {
+    ignore: String,
+    presets: Option<crawl::Presets>,
+    code_types: Option<settings::CodeTypes>,
+}
+
+fn presets_json(presets: &crawl::Presets) -> Value {
+    json!(crawl::ALL_PRESETS.iter().map(|preset| {
+        let info = crawl::preset_info(*preset);
+        json!({"name": preset, "on": presets.is_on(*preset), "default": info.default_on, "reason": info.reason, "patterns": info.patterns})
+    }).collect::<Vec<_>>())
+}
+
+/// The filters now: the ignore list, the presets (as the crawl names them, with their defaults) and the code file types.
+#[tauri::command]
+fn filters_get(shell: State<'_, Arc<Shell>>) -> Value {
+    let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    json!({"ignore": settings.ignore, "presets": presets_json(&settings.presets), "codeTypes": settings.code_types.0,
+           "skipTypes": settings.skip_types, "mostLines": crawl::MAX_LINES})
+}
+
+/// The problems of the ignore list's lines, by line: `[{"line": 3, "text": "…", "problem": "…"}]`.
+#[tauri::command]
+fn filters_check(ignore: String) -> Vec<Value> {
+    let lines: Vec<String> = ignore.lines().map(str::to_string).collect();
+    crawl::check_lines(&lines).into_iter().map(|problem| {
+        let (kind, message) = match &problem.kind {
+            crawl::LineProblemKind::Invalid { message } => ("invalid", message.clone()),
+            crawl::LineProblemKind::NeverBroughtBack { under } => ("never_brought_back", format!("{under} is left out above it, so this can't bring it back")),
+            crawl::LineProblemKind::TooMany => ("too_many", format!("only the first {} lines are used", crawl::MAX_LINES)),
+        };
+        json!({"line": problem.line, "text": problem.text, "kind": kind, "problem": message})
+    }).collect()
+}
+
+/// How many files the draft keeps and leaves out, by reason and by extension, per folder. Off the main thread; a newer
+/// count ends this one, and 30 seconds is the most it runs.
+#[tauri::command]
+async fn filters_count(shell: State<'_, Arc<Shell>>, draft: FiltersDraft) -> Result<Value, String> {
+    const LONGEST: Duration = Duration::from_secs(30);
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(older) = shell.count_cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(cancel.clone()) {
+        older.store(true, Ordering::SeqCst);
+    }
+    let mut settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    settings.ignore = draft.ignore;
+    if let Some(presets) = draft.presets { settings.presets = presets; }
+    if let Some(types) = draft.code_types { settings.code_types = types; }
+    let config = engines::rust_config(&settings, &shell.folders(), &shell.code_folders());
+    let timer = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LONGEST);
+        timer.store(true, Ordering::SeqCst);
+    });
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crawl::Plan::new(&config).count(crawl::CountLimits { max_time: LONGEST, ..crawl::CountLimits::default() }, &cancel)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let roots: Vec<Value> = report.roots.iter().map(|root| json!({
+        "root": root.root.display().to_string(), "kept": root.kept, "keptByType": root.kept_by_type,
+        "removed": root.removed.iter().map(|(reason, removed)| (reason.to_string(), json!({"files": removed.files, "byType": removed.by_type}))).collect::<serde_json::Map<_, _>>(),
+    })).collect();
+    Ok(json!({"roots": roots, "atLeast": report.at_least, "unavailable": report.unavailable.iter().map(|place| place.path.display().to_string()).collect::<Vec<_>>()}))
+}
+
+/// Saves the draft. Indexing restarts only when something changed, and what the filters now leave out leaves the index.
+#[tauri::command]
+fn filters_save(app: AppHandle, shell: State<'_, Arc<Shell>>, draft: FiltersDraft) -> Result<bool, String> {
+    let changed = shell.update_settings(|settings| {
+        let before = (settings.ignore.clone(), settings.presets, settings.code_types.clone());
+        settings.ignore = draft.ignore.clone();
+        if let Some(presets) = draft.presets { settings.presets = presets; }
+        if let Some(types) = draft.code_types.clone() { settings.code_types = types; }
+        Ok(before != (settings.ignore.clone(), settings.presets, settings.code_types.clone()))
+    })?;
+    if changed {
+        shell.prune.store(true, Ordering::SeqCst);
+        apply_folders(&app);
+    }
+    Ok(changed)
+}
+
+fn limits_view(limits: &governor::Limits, changes: &[String]) -> Value {
+    json!({"limits": limits, "defaults": governor::Limits::default(), "changes": changes,
+           "ranges": {"memoryMb": [governor::MIN_MEMORY_MB, governor::MAX_MEMORY_MB], "minBatteryPercent": [0, governor::MAX_MIN_BATTERY],
+                      "threads": [1, governor::System::new().perf_cores()]}})
+}
+
+#[tauri::command]
+fn limits_get(shell: State<'_, Arc<Shell>>) -> Value {
+    let settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    limits_view(&engines::rust_limits(&settings), &[])
+}
+
+/// Saves the limits (the hours stay where they are); what didn't fit is brought into range and said. The Rust engine
+/// restarts only when the limits it was given differ.
+#[tauri::command]
+fn limits_save(app: AppHandle, shell: State<'_, Arc<Shell>>, draft: governor::Limits) -> Result<Value, String> {
+    let clamped = draft.clamped(governor::System::new().perf_cores());
+    let mut limits = clamped.limits;
+    let changes: Vec<String> = clamped.changes.iter().map(ToString::to_string).collect();
+    let changed = shell.update_settings(|settings| {
+        // The hours are the shell's own fields.
+        limits.index_hours_on = settings.index_hours_on;
+        limits.index_hours = governor::Hours { start: settings.index_hours.start, end: settings.index_hours.end };
+        let before = settings.limits;
+        settings.limits = limits;
+        Ok(before != limits)
+    })?;
+    if changed {
+        run_index(&app);
+    }
+    Ok(limits_view(&limits, &changes))
+}
+
 // MARK: The window's commands
 
 /// What the window shows besides results: the folders searched, the shortcut (none where the person has to add one),
@@ -609,6 +963,12 @@ fn show_window_or_setup(app: &AppHandle) {
 }
 
 fn main() {
+    // The preview's worker: the same program, started to color text and nothing else. First, before Tauri, the single-instance
+    // check or any window.
+    if std::env::args().nth(1).as_deref() == Some(preview_worker::ARG) {
+        preview_worker::run();
+        return;
+    }
     let options = match Options::from_args() {
         Ok(options) => options,
         Err(error) => {
@@ -648,15 +1008,16 @@ fn main() {
         )
         .setup(move |app| setup(app, options))
         .invoke_handler(tauri::generate_handler![
-            ask, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
+            ask, estimate, folders_access, open_privacy_settings, filters_get, filters_check, filters_count, filters_save, limits_get, limits_save, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
-            remove_code_folder, turn_off_code, set_code_editor, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
-            set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses
+            remove_code_folder, turn_off_code, set_code_editor, set_structure, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
+            set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
+            set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
         ])
         .build(tauri::generate_context!())
-        .expect("DigUp couldn't start");
+        .expect("Search Anything couldn't start");
     app.run(|app, event| match event {
         tauri::RunEvent::Exit => {
             stop_helpers(app);
@@ -693,26 +1054,53 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     } else {
         options.code_roots.iter().map(|root| root.display().to_string()).collect()
     };
-    let mut search_args = vec!["search-service".to_string()];
-    search_args.extend(options.index.iter().flat_map(|index| ["--index".to_string(), index.display().to_string()]));
-    search_args.extend(folder_arguments(&settings, &code_folders));
-    search_args.extend(roots);
-    let search = SearchService::new(
-        Launch {
-            program: options.helper.clone(),
-            args: search_args,
-            env: options.models.iter().map(|models| ("DIGUP_MODELS".to_string(), models.display().to_string())).collect(),
-            log: Some(logs.join("search.log")),
-            background: false,   // it answers typing
-        },
+    let shared_folders = Arc::new(Mutex::new(Folders {
+        roots: roots.clone(),
+        skipped: settings.skipped.clone(),
+        types: settings.skip_types.clone(),
+        code_roots: code_folders.clone(),
+        code_skipped: settings.code_skipped.clone(),
+        ignore: engines::ignore_lines(&settings),
+    }));
+    // The Swift searcher: the main folders and what is left out, no code folder (code is the Rust engine's).
+    let mut swift_args = engines::swift_index_arguments(&settings, &roots, false, &[]);
+    swift_args[0] = "search-service".to_string();
+    swift_args.retain(|arg| arg != "--backfill");
+    // The Rust searcher: its folders come as a `folders` request each time it starts (it ends by itself when idle).
+    let mut rust_args = vec!["search-service".to_string()];
+    if settings.processor_only {
+        rust_args.extend(["--device".to_string(), "cpu".to_string()]);
+    }
+    let told = |engine: Engine| {
+        let shared = shared_folders.clone();
+        move || vec![shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(engine)]
+    };
+    let rust_search = SearchService::new(
+        Helper::for_engine(&options, Engine::Rust, settings.processor_only).launch(rust_args, logs.join("engine-search.log"), false),
         {
             let app = handle.clone();
-            move |event| search_event(&app, event)
+            move |event| search_event(&app, Engine::Rust, event)
         },
-    );
-    let index = IndexService::new({
+    )
+    .told_on_start(told(Engine::Rust));
+    let swift_search = SearchService::new(
+        // Not in the background: it answers typing.
+        Helper::new(&options, settings.processor_only).launch(swift_args, logs.join("search.log"), false),
+        {
+            let app = handle.clone();
+            move |event| search_event(&app, Engine::Swift, event)
+        },
+    )
+    .told_on_start(told(Engine::Swift));
+    let swift_files = Arc::new(AtomicU64::new(0));
+    let searchers = Searchers::new(rust_search, swift_search, shared_folders, options.index.clone(), swift_files.clone());
+    let swift_index = IndexService::new({
         let app = handle.clone();
-        move |event| index_event(&app, event)
+        move |event| index_event(&app, Engine::Swift, event)
+    });
+    let rust_index = IndexService::new({
+        let app = handle.clone();
+        move |event| index_event(&app, Engine::Rust, event)
     });
     let model = ModelDownload::new({
         let app = handle.clone();
@@ -729,14 +1117,24 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         options,
         settings: Mutex::new(settings),
         settings_path,
+        save_lock: Mutex::new(()),
         shortcut: hotkey::method(),
         wayland: wayland::active(),
         panel_label: Mutex::new(PANEL),
-        search,
-        index,
+        searchers,
+        swift_index,
+        rust_index,
+        turns: Mutex::default(),
+        run_lock: Mutex::new(()),
+        swift_launch_ready: Mutex::new(None),
+        swift_files,
+        rust_crashes: Mutex::default(),
+        engine_said: AtomicBool::new(false),
+        count_cancel: Mutex::new(None),
         model,
         model_state: Mutex::new(json!({"state": "checking"})),
         watcher: Mutex::new(None),
+        rust_main_watcher: Mutex::new(None),
         code_watcher: Mutex::new(None),
         status: Mutex::new(Status::default()),
         status_item: Mutex::new(None),
@@ -744,7 +1142,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         pause_item: Mutex::new(None),
         tray_menu: Mutex::new(None),
         update_item: Mutex::new(None),
-        updates: updates::Updates::default(),
+        updates: updates::Updates::new(updates::available_here(&handle)),
         tray_look: Mutex::new(None),
         tray_host: Mutex::new(None),
         reloaded: Mutex::new(Instant::now()),
@@ -797,22 +1195,32 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     let warm = shell.clone();
     let counted = handle.clone();
     tauri::async_runtime::spawn(async move {
-        if let Ok(reply) = warm.search.ask(json!({"op": "status"})).await {
+        let (rust, swift) = warm.searchers.status_parts().await;
+        if let Some(state) = rust.as_ref().map(|reply| reply["index_state"].clone()) {
+            warm.status.lock().unwrap().set_index_state(&state);
+        }
+        {
             // What's indexed already, before any index helper says (none runs while indexing is held or paused).
-            {
-                let mut status = warm.status.lock().unwrap();
-                if status.files == 0 && reply["files"].is_u64() {
-                    status.apply(&json!({"event": "counts", "files": reply["files"], "searchable": reply["searchable"],
-                                         "pending": reply["pending"], "unfinished": reply["unfinished"]}));
-                    if status.activity == status::Activity::Starting && (status.paused || status.held_until.is_some()) {
-                        status.activity = status::Activity::Idle;
-                    }
+            let mut status = warm.status.lock().unwrap();
+            if status.files == 0 {
+                for (engine, reply) in [(Engine::Rust, rust), (Engine::Swift, swift)] {
+                    let Some(reply) = reply.filter(|reply| reply["files"].is_u64()) else { continue };
+                    status.apply_from(engine, &json!({"event": "counts", "files": reply["files"], "searchable": reply["searchable"],
+                                                      "pending": reply["pending"], "unfinished": reply["unfinished"]}));
+                }
+                if status.activity == status::Activity::Starting && (status.paused || status.held_until.is_some()) {
+                    status.activity = status::Activity::Idle;
                 }
             }
-            changed(&counted);
         }
+        warm.swift_files.store(warm.status.lock().unwrap().engine_files(Engine::Swift), Ordering::Relaxed);
+        changed(&counted);
     });
-    if let Err(error) = shell.model.run(&shell.download_launch()) {
+    if shell.options.models.borrowed {
+        // DigUp's model files are all there and are only read: nothing to fetch, and nothing may be written there.
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move { model_event(&handle, json!({"event": "done"})) });
+    } else if let Err(error) = shell.model.run(&shell.download_launch()) {
         model_event(&handle, json!({"event": "error", "message": error}));
     }
     if !shell.folders().is_empty() || !shell.code_folders().is_empty() {
@@ -855,78 +1263,193 @@ fn apply_folders(app: &AppHandle) {
     for folder in &folders {
         let _ = app.asset_protocol_scope().allow_directory(folder, true);
     }
-    let request = folders_request(&shell);
-    let search = shell.clone();
+    let (folders, search) = (search_folders(&shell), shell.clone());
     tauri::async_runtime::spawn(async move {
-        let _ = search.search.ask(request).await;
+        search.searchers.set_folders(folders).await;
     });
     watch_folders(app);
 }
 
-/// The search service's "folders": what it searches (without code folders, it closes the code index).
-fn folders_request(shell: &Shell) -> Value {
-    let settings = shell.settings.lock().unwrap().clone();
-    json!({"op": "folders", "roots": shell.folders(), "skipped": settings.skipped, "types": settings.skip_types,
-           "code_roots": shell.code_folders(), "code_skipped": settings.code_skipped})
-}
-
-/// Watches the folders and code search's, and indexes them now when the model is in.
+/// Watches the folders and code search's, and indexes them now when the model is in. The Swift engine is woken by changes
+/// to the files it owns (not plain text); the Rust engine's watchers use the crawl's own judgement of what could matter
+/// and pass the paths on (`changed`).
 fn watch_folders(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let folders: Vec<PathBuf> = shell.folders().iter().map(PathBuf::from).collect();
     let code_folders: Vec<PathBuf> = shell.code_folders().iter().map(PathBuf::from).collect();
-    let (skipped, code_skipped) = {
-        let settings = shell.settings.lock().unwrap();
-        (settings.skipped.iter().map(PathBuf::from).collect(), settings.code_skipped.iter().map(PathBuf::from).collect())
-    };
+    let skipped: Vec<PathBuf> = shell.settings.lock().unwrap().skipped.iter().map(PathBuf::from).collect();
     changed(app);
-    let index = shell.options.index_folder();
+    let index = Some(shell.options.index.clone());
     *shell.watcher.lock().unwrap() = (!folders.is_empty()).then(|| {
         let app = app.clone();
-        FolderWatcher::start(&folders, skipped, index.clone(), Duration::from_secs(2), Duration::MAX, move || run_index(&app))
+        FolderWatcher::start_dropping(&folders, skipped, index.clone(), Duration::from_secs(2), watcher::LONGEST_WAIT,
+                                      |path| engines::rust_owns_extension(settings::extension_of(&path.to_string_lossy()).as_deref().unwrap_or("")),
+                                      move || run_swift(&app))
+    });
+    // The Rust engine: one watcher for the plain text in the main folders (soon after a change), one for code (a minute
+    // after the code goes quiet, as before), each over the same config the engine is given.
+    let settings = shell.settings.lock().unwrap().clone();
+    let config = engines::rust_config(&settings, &shell.folders(), &shell.code_folders());
+    let (mut main_config, mut code_config) = (config.clone(), config);
+    main_config.code.clear();
+    code_config.main.clear();
+    *shell.rust_main_watcher.lock().unwrap() = (!folders.is_empty()).then(|| {
+        let app = app.clone();
+        FolderWatcher::start_planned(main_config, index.clone().map(|index| options::text_index(&index)), Duration::from_secs(2),
+                                     watcher::LONGEST_WAIT, move |paths| run_rust(&app, paths))
     });
     *shell.code_watcher.lock().unwrap() = (!code_folders.is_empty()).then(|| {
         let app = app.clone();
-        FolderWatcher::start(&code_folders, code_skipped, index, Duration::from_secs(60), Duration::from_secs(600),
-                             move || sync_code(&app))
+        FolderWatcher::start_planned(code_config, index.clone().map(|index| options::text_index(&index)), Duration::from_secs(60),
+                                     Duration::from_secs(600), move |paths| run_rust(&app, paths))
     });
-    if !folders.is_empty() || !code_folders.is_empty() || shell.prune.load(Ordering::SeqCst) {
-        run_index(app);
-    }
+    // Also with no folder left: a helper still running is ended there, and nothing is started.
+    run_index(app);
 }
 
-/// Indexing may run: there's a model and a folder (from setup's folders step on), the speed check isn't running, and
-/// indexing isn't paused or waiting for its hours.
-fn may_index(shell: &Shell) -> bool {
-    // Removing the last folder still needs a helper to prune the index, even without a model.
-    (shell.prune.load(Ordering::SeqCst)
-        || ((!shell.folders().is_empty() || !shell.code_folders().is_empty()) && shell.model_ready()))
+/// Indexing may run for `engine`: there's a model and a folder (from setup's folders step on), the speed check isn't
+/// running, and indexing isn't paused. The Swift engine also waits for its hours; the Rust engine is given the hours in
+/// its limits and holds itself, so they aren't asked twice.
+fn may_index(shell: &Shell, engine: Engine) -> bool {
+    // Removing a folder needs a helper to prune the index, even without a model; with no folder at all, nothing starts.
+    engines::may_start(!shell.folders().is_empty() || !shell.code_folders().is_empty(), shell.prune.load(Ordering::SeqCst),
+                       shell.model_ready())
         && !shell.measuring.load(Ordering::SeqCst) && !shell.quitting.load(Ordering::SeqCst) && {
             let status = shell.status.lock().unwrap();
-            !status.paused && status.held_until.is_none()
+            !status.paused && (engine == Engine::Rust || status.held_until.is_none())
         }
 }
 
-/// Has the index helper sync and index.
+/// What a start of indexing is for.
+enum Work {
+    /// Everything: the Rust engine first, the Swift engine when it has said idle.
+    All,
+    /// These paths changed in the Rust engine's folders (none: look at everything).
+    Rust(Vec<PathBuf>),
+    /// Something changed in the Swift engine's files.
+    Swift,
+}
+
+/// Has the engines sync and index, the Rust engine first. Off the calling thread: stopping the other engine and
+/// working out what the Swift engine has to read can take a while.
 fn run_index(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>();
-    if !may_index(&shell) {
+    let app = app.clone();
+    std::thread::spawn(move || start_indexing(&app, Work::All));
+}
+
+fn run_rust(app: &AppHandle, paths: Vec<PathBuf>) {
+    let app = app.clone();
+    std::thread::spawn(move || start_indexing(&app, Work::Rust(paths)));
+}
+
+fn run_swift(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || start_indexing(&app, Work::Swift));
+}
+
+/// Does what the turns say: the Swift helper stops (its present stop) or starts.
+fn take_turns(shell: &Shell, app: &AppHandle, turns: Vec<Turn>) {
+    for turn in turns {
+        match turn {
+            Turn::StopSwift => shell.swift_index.stop(),
+            Turn::SwiftBackfill(on) => {
+                // A helper that has just gone: nothing to tell, and its next start begins with the backfill on.
+                let _ = shell.swift_index.command(if on { "backfill on" } else { "backfill off" });
+            }
+            Turn::StartSwift => {
+                let launch = shell.swift_launch_ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                if let Some(launch) = launch {
+                    if let Err(error) = shell.swift_index.run(&launch) {
+                        set_status(app, &format!("Indexing couldn't start: {error}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn start_indexing(app: &AppHandle, work: Work) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let _one = shell.run_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prune = matches!(work, Work::All) && shell.prune.load(Ordering::SeqCst) && may_index(&shell, Engine::Rust);
+    if prune {
+        shell.prune.store(false, Ordering::SeqCst);
+    }
+    if matches!(work, Work::All | Work::Rust(_)) {
+        start_rust(&shell, app, &work, prune);
+    }
+    if matches!(work, Work::All | Work::Swift) {
+        want_swift(&shell, app, prune);
+    }
+}
+
+/// The Rust engine's turn: the Swift one stops first, then it is started, or told what changed.
+fn start_rust(shell: &Arc<Shell>, app: &AppHandle, work: &Work, prune: bool) {
+    // A prune alone is no reason to start: with no folder the engine would only say `prune_skipped`.
+    let wanted = !shell.folders().is_empty() || !shell.code_folders().is_empty();
+    if !wanted {
+        // The last folder is gone: a running helper ends and none starts (it would only say `prune_skipped`).
+        shell.rust_index.stop();
+        let turns = shell.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rust_said(&json!({"event": "ended"}));
+        take_turns(shell, app, turns);
+    }
+    if !wanted || !may_index(shell, Engine::Rust) {
+        shell.status.lock().unwrap().set_enabled(Engine::Rust, wanted && !shell.status.lock().unwrap().paused);
+        changed(app);
         return;
     }
-    if let Err(error) = shell.index.run(&shell.index_launch()) {
+    let launch = match shell.rust_launch(prune) {
+        Ok(launch) => launch,
+        Err(error) => {
+            // The Swift part goes on, and the person is told.
+            shell.status.lock().unwrap().set_enabled(Engine::Rust, false);
+            if !shell.engine_said.swap(true, Ordering::SeqCst) {
+                eprintln!("digup-shell: {error}");
+            }
+            set_status(app, &format!("Code and text files can't be indexed: {error}"));
+            return;
+        }
+    };
+    shell.status.lock().unwrap().set_enabled(Engine::Rust, true);
+    let turns = shell.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rust_commanded();
+    take_turns(shell, app, turns);
+    let told = match work {
+        Work::Rust(paths) if shell.rust_index.is_running_as(&launch) => {
+            let line = if paths.is_empty() || paths.len() > watcher::MOST_PATHS {
+                "sync".to_string()
+            } else {
+                format!("changed {}", json!(paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>()))
+            };
+            shell.rust_index.tell(&line)
+        }
+        _ => shell.rust_index.run(&launch),
+    };
+    if let Err(error) = told {
         set_status(app, &format!("Indexing couldn't start: {error}"));
     }
 }
 
-/// Code changed in code search's folders: the code index syncs.
-fn sync_code(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>();
-    if !may_index(&shell) {
-        return;
+/// The Swift engine wants a turn (or no longer has anything to read): it starts once the Rust engine has said idle.
+fn want_swift(shell: &Arc<Shell>, app: &AppHandle, prune: bool) {
+    let launch = if may_index(shell, Engine::Swift) { shell.swift_launch(prune) } else { None };
+    shell.status.lock().unwrap().set_enabled(Engine::Swift, launch.is_some());
+    *shell.swift_launch_ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = launch.clone();
+    let (turns, running) = {
+        let mut turns = shell.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let actions = turns.want_swift(launch.is_some());
+        (actions, turns.swift_running())
+    };
+    let none_to_take = turns.is_empty();
+    take_turns(shell, app, turns);
+    // Already running: the same folders sync again, other ones start it anew.
+    if none_to_take && running {
+        if let Some(launch) = launch {
+            if let Err(error) = shell.swift_index.run(&launch) {
+                set_status(app, &format!("Indexing couldn't start: {error}"));
+            }
+        }
     }
-    if let Err(error) = shell.index.sync_code(&shell.index_launch()) {
-        set_status(app, &format!("Indexing couldn't start: {error}"));
-    }
+    changed(app);
 }
 
 /// Deletes the code index once code search is off (the helpers have let it go: the search service closes it when its
@@ -940,12 +1463,11 @@ fn delete_code_index(shell: &Arc<Shell>) {
                 return;   // turned on again meanwhile
             }
             let files = shell.code_index_files();
-            if files.iter().all(|file| std::fs::remove_file(file).is_ok() || !file.exists()) {
-                let mut settings = shell.settings.lock().unwrap();
-                if settings.delete_code_index {
+            if files.iter().all(|file| !file.exists() || std::fs::remove_dir_all(file).is_ok()) {
+                let _ = shell.update_settings(|settings| {
                     settings.delete_code_index = false;
-                    let _ = settings.save(&shell.settings_path);
-                }
+                    Ok(())
+                });
                 return;
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -956,8 +1478,9 @@ fn delete_code_index(shell: &Arc<Shell>) {
 fn stop_helpers(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
     shell.model.stop();
-    shell.index.stop();
-    shell.search.stop();
+    shell.swift_index.stop();
+    shell.rust_index.stop();
+    shell.searchers.stop();
 }
 
 fn quit(app: &AppHandle) {
@@ -975,7 +1498,7 @@ fn quit(app: &AppHandle) {
 fn make_panel(app: &AppHandle, centered: bool) -> tauri::Result<()> {
     let (label, page) = if centered { (CENTERED_PANEL, "index.html?fills") } else { (PANEL, "index.html") };
     let panel = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
-        .title("DigUp")
+        .title("Search Anything")
         .inner_size(PANEL_WIDTH, FIELD_HEIGHT)
         .decorations(false)
         .transparent(true)
@@ -1052,6 +1575,11 @@ fn show_panel(app: &AppHandle) {
     let _ = panel.show();
     let _ = panel.set_focus();
     let _ = panel.emit("panel-shown", ());
+    // The Rust searcher starts and loads its model now, while the person types.
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    if !shell.quitting.load(Ordering::SeqCst) && (!shell.code_folders().is_empty() || !shell.folders().is_empty()) {
+        tauri::async_runtime::spawn(async move { shell.searchers.warm().await });
+    }
     if cfg!(debug_assertions) {
         println!("panel: shown");
     }
@@ -1082,7 +1610,7 @@ fn show_window(app: &AppHandle) -> tauri::Result<()> {
     // Debug runs look at it hidden: a window on screen takes the keyboard.
     let hidden = shell.options.debug_window.is_some() && !shell.options.debug_show;
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("window.html".into()))
-        .title("DigUp")
+        .title("Search Anything")
         .min_inner_size(820.0, 520.0)
         .visible(false);
     // Where it was left, at the size it had, while that's still on a screen; else sized to this screen, centered.
@@ -1182,7 +1710,7 @@ fn show_setup(app: &AppHandle) -> tauri::Result<()> {
     }
     let hidden = app.state::<Arc<Shell>>().options.debug_setup;
     WebviewWindowBuilder::new(app, "setup", WebviewUrl::App("setup.html".into()))
-        .title("Set Up DigUp")
+        .title("Set Up Search Anything")
         .inner_size(720.0, 600.0)
         .resizable(false)
         .maximizable(false)
@@ -1201,7 +1729,7 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
     }
     let options = &app.state::<Arc<Shell>>().options;
     WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-        .title("DigUp Settings")
+        .title("Search Anything Settings")
         .inner_size(660.0, 620.0)
         .resizable(false)
         .maximizable(false)
@@ -1234,12 +1762,14 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
         "code": {
             "folders": shell.code_folders(),
             "skipped": settings.code_skipped,
+            "structure": settings.code_enhance.iter().filter(|(_, on)| on.structure).map(|(folder, _)| folder.clone()).collect::<Vec<_>>(),
             "editor": if settings.code_editor == "default" { "default" } else {
-                editors::chosen(&settings.code_editor).map(|(editor, _)| editor.id).unwrap_or("default")
+                editors::chosen(&settings.code_editor).map(|found| found.editor.id).unwrap_or("default")
             },
-            "editors": editors::installed().iter().map(|(editor, _)| json!({"id": editor.id, "name": editor.name}))
+            "editors": editors::installed().iter().map(|found| json!({"id": found.editor.id, "name": found.editor.name}))
                 .collect::<Vec<_>>(),
         },
+        "openWith": open_with_list(&settings),
         "state": shell.snapshot(),
         "updateChecks": !settings.update_checks_off,
         "installsUpdates": updates::installs_itself(),
@@ -1249,27 +1779,62 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
     })
 }
 
-/// Where the model and the index are, and how big the index is on disk (its database and write-ahead log).
-fn storage(shell: &Shell) -> Value {
-    let index = shell.options.index_folder();
-    let size = |name: &str| -> u64 {
-        let Some(index) = &index else { return 0 };
-        ["", "-wal", "-shm"].iter().filter_map(|end| std::fs::metadata(index.join(format!("{name}{end}"))).ok()).map(|file| file.len()).sum()
-    };
-    let models = shell.options.models.clone().or_else(|| {
-        if cfg!(windows) {
-            std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("DigUp").join("Models"))
-        } else {
-            let data = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-            data.map(|data| data.join("digup").join("Models"))
+/// The most folders and files `folder_bytes` looks at: the engine's folders hold a handful of files.
+const MOST_STORAGE_ENTRIES: usize = 10_000;
+/// How deep `folder_bytes` goes below the folder.
+const MOST_STORAGE_DEPTH: usize = 4;
+
+/// What the files in `folder` and below it take on disk (their sizes, links not followed). A folder that is not there is 0.
+fn folder_bytes(folder: &Path) -> u64 {
+    let mut total = 0;
+    let mut seen = 0;
+    let mut pending = vec![(folder.to_path_buf(), 0usize)];
+    while let Some((folder, depth)) = pending.pop() {
+        let Ok(listing) = std::fs::read_dir(&folder) else { continue };
+        for entry in listing.flatten() {
+            seen += 1;
+            if seen > MOST_STORAGE_ENTRIES {
+                return total;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_file() {
+                total += entry.metadata().map_or(0, |file| file.len());
+            } else if kind.is_dir() && depth < MOST_STORAGE_DEPTH {
+                pending.push((entry.path(), depth + 1));
+            }
         }
-    });
+    }
+    total
+}
+
+/// What the two indexes take: (documents, code). Documents are the Swift engine's `index.sqlite` (with its log and shared
+/// memory file, beside it in the index folder) and the Rust engine's `text/main` folder; code is the Rust engine's
+/// `text/code` folder. Whatever is in those folders counts.
+fn storage_bytes(index: &Path) -> (u64, u64) {
+    let swift: u64 = std::fs::read_dir(index)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("index.sqlite")))
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|file| file.is_file())
+        .map(|file| file.len())
+        .sum();
+    let text = options::text_index(index);
+    (swift + folder_bytes(&text.join("main")), folder_bytes(&text.join("code")))
+}
+
+/// Where the model and the index are, and how big the index is on disk.
+fn storage(shell: &Shell) -> Value {
+    let index = &shell.options.index;
+    let (documents, code) = storage_bytes(index);
     json!({
-        "index": index.as_ref().map(|folder| folder.display().to_string()),
-        "indexBytes": size("index.sqlite"),
-        "codeBytes": size("code.sqlite"),
-        "models": models.map(|folder| folder.display().to_string()),
+        "index": index.display().to_string(),
+        "indexBytes": documents,
+        "codeBytes": code,
+        "models": shell.options.models.folder.display().to_string(),
+        // DigUp's own model files, read where they are: nothing was downloaded for this app.
+        "modelsBorrowed": shell.options.models.borrowed,
     })
 }
 
@@ -1370,6 +1935,7 @@ fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<S
             shell.prune.store(true, Ordering::SeqCst);
         }
         settings.code_folders = folders;
+        settings.forget_enhance_of_removed_folders();
         settings.code_skipped = skipped;
         settings.delete_code_index = false;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
@@ -1390,9 +1956,7 @@ fn choose_code_folders(app: AppHandle) {
 fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
     let off = {
         let mut settings = shell.settings.lock().unwrap();
-        let inside = |path: &str| Path::new(path).starts_with(&folder);
-        settings.code_folders.retain(|path| path != &folder);
-        settings.code_skipped.retain(|path| !inside(path));
+        settings.remove_code_folder(&folder);
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
         settings.code_folders.is_empty()
     };
@@ -1412,15 +1976,18 @@ fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), Str
         let mut settings = shell.settings.lock().unwrap();
         settings.code_folders.clear();
         settings.code_skipped.clear();
+        settings.code_enhance.clear();
         settings.delete_code_index = true;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
     let shell = shell.inner().clone();
-    let request = folders_request(&shell);
+    let folders = search_folders(&shell);
     tauri::async_runtime::spawn(async move {
-        let _ = shell.search.ask(request).await;
-        // Stopped rather than asked to sync: one still reading code holds the code index until it's done.
-        shell.index.stop();
+        shell.searchers.set_folders(folders).await;
+        // The searcher lets go of the code index; and the Rust indexer is stopped rather than asked to sync, because one
+        // still reading code holds the code index until it's done.
+        shell.searchers.reload().await;
+        shell.rust_index.stop();
         watch_folders(&app);
         delete_code_index(&shell);
     });
@@ -1461,6 +2028,29 @@ fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), S
     let mut settings = shell.settings.lock().unwrap();
     settings.code_editor = editor;
     settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+}
+
+/// Settings → Code: "Understand classes and methods" for one code folder. The engine is given the new choice at once.
+#[tauri::command]
+fn set_structure(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, on: bool) -> Result<(), String> {
+    if !shell.code_folders().contains(&folder) {
+        return Err(format!("{folder} isn't one of the code folders"));
+    }
+    let changed = shell.update_settings(|settings| {
+        let before = settings.code_enhance.get(&folder).copied().unwrap_or_default();
+        let mut now = before;
+        now.structure = on;
+        if now == crawl::Enhance::default() {
+            settings.code_enhance.remove(&folder);
+        } else {
+            settings.code_enhance.insert(folder.clone(), now);
+        }
+        Ok(before != now)
+    })?;
+    if changed {
+        run_index(&app);
+    }
+    Ok(())
 }
 
 /// Settings → Folders: the folders skipped inside the ones searched.
@@ -1568,8 +2158,9 @@ fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) ->
         settings.processor_only = on;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
-    shell.search.stop();
-    shell.index.stop();
+    shell.searchers.stop();
+    shell.swift_index.stop();
+    shell.rust_index.stop();
     later(&app, run_index);
     Ok(())
 }
@@ -1617,25 +2208,28 @@ fn make_tray(app: &AppHandle, shell: &Arc<Shell>) -> tauri::Result<()> {
     // The shortcut beside Search… only where DigUp grabs it: elsewhere the desktop has it, maybe changed there.
     let accelerator = (shell.shortcut == Method::Grab).then(|| shell.hotkey());
     let search = MenuItem::with_id(app, "search", "Search…", true, accelerator.as_deref())?;
-    let open = MenuItem::with_id(app, "open", "Open DigUp", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open Search Anything", true, None::<&str>)?;
     let folders = MenuItem::with_id(app, "folders", "Choose Folders…", true, None::<&str>)?;
     let index = MenuItem::with_id(app, "index", "Index Now", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause Indexing", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let check = MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit DigUp", true, None::<&str>)?;
+    // No "Check for Updates…" in a build without an update feed (updates::available_here).
+    let check = shell.updates.here().then(|| MenuItem::with_id(app, "check", "Check for Updates…", true, None::<&str>)).transpose()?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Search Anything", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(
-        app,
-        &[&status, &separator, &search, &open, &folders, &index, &pause, &settings, &check,
-          &PredefinedMenuItem::separator(app)?, &quit_item],
-    )?;
+    let closing = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&status, &separator, &search, &open, &folders, &index, &pause, &settings];
+    if let Some(check) = &check {
+        items.push(check);
+    }
+    items.extend_from_slice(&[&closing, &quit_item]);
+    let menu = Menu::with_items(app, &items)?;
     // DigUp's logo, in its colors (tray_icon.rs).
     let look = tray_icon::Look::new(None, false);
     *shell.tray_look.lock().unwrap() = Some(look);
     TrayIconBuilder::with_id("digup")
         .icon(tray_icon::image(look))
-        .tooltip("DigUp")
+        .tooltip("Search Anything")
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -1704,9 +2298,14 @@ fn held_now(app: &AppHandle) {
     if before == held {
         return;
     }
+    // Only the Swift engine is stopped for the hours (its present behavior): the Rust engine has them in its limits and
+    // waits by itself.
     if held.is_some() {
         let stopping = shell.clone();
-        std::thread::spawn(move || stopping.index.stop());
+        std::thread::spawn(move || {
+            stopping.swift_index.stop();
+            stopping.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).want_swift(false);
+        });
     }
     changed(app);
     if held.is_none() {
@@ -1720,9 +2319,13 @@ fn set_paused(app: &AppHandle, paused: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     shell.status.lock().unwrap().paused = paused;
     if paused {
-        // It may take a moment to leave (up to two seconds): not on the main thread.
+        // They may take a moment to leave (up to two seconds each): not on the main thread.
         let stopping = shell.clone();
-        std::thread::spawn(move || stopping.index.stop());
+        std::thread::spawn(move || {
+            stopping.swift_index.stop();
+            stopping.rust_index.stop();
+            stopping.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).want_swift(false);
+        });
     }
     changed(app);
     if !paused {
@@ -1830,29 +2433,49 @@ fn update_line(app: &AppHandle, shell: &Shell) {
 
 // MARK: The helpers' events
 
-fn search_event(app: &AppHandle, event: Value) {
+fn search_event(app: &AppHandle, engine: Engine, event: Value) {
     if cfg!(debug_assertions) {
-        println!("search: {event}");
+        println!("search ({}): {event}", engine.name());
     }
     if event["event"] == "ready" {
         if let Some(index) = event["index"].as_str() {
             let _ = app.asset_protocol_scope().allow_directory(Path::new(index).join("previews"), false);
         }
     }
-    let _ = app.emit("helper", json!({"from": "search", "event": event}));
+    let _ = app.emit("helper", json!({"from": "search", "engine": engine.name(), "event": event}));
 }
 
-fn index_event(app: &AppHandle, event: Value) {
+fn index_event(app: &AppHandle, engine: Engine, event: Value) {
     if cfg!(debug_assertions) {
-        println!("index: {event}");
+        println!("index ({}): {event}", engine.name());
     }
-    app.state::<Arc<Shell>>().status.lock().unwrap().apply(&event);
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    {
+        let mut status = shell.status.lock().unwrap();
+        status.apply_from(engine, &event);
+        shell.swift_files.store(status.engine_files(Engine::Swift), Ordering::Relaxed);
+    }
+    // The turns: the Rust engine's words decide when the Swift one may start or must stop.
+    let turns = {
+        let mut turns = shell.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match engine {
+            Engine::Rust => turns.rust_said(&event),
+            Engine::Swift => {
+                if event["event"] == "ended" {
+                    turns.swift_ended();
+                    Vec::new()
+                } else {
+                    turns.swift_said(&event)
+                }
+            }
+        }
+    };
+    take_turns(&shell, app, turns);
     match event["event"].as_str().unwrap_or_default() {
         "file" | "rest" => reload(app, false),
         "idle" => {
             reload(app, true);
             // A debug run through setup searches once the first index is in.
-            let shell = app.state::<Arc<Shell>>();
             if let Some(query) = &shell.options.debug_query {
                 if shell.options.debug_setup && !shell.debug_query_sent.swap(true, Ordering::SeqCst) {
                     let label = *shell.panel_label.lock().unwrap();
@@ -1861,32 +2484,46 @@ fn index_event(app: &AppHandle, event: Value) {
             }
         }
         "exit" => reload(app, true),
-        "ended" => index_ended(app, &event),
+        "ended" => index_ended(app, engine, &event),
         _ => {}
     }
     changed(app);
-    let _ = app.emit("helper", json!({"from": "index", "event": event}));
+    let _ = app.emit("helper", json!({"from": "index", "engine": engine.name(), "event": event}));
 }
 
-/// The index helper ended by itself (helper.rs's "ended"). A sync asked of it as it was leaving (it exits a minute after
-/// it's done) still has to happen; its watchdog's exit (75: a file whose reading ran away, which the next helper skips)
-/// starts another, though not over and over if something else is wrong (as the Mac app's `Engine.helperExited`).
-fn index_ended(app: &AppHandle, event: &Value) {
+/// An index helper ended by itself (helper.rs's "ended"). A sync asked of it as it was leaving (it exits a minute after
+/// it's done) still has to happen. The Swift engine's watchdog exit (75: a file whose reading ran away, which the next
+/// helper skips) starts another, though not over and over if something else is wrong (as the Mac app's
+/// `Engine.helperExited`). The Rust engine's own exits 75 and 76 are answered by its supervisor and are no news here; a
+/// stop (77) waits for the person to change the limit; any other end is a crash, answered the same way as the Swift one's.
+fn index_ended(app: &AppHandle, engine: Engine, event: &Value) {
     const STOPPED_ON_FILE: i64 = 75;
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let again = if event["status"].as_i64() == Some(STOPPED_ON_FILE) {
-        let mut stops = shell.watchdog_stops.lock().unwrap();
+    let status = event["status"].as_i64();
+    let crashed = |stops: &Mutex<Vec<Instant>>| {
+        let mut stops = stops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         stops.retain(|stop| stop.elapsed() < Duration::from_secs(600));
         stops.push(Instant::now());
         if stops.len() > 3 {
-            eprintln!("digup-shell: indexing stopped on files 4 times in 10 min");
+            eprintln!("digup-shell: indexing stopped 4 times in 10 min");
         }
         stops.len() <= 3
-    } else {
-        event["owed"] == true && event["status"].as_i64() == Some(0)
+    };
+    let again = match engine {
+        Engine::Swift if status == Some(STOPPED_ON_FILE) => crashed(&shell.watchdog_stops),
+        Engine::Swift => event["owed"] == true && status == Some(0),
+        Engine::Rust => match status {
+            Some(0) => event["owed"] == true,
+            Some(77) => false,
+            Some(75 | 76) => true,
+            _ => crashed(&shell.rust_crashes),
+        },
     };
     if again {
-        run_index(app);
+        match engine {
+            Engine::Swift => run_swift(app),
+            Engine::Rust => run_rust(app, Vec::new()),
+        }
     }
 }
 
@@ -1954,11 +2591,8 @@ fn measure_then_index(app: &AppHandle) {
         }
         // The check itself waits (a minute at most) for other programs to settle: just after the model's download a
         // virus scanner reads the new files, and at a login everything starts at once.
-        let mut command = std::process::Command::new(&shell.options.helper);
-        command.args(["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"]).args(shell.index_arguments());
-        if let Some(models) = &shell.options.models {
-            command.env("DIGUP_MODELS", models);
-        }
+        let mut command = shell.helper().command(
+            ["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"].map(String::from).to_vec());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
         let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();
         if let Some(log) = log.as_ref().and_then(|log| log.try_clone().ok()) {
@@ -1977,7 +2611,7 @@ fn measure_then_index(app: &AppHandle) {
         });
         let reply = match output {
             Ok(output) => String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok())
-                .last().unwrap_or_else(|| json!({"event": "speed", "error": format!("exit {}", output.status)})),
+                .next_back().unwrap_or_else(|| json!({"event": "speed", "error": format!("exit {}", output.status)})),
             Err(error) => json!({"event": "speed", "error": error.to_string()}),
         };
         if let Some(mut log) = log {
@@ -2009,15 +2643,71 @@ fn reload(app: &AppHandle, now: bool) {
         *reloaded = Instant::now();
     }
     tauri::async_runtime::spawn(async move {
-        let reply = shell.search.ask(json!({"op": "reload"})).await;
-        if cfg!(debug_assertions) {
-            println!("search: reload {reply:?}");
-        }
+        shell.searchers.reload().await;
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch folder under the system's temporary folder, removed at the end of the test.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos());
+            let path = std::env::temp_dir().join(format!("search-anything-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+        fn write(&self, relative: &str, bytes: usize) {
+            let file = self.0.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, vec![0u8; bytes]).unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn documents_are_swifts_index_and_the_rust_main_folder_and_code_is_the_rust_code_folder() {
+        let index = Scratch::new("storage");
+        index.write("index.sqlite", 1000);
+        index.write("index.sqlite-wal", 200);
+        index.write("index.sqlite-shm", 30);
+        index.write("text/main/engine.sqlite", 4000);
+        index.write("text/main/engine.sqlite-wal", 500);
+        index.write("text/main/vectors-0001.f16", 60_000);
+        index.write("text/main/something-new", 7);
+        index.write("text/code/engine.sqlite", 8000);
+        index.write("text/code/engine.sqlite-shm", 9);
+        index.write("text/code/vectors-0001.f16", 70_000);
+        assert_eq!(super::storage_bytes(&index.0), (1230 + 64_507, 78_009));
+    }
+
+    #[test]
+    fn a_missing_folder_is_nothing() {
+        let index = Scratch::new("storage-missing");
+        index.write("text/code/engine.sqlite", 5);
+        assert_eq!(super::storage_bytes(&index.0), (0, 5));
+        assert_eq!(super::storage_bytes(&index.0.join("nowhere")), (0, 0));
+    }
+
+    #[test]
+    fn something_beside_the_index_in_its_folder_is_not_counted_as_documents() {
+        let index = Scratch::new("storage-beside");
+        index.write("index.sqlite", 10);
+        index.write("Models/big.gguf", 1_000_000);
+        index.write("settings.json", 99);
+        assert_eq!(super::storage_bytes(Path::new(&index.0)), (10, 0));
+    }
+
     #[test]
     fn login_entry_exec_is_replaced() {
         let entry = "[Desktop Entry]\nType=Application\nExec=/home/me/.local/opt/digup/usr/bin/digup-shell --at-login\nName=DigUp\n";

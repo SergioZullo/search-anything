@@ -1,0 +1,292 @@
+/* The preview of a text file (preview.js): its lines in color, the matched ones lit, or Markdown laid out. Shared by the
+   window's side pane, the big preview and the panel. The colors are decided here, by token class (the shell sends classes,
+   never colors); light and dark each keep every class at 4.5:1 or better on the page, on a lit line and on the focus line
+   (the ratios are in the report of the change that made this file). */
+
+.pv {
+  --pv-bg: #f7f7f8;
+  --pv-text: #1d1d1f;
+  --pv-lit: rgba(242, 162, 42, 0.12);
+  --pv-focus: rgba(242, 162, 42, 0.26);
+  --pv-focus-bar: #d97b1a;
+  --pv-mark: #ffe566;
+  --pv-mark-text: #1d1d1f;
+  --pv-number: #6e6e73;
+  --pv-line-color: rgba(0, 0, 0, 0.09);
+  --pv-chip: rgba(0, 0, 0, 0.06);
+  --pv-chip-on: rgba(10, 132, 255, 0.18);
+  --pv-link: #0a5fc0;
+  --pv-font: 11px;
+  --pv-height: 16px;
+  color-scheme: light;
+
+  --t-plain: #1d1d1f;
+  --t-keyword: #a3205f;
+  --t-string: #0b6a2e;
+  --t-comment: #565d68;
+  --t-number: #0b57ad;
+  --t-type: #7a4a00;
+  --t-function: #1f5c9c;
+  --t-constant: #9d3b00;
+  --t-operator: #4a4f57;
+  --t-tag: #a3205f;
+  --t-attribute: #7a4a00;
+  --t-variable: #3a4a85;
+  --t-cut: #565d68;
+}
+
+/* Dark: the system's choice, or the page's (data-theme on the preview; the static demo shows both side by side). */
+@media (prefers-color-scheme: dark) {
+  .pv:not([data-theme="light"]) {
+    color-scheme: dark;
+    --pv-bg: #1b1b1d;
+    --pv-text: #f2f2f7;
+    --pv-lit: rgba(242, 162, 42, 0.10);
+    --pv-focus: rgba(242, 162, 42, 0.20);
+    --pv-focus-bar: #f2a22a;
+    --pv-mark: #8a6a00;
+    --pv-mark-text: #ffffff;
+    --pv-number: #8e8e93;
+    --pv-line-color: rgba(255, 255, 255, 0.12);
+    --pv-chip: rgba(255, 255, 255, 0.1);
+    --pv-chip-on: rgba(10, 132, 255, 0.4);
+    --pv-link: #6cb2ff;
+
+    --t-plain: #f2f2f7;
+    --t-keyword: #ff85b8;
+    --t-string: #93d893;
+    --t-comment: #a7aeb8;
+    --t-number: #82bcff;
+    --t-type: #ffc66d;
+    --t-function: #8db1ff;
+    --t-constant: #ffa070;
+    --t-operator: #b4b9c2;
+    --t-tag: #ff85b8;
+    --t-attribute: #ffc66d;
+    --t-variable: #b8c4f5;
+    --t-cut: #a7aeb8;
+  }
+}
+.pv[data-theme="dark"] {
+  color-scheme: dark;
+  --pv-bg: #1b1b1d;
+  --pv-text: #f2f2f7;
+  --pv-lit: rgba(242, 162, 42, 0.10);
+  --pv-focus: rgba(242, 162, 42, 0.20);
+  --pv-focus-bar: #f2a22a;
+  --pv-mark: #8a6a00;
+  --pv-mark-text: #ffffff;
+  --pv-number: #8e8e93;
+  --pv-line-color: rgba(255, 255, 255, 0.12);
+  --pv-chip: rgba(255, 255, 255, 0.1);
+  --pv-chip-on: rgba(10, 132, 255, 0.4);
+  --pv-link: #6cb2ff;
+
+  --t-plain: #f2f2f7;
+  --t-keyword: #ff85b8;
+  --t-string: #93d893;
+  --t-comment: #a7aeb8;
+  --t-number: #82bcff;
+  --t-type: #ffc66d;
+  --t-function: #8db1ff;
+  --t-constant: #ffa070;
+  --t-operator: #b4b9c2;
+  --t-tag: #ff85b8;
+  --t-attribute: #ffc66d;
+  --t-variable: #b8c4f5;
+  --t-cut: #a7aeb8;
+}
+
+.pv {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--pv-bg);
+  color: var(--pv-text);
+  box-shadow: inset 0 0 0 0.5px var(--pv-line-color);
+  font-size: 12px;
+  text-align: left;
+}
+.pv.big { --pv-font: 13px; --pv-height: 19px; font-size: 13px; }
+.pv-loading { flex: 1; }
+/* Where the page centers its content, the preview fills it. */
+.picture > .pv, .view > .pv, .preview-picture > .pv { align-self: stretch; }
+
+.pv-head {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--pv-line-color);
+  font-size: 11px;
+  color: var(--pv-number);
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pv-lang { font-weight: 600; color: var(--pv-text); }
+.pv-spacer { flex: 1; }
+.pv-note { color: var(--pv-number); }
+.pv-btn, .pv-seg button {
+  font: inherit;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--pv-chip);
+  color: var(--pv-text);
+  cursor: pointer;
+}
+.pv-btn[aria-pressed="true"], .pv-seg button[aria-pressed="true"] { background: var(--pv-chip-on); }
+.pv-btn:active, .pv-seg button:active { filter: brightness(0.92); }
+.pv-seg { display: inline-flex; gap: 2px; }
+
+/* The lines: numbered as in the file, never wrapped (a long line scrolls sideways), tabs four wide. Each line has a fixed
+   height so that rows can be added above and below the part that is built first without moving anything. */
+.pv-lines {
+  overflow-anchor: none;   /* the page keeps the scroll position itself as rows are added above (preview.js); a browser that also anchors would move it twice */
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: auto;
+  padding: 4px 0;
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: var(--pv-font);
+  line-height: var(--pv-height);
+  tab-size: 4;
+  -moz-tab-size: 4;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+.pv-line {
+  display: flex;
+  height: var(--pv-height);
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+  padding-right: 12px;
+  white-space: pre;
+  /* Lines far from the screen aren't drawn (where the web view has it). */
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--pv-height);
+}
+.pv-line.lit { background: var(--pv-lit); }
+.pv-line.focus { background: var(--pv-focus); box-shadow: inset 3px 0 0 var(--pv-focus-bar); }
+.pv-number {
+  flex: none;
+  position: sticky;
+  left: 0;
+  box-sizing: content-box;
+  padding: 0 10px 0 8px;
+  text-align: right;
+  color: var(--pv-number);
+  background: var(--pv-bg);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pv-line.lit .pv-number { background: color-mix(in srgb, var(--pv-bg), #f2a22a 12%); }
+.pv-line.focus .pv-number { background: color-mix(in srgb, var(--pv-bg), #f2a22a 26%); }
+.pv-code { flex: none; }
+
+.t-plain { color: var(--t-plain); }
+.t-keyword { color: var(--t-keyword); }
+.t-string { color: var(--t-string); }
+.t-comment { color: var(--t-comment); font-style: italic; }
+.t-number { color: var(--t-number); }
+.t-type { color: var(--t-type); }
+.t-function { color: var(--t-function); }
+.t-constant { color: var(--t-constant); }
+.t-operator { color: var(--t-operator); }
+.t-tag { color: var(--t-tag); }
+.t-attribute { color: var(--t-attribute); }
+.t-variable { color: var(--t-variable); }
+.t-cut { color: var(--t-cut); font-style: italic; }
+.pv .m { background: var(--pv-mark); color: var(--pv-mark-text); border-radius: 2px; }
+
+/* Markdown, laid out. */
+.pv-md {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 14px 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.5;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+.pv.big .pv-md { font-size: 14px; padding: 12px 24px 24px; }
+.pv-md > :first-child { margin-top: 0; }
+.pv-md h1, .pv-md h2, .pv-md h3, .pv-md h4, .pv-md h5, .pv-md h6 { margin: 1em 0 0.4em; line-height: 1.25; }
+.pv-md h1 { font-size: 1.5em; }
+.pv-md h2 { font-size: 1.3em; }
+.pv-md h3 { font-size: 1.15em; }
+.pv-md h4, .pv-md h5, .pv-md h6 { font-size: 1em; }
+.pv-md p, .pv-md ul, .pv-md ol, .pv-md pre, .pv-md blockquote, .pv-md table { margin: 0.6em 0; }
+.pv-md ul, .pv-md ol { padding-left: 1.5em; }
+.pv-md li input { margin: 0 0.4em 0 -1.1em; vertical-align: middle; }
+/* A task has its checkbox where the bullet would be: no bullet behind it. */
+.pv-md li.pv-task { list-style: none; }
+.pv-md li.pv-task input { margin: 0 0.4em 0 -1.5em; }
+.pv-md blockquote { padding-left: 0.9em; border-left: 3px solid var(--pv-line-color); color: var(--pv-number); }
+.pv-md code, .pv-md .pv-raw {
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 0.92em;
+  padding: 0.05em 0.3em;
+  border-radius: 4px;
+  background: var(--pv-chip);
+}
+.pv-md pre { padding: 8px 10px; overflow: auto; border-radius: 6px; background: var(--pv-chip); white-space: pre; tab-size: 4; }
+.pv-md pre code, .pv-md pre.pv-raw { padding: 0; background: none; }
+.pv-md pre.pv-raw { color: var(--pv-number); }
+.pv-md table { border-collapse: collapse; }
+.pv-md th, .pv-md td { padding: 3px 9px; border: 1px solid var(--pv-line-color); text-align: left; }
+.pv-md th { background: var(--pv-chip); }
+.pv-md hr { border: 0; height: 1px; background: var(--pv-line-color); }
+.pv-md a.pv-link { color: var(--pv-link); text-decoration: underline; cursor: pointer; }
+.pv-md a.pv-dead { color: var(--pv-text); text-decoration: underline dotted; cursor: default; }
+.pv-md .pv-image { color: var(--pv-number); font-style: italic; }
+
+/* The menu of apps (Open With), where the page has no menu of its own. */
+.pv-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 190px;
+  max-height: 70vh;
+  overflow: auto;
+  padding: 5px;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #1d1d1f;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.14);
+  font-size: 13px;
+}
+@media (prefers-color-scheme: dark) { .pv-menu:not([data-theme="light"]) { background: #2c2c2e; color: #f2f2f7; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.16); } }
+.pv-menu[data-theme="dark"] { background: #2c2c2e; color: #f2f2f7; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.16); }
+.pv-menu[hidden] { display: none; }
+.pv-menu button {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pv-menu button:hover:not(:disabled) { background: #0a84ff; color: #ffffff; }
+.pv-menu button:disabled { opacity: 0.5; cursor: default; }
+.pv-menu hr { border: 0; height: 1px; margin: 5px 4px; background: rgba(128, 128, 128, 0.3); }
+.pv-menu .pv-menu-title { padding: 4px 10px; font-size: 11px; opacity: 0.6; }

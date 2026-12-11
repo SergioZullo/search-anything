@@ -1,4 +1,4 @@
-// DigUp's window on Windows and Linux (tried out on the Mac first), for the searches the panel is too small for: kind
+// Search Anything's window on Windows and Linux (tried out on the Mac first), for the searches the panel is too small for: kind
 // filters with what the query found of each kind, the results as a grid of pictures (code as a list), the selected
 // one in a preview pane with why it matched, and a status bar with indexing. Before a search it shows the home:
 // examples to try, what's indexed, the shortcut. The Mac app's search window (Sources/DigUpApp/SearchWindow.swift) is
@@ -325,6 +325,12 @@ function codeRow(hit, weaker) {
   const text = element("div", "text");
   const head = element("div", "head");
   head.append(element("span", "title", "‎" + nameOf(hit.path)));
+  const symbol = symbolOf(hit);
+  if (symbol) {
+    const name = element("span", "place", symbol.text);
+    if (symbol.kind) name.title = symbol.kind;
+    head.append(name);
+  }
   const place = placeOf(hit);
   if (place) head.append(element("span", "place", place));
   head.append(folderLine(folderOf(hit), "span"));
@@ -372,11 +378,16 @@ function wire(item, hit) {
   };
   item.onclick = () => select(hit.path);
   item.ondblclick = () => open(hit);
-  item.oncontextmenu = (event) => {
+  item.oncontextmenu = async (event) => {
     event.preventDefault();
     select(hit.path);
-    showMenu(event.clientX, event.clientY, [
+    const [x, y] = [event.clientX, event.clientY];
+    // The app that has an action of its own for this file (EazyMD for Markdown) goes above Open With.
+    const direct = await directAppFor(hit);
+    showMenu(x, y, [
       ["Open", () => open(hit)],
+      ...(direct ? [[`Open in ${direct.name}`, () => invoke("open_with", { path: hit.path, app: direct.id }).catch(failed)]] : []),
+      ["Open With…", () => showOpenWith(hit, x, y, showMenu, failed)],
       [`Show in ${FILE_MANAGER}`, () => reveal(hit)],
       null,
       ["Copy", () => invoke("copy_file", { path: hit.path }).catch(failed)],
@@ -470,7 +481,7 @@ function about() {
     const line = element("div", "line");
     const caps = element("span", "keycaps");
     for (const key of keysOf(state.info.hotkey)) caps.append(element("span", "keycap", key));
-    line.append(caps, element("span", "", "opens DigUp from any app"));
+    line.append(caps, element("span", "", "opens Search Anything from any app"));
     box.append(line);
   }
   return box;
@@ -508,7 +519,7 @@ function chooseFolders() {
   const button = element("button", "button primary", "Choose Folders…");
   button.onclick = () => invoke("choose_folders").catch(failed);
   return centered(brandMark(), element("h2", "", "Choose folders to search"),
-                  element("p", "", "DigUp only looks where you tell it to."), button);
+                  element("p", "", "Search Anything only looks where you tell it to."), button);
 }
 
 function nothingFound() {
@@ -529,7 +540,7 @@ function codeHintOrOff() {
     choose.onclick = () => invoke("choose_code_folders").catch(failed);
     actions.append(choose);
     return centered(icon, element("h3", "", "Code search is off"),
-                    element("p", "", "DigUp can find code by what it does, in folders you choose for it. Code gets an "
+                    element("p", "", "Search Anything can find code by what it does, in folders you choose for it. Code gets an "
                             + "index of its own and never shows up in other searches."), actions);
   }
   return centered(icon, element("h3", "", "Search your code"),
@@ -548,6 +559,7 @@ let playing = null;   // the audio of the selected result, while it plays
 
 function renderSide() {
   stopPlaying();
+  cancelPreviews();   // the coloring of the one that was shown stops; a new preview asks for its own
   const hit = state.hasResults && !state.codePhase && state.query.trim() ? selectedHit() : null;
   $side.hidden = !state.showsPreview || !hit;
   $side.replaceChildren();
@@ -564,15 +576,21 @@ function previewPicture(hit) {
     box.style.height = "150px";
     return box;
   }
+  // Code and text documents: the file itself, in color (preview.js), else the stretch the index stored.
+  const rich = previewKind(hit, extensionOf(hit.path)) != null;
   if (hit.kind === "code") {
-    box.append(codeLines(hit));
-    addPlace(box, span(hit));
+    box.append(textView(hit, false));
+    if (rich) box.classList.add("text");
+    else addPlace(box, span(hit));
     return box;
   }
   if (hit.segment === "chunk") {
-    box.append(passage(hit));
-    const parts = Number(hit.info?.chunks || 0);
-    if (hit.loc != null && parts > 1) addPlace(box, `Part ${Math.trunc(hit.loc)} of ${parts}`);
+    box.append(textView(hit, false));
+    if (rich) box.classList.add("text");
+    else {
+      const parts = Number(hit.info?.chunks || 0);
+      if (hit.loc != null && parts > 1) addPlace(box, `Part ${Math.trunc(hit.loc)} of ${parts}`);
+    }
     return box;
   }
   const what = renderOf(hit);
@@ -639,6 +657,7 @@ function toggleBig() {
 }
 
 function closeBig() {
+  if (!$big.hidden) cancelPreviews();
   $big.hidden = true;
   $big.replaceChildren();   // its video or sound stops with it
 }
@@ -657,7 +676,7 @@ function renderBig() {
   const close = element("button", "close", "×");
   close.title = "Close (Space)";
   close.onclick = closeBig;
-  head.append(title, opening, close);
+  head.append(title, opening, ...openWithButtons(hit, showMenu, failed), close);
   sheet.append(head, bigView(hit));
   $big.replaceChildren(sheet);
 }
@@ -668,7 +687,7 @@ function bigView(hit) {
   const view = element("div", "view");
   if (hit.kind === "code" || hit.segment === "chunk") {
     view.classList.add("text");
-    view.append(hit.kind === "code" ? codeLines(hit) : passage(hit));
+    view.append(textView(hit, true));
     return view;
   }
   if (hit.kind === "video" || hit.kind === "audio") {
@@ -790,6 +809,13 @@ function passage(hit) {
   return page;
 }
 
+/// A code or text result's text: the file in color when the shell can read it (preview.js), else the stretch stored.
+function textView(hit, big) {
+  const stored = () => (hit.kind === "code" ? codeLines(hit) : passage(hit));
+  if (previewKind(hit, extensionOf(hit.path)) == null) return stored();
+  return richPreview(hit, state.text, stored, { big });
+}
+
 /// The lines of code that matched, numbered as in the file: the query's words marked, the line it opens at lit, and
 /// scrolled to it. A notebook's cells have no line numbers of their own, so theirs count from 1.
 function codeLines(hit) {
@@ -856,7 +882,7 @@ function actions(hit) {
   openButton.onclick = () => open(hit);
   const revealButton = element("button", "", `Show in ${FILE_MANAGER}`);
   revealButton.onclick = () => reveal(hit);
-  box.append(openButton, revealButton);
+  box.append(openButton, ...openWithButtons(hit, showMenu, failed), revealButton);
   return box;
 }
 
@@ -873,7 +899,7 @@ function renderStatus() {
       + `cy="6" r="4.6" stroke-dasharray="${(length * Math.max(0.02, app.progress)).toFixed(2)} ${length.toFixed(2)}"/></svg>`;
   }
   let count = "";
-  if (state.error) count = `DigUp's helper: ${state.error}`;
+  if (state.error) count = `Search Anything's helper: ${state.error}`;
   else if (state.hasResults && state.query.trim()) {
     const strong = state.ranked.length, weaker = state.weaker.length;
     count = app.caveat || (!state.meaning ? "Words only: meaning search isn't available"
@@ -889,8 +915,8 @@ function renderUpdate(update) {
   button.hidden = !update;
   if (!update) return;
   const text = update.state === "downloading"
-    ? `Downloading DigUp ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
-    : update.state === "installing" ? `Installing DigUp ${update.version}…` : `DigUp ${update.version} is available`;
+    ? `Downloading Search Anything ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
+    : update.state === "installing" ? `Installing Search Anything ${update.version}…` : `Search Anything ${update.version} is available`;
   button.innerHTML = '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="6" fill="currentColor"/>'
     + '<path d="M6 3v5M3.8 6l2.2 2.2L8.2 6" fill="none" stroke="white" stroke-width="1.4" stroke-linecap="round" '
     + 'stroke-linejoin="round"/></svg>';
@@ -941,12 +967,13 @@ function showMainMenu() {
      null, folders],
     null,
     ["Settings…", () => invoke("open_settings").catch(failed), `${MOD},`],
-    state.app.update
-      ? [`Update to DigUp ${state.app.update.version}…`, () => invoke("offer_update").catch(failed), null,
+    // No update line in a build without an update feed (updatesHere, from updates.rs).
+    ...(state.app.updatesHere === false ? [] : [state.app.update
+      ? [`Update to Search Anything ${state.app.update.version}…`, () => invoke("offer_update").catch(failed), null,
          state.app.update.state === "available"]
-      : ["Check for Updates…", () => invoke("check_for_updates").catch(failed)],
+      : ["Check for Updates…", () => invoke("check_for_updates").catch(failed)]]),
     null,
-    ["Quit DigUp", () => invoke("quit_app").catch(failed)],
+    ["Quit Search Anything", () => invoke("quit_app").catch(failed)],
   ]);
 }
 

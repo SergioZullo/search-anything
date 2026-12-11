@@ -1,0 +1,76 @@
+complete: true  why: None  errors: 0  lines: 61
+import std::collections::HashMap
+import std::fmt::{self, Display}
+#0 struct Parcel  parent -  lines 6-9  body -
+    qualified: Parcel
+    signature: pub struct Parcel<T>
+    modifiers: pub
+    attribute: derive(Debug, Clone)
+    doc: A parcel on its way.
+#1 struct Wrapper  parent -  lines 11-11  body -
+    qualified: Wrapper
+    signature: pub struct Wrapper
+    modifiers: pub
+#2 trait Priced  parent -  lines 14-21  body 14
+    qualified: Priced
+    signature: pub trait Priced: Display + Send
+    modifiers: pub
+    bases: Display | Send
+    doc: Anything that can be priced.
+#3 method price  parent 2  lines 16-16  body -
+    qualified: Priced.price
+    signature: fn price(&self) -> u64
+    doc: The price in cents.
+#4 method name  parent 2  lines 18-20  body 18
+    qualified: Priced.name
+    signature: fn name(&self) -> String
+#5 impl Parcel  parent -  lines 23-30  body 23
+    qualified: Parcel
+    signature: impl<T: Clone> Parcel<T>
+#6 method new  parent 5  lines 25-27  body 25
+    qualified: Parcel.new
+    signature: pub fn new(id: T) -> Self
+    modifiers: pub
+    doc: Makes one.
+#7 constant LIMIT  parent 5  lines 29-29  body -
+    qualified: Parcel.LIMIT
+    signature: const LIMIT: u8 = 3
+#8 impl Parcel  parent -  lines 32-39  body 35
+    qualified: Parcel
+    signature: impl<T> Priced for Parcel<T> where T: Display
+    bases: Priced
+#9 method price  parent 8  lines 36-38  body 36
+    qualified: Parcel.price
+    signature: fn price(&self) -> u64
+#10 enum State  parent -  lines 41-44  body 41
+    qualified: State
+    signature: pub enum State
+    modifiers: pub
+#11 enum member Pending  parent 10  lines 42-42  body -
+    qualified: State.Pending
+    signature: Pending
+#12 enum member Paid  parent 10  lines 43-43  body -
+    qualified: State.Paid
+    signature: Paid
+#13 module billing  parent -  lines 46-51  body 46
+    qualified: billing
+    signature: pub mod billing
+    modifiers: pub
+#14 function with_tax  parent 13  lines 48-50  body 48
+    qualified: billing.with_tax
+    signature: pub async fn with_tax(x: u64) -> u64
+    modifiers: pub async
+    doc: Adds tax.
+#15 macro twice  parent -  lines 53-57  body -
+    qualified: twice
+    signature: macro_rules! twice { ($x:expr) => { $x * 2 }; }
+#16 constant MAX  parent -  lines 59-59  body -
+    qualified: MAX
+    signature: pub const MAX: usize = 10
+    modifiers: pub
+#17 constant NAME  parent -  lines 60-60  body -
+    qualified: NAME
+    signature: static NAME: &str = "orders"
+#18 type alias Table  parent -  lines 61-61  body -
+    qualified: Table
+    signature: type Table = HashMap<String, u64>

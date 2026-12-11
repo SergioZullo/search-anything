@@ -11,6 +11,8 @@ cd "$(dirname "$0")/.."
 TAURI_CLI=2.12.2
 
 swift build -c release --product digup
+# The Rust engine, which the app runs beside digup for code and plain text (one owner per file: see ARCHITECTURE.md).
+cargo build --release --manifest-path rust/Cargo.toml -p search-anything-engine --bin search-anything-engine
 
 # What the installer puts beside DigUp.exe, in helper\ ("DigUp.exe" and "digup.exe" can't share a folder): the helper
 # finds the DLLs, llama.cpp's backends and ffmpeg in its own folder. The C++ runtime goes with them, so nothing needs
@@ -21,7 +23,7 @@ crt=$(ls -d "$(cygpath "$VCToolsRedistDir")"x64/Microsoft.VC*.CRT | tail -1)   #
 helper=shell/src-tauri/helper
 rm -rf "$helper"
 mkdir -p "$helper"
-cp .build/release/digup.exe Vendor/llama/lib/*.dll Vendor/pdfium/bin/pdfium.dll "$helper/"
+cp .build/release/digup.exe rust/target/release/search-anything-engine.exe Vendor/llama/lib/*.dll Vendor/pdfium/bin/pdfium.dll "$helper/"
 cp "$swift_runtime"/*.dll "$helper/"
 cp "$crt"/*.dll "$helper/"   # over the Swift runtime's copies of the same: the newer C++ runtime
 cp Vendor/ffmpeg/bin/ffmpeg.exe Vendor/ffmpeg/bin/ffprobe.exe "$helper/"   # the small static build, no DLLs

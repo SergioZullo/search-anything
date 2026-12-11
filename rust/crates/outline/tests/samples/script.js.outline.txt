@@ -1,0 +1,22 @@
+complete: true  why: None  errors: 0  lines: 27
+import path
+import ./a.js
+#0 function join  parent -  lines 8-10  body 8
+    qualified: join
+    signature: function join(x)
+    doc: Joins things.
+         @param {string} x
+#1 class Greeter  parent -  lines 12-24  body 12
+    qualified: Greeter
+    signature: class Greeter extends Base
+    bases: Base
+#2 constructor constructor  parent 1  lines 16-19  body 16
+    qualified: Greeter.constructor
+    signature: constructor(name)
+#3 method hello  parent 1  lines 21-23  body 21
+    qualified: Greeter.hello
+    signature: hello()
+#4 function run  parent -  lines 26-26  body 26
+    qualified: run
+    signature: const run = () =>
+    modifiers: export

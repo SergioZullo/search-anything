@@ -21,6 +21,7 @@ if [[ $app == *.AppImage ]]; then
   helper=
 else
   helper=$(dirname "$app")/../lib/DigUp/helper/digup
+  [[ -x $(dirname "$helper")/search-anything-engine ]] || { echo "no search-anything-engine beside digup"; exit 1; }
   missing=$(for file in "$app" "$(dirname "$helper")"/*; do
     # ffmpeg and ffprobe are static: ldd has nothing to say about them. The Vulkan backend is loaded only where
     # Vulkan is (the package recommends it).

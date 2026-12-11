@@ -1,4 +1,4 @@
-// What a search result says, for the panel and the window of DigUp's Windows and Linux shell: its place ("p. 3",
+// What a search result says, for the panel and the window of Search Anything's Windows and Linux shell: its place ("p. 3",
 // "0:06"), why it matched, its details line, where it is, and the pictures the helper renders for it. The Mac app's
 // Results.swift and Previews.swift are the reference for the words.
 "use strict";
@@ -39,6 +39,16 @@ function placeOf(hit) {
     case "cells": return span(hit);
     default: return null;
   }
+}
+
+/// The code's name for a row, short: the last two parts of "Acme.Orders.OrderService.Cancel" ("OrderService.Cancel"),
+/// with its kind ("method") for the tooltip. Null when the engine gave no name.
+function symbolOf(hit) {
+  const symbol = hit.info?.symbol;
+  const name = typeof symbol?.name === "string" ? symbol.name : "";
+  const text = name.split(".").filter(Boolean).slice(-2).join(".");
+  if (!text) return null;
+  return { text, kind: typeof symbol.kind === "string" ? symbol.kind : "" };
 }
 
 /// Opens a result: code in the editor at its line, a PDF at its page and a recording or video at its moment in their

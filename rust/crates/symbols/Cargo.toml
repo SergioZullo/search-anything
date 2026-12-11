@@ -1,0 +1,26 @@
+[package]
+name = "symbols"
+description = "Where the outlines of code files are kept and searched by keyword: the structure level of the enhanced index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# SQLite with FTS5, built in, at the store's version: the same tokenizer and bm25 whatever the system has.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# What is stored: `Outline`, `Symbol`, `Kind`, `Incomplete`.
+outline = { path = "../outline" }
+
+[dev-dependencies]
+tempfile = "3"
+# Byte-for-byte comparison of an outline before and after it was stored.
+serde_json = "1"
+# Pins the tokenizer string to the store's.
+store = { path = "../store" }
+# The measuring example: the files the crawl keeps, and their content hashes.
+crawl = { path = "../crawl" }
+blake3 = "1"

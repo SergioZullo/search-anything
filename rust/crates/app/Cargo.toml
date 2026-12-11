@@ -1,0 +1,44 @@
+[package]
+name = "search-anything-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "search-anything-engine"
+path = "src/main.rs"
+
+[dependencies]
+# The program's parts.
+engine = { path = "../engine" }
+crawl = { path = "../crawl" }
+store = { path = "../store" }
+governor = { path = "../governor" }
+# The structure level of the enhanced index: what a code file declares, and where that is kept.
+outline = { path = "../outline" }
+symbols = { path = "../symbols" }
+llama = { path = "../llama" }
+# What a file's content is called: a hash of its bytes (the brief: BLAKE3).
+blake3 = "1"
+# JSON lines in and out, and the settings the shell hands over.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The index's own SQLite, to ask what the store has no call for yet (see `index_view`). The same build the store uses.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# Vectors are stored as float16.
+half = "2"
+thiserror = "2"
+# O_NOFOLLOW, getppid-free parent checks and the like.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+store = { path = "../store", features = ["test-hooks"] }

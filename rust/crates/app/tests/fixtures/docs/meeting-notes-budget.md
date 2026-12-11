@@ -1,0 +1,1 @@
+Budget meeting notes from Tuesday. Marketing asked for an extra fifteen percent, engineering needs two new laptops, and the travel budget stays frozen until the next quarter. Decision postponed to the October review.

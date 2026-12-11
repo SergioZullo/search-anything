@@ -1,0 +1,1 @@
+Home network setup. Place the router in a central spot, change the default administrator password, use WPA3 encryption, and create a separate guest network for visitors. Update the firmware every few months.

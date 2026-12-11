@@ -1,0 +1,9 @@
+complete: true  why: None  errors: 0  lines: 5
+#0 component Page  parent -  lines 1-3  body 1
+    qualified: Page
+    signature: function Page()
+    modifiers: export default
+#1 component Card  parent -  lines 5-5  body 5
+    qualified: Card
+    signature: const Card = ({ title }) =>
+    modifiers: export

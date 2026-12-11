@@ -13,6 +13,13 @@ const HOLDERS: [&str; 8] = ["GitHub", "Code", "Projects", "Developer", "dev", "s
 /// The home folder's folders that hold a repository (themselves or one level down), the usual places for them in
 /// Documents and on the Desktop, and Visual Studio's source\repos; by name.
 pub fn candidates(home: &Path) -> Vec<PathBuf> {
+    candidates_in(home, if cfg!(target_os = "macos") { &[] } else { &["Documents", "Desktop"] })
+}
+
+/// `candidates`, looking for the usual holders of repositories only inside these folders of the home folder. On a Mac that
+/// is none: macOS asks the person's leave the first time anything looks inside Documents or the Desktop, and nothing may
+/// look there before the person has chosen it.
+pub fn candidates_in(home: &Path, holders_in: &[&str]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(home)
         .into_iter()
         .flatten()
@@ -24,7 +31,7 @@ pub fn candidates(home: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|folder| folder.is_dir() && holds_code(folder))
         .collect();
-    for parent in ["Documents", "Desktop"] {
+    for parent in holders_in {
         found.extend(HOLDERS.iter().map(|name| home.join(parent).join(name)).filter(|folder| holds_code(folder)));
     }
     let repos = home.join("source").join("repos");
@@ -54,6 +61,18 @@ fn holds_code(folder: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_mac_documents_and_the_desktop_are_not_opened_to_look_for_repositories() {
+        let home = std::env::temp_dir().join(format!("digup-code-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for repo in ["Documents/GitHub/site/.git", "Desktop/Projects/app/.git", "tool/.git"] {
+            std::fs::create_dir_all(home.join(repo)).unwrap();
+        }
+        assert_eq!(candidates(&home), [home.join("tool")]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn offers_folders_that_hold_repositories() {
         let home = std::env::temp_dir().join(format!("digup-code-home-{}", std::process::id()));
@@ -62,7 +81,7 @@ mod tests {
                      "Downloads/thing/.git", "source/repos/game/.git", ".hidden/repo/.git", "papers/drafts"] {
             std::fs::create_dir_all(home.join(repo)).unwrap();
         }
-        let found = candidates(&home);
+        let found = candidates_in(&home, &["Documents", "Desktop"]);
         assert_eq!(found, [home.join("Codes"), home.join("Documents/GitHub"), home.join("source/repos"), home.join("tool")]);
         std::fs::remove_dir_all(home).unwrap();
     }

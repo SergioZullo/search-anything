@@ -1,0 +1,1 @@
+How to keep a sourdough starter alive. Feed it flour and water every day, keep it at room temperature, and discard half before each feeding. A healthy starter doubles within six hours and smells slightly sour. If it turns grey or grows pink streaks, throw it away and begin again.

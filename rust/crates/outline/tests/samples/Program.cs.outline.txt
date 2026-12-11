@@ -1,0 +1,8 @@
+complete: true  why: None  errors: 0  lines: 7
+import System
+#0 top-level statements top-level statements  parent -  lines 3-7  body -
+    qualified: top-level statements
+    signature: 
+#1 local function Twice  parent 0  lines 5-5  body 5
+    qualified: top-level statements.Twice
+    signature: int Twice(int x)

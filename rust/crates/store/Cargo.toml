@@ -1,0 +1,30 @@
+[package]
+name = "store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Fault injection for the crash tests: stops a commit or a compaction between two of its steps, or makes the vector file
+# fail to write. Off in every build that ships. The tests turn it on through the dev-dependency on this crate below.
+test-hooks = []
+
+[dependencies]
+# SQLite with FTS5, built in: the same tokenizer and bm25 as the Swift engine's, whatever the system has.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# The vector file, mapped read-only. The only `unsafe` in the crate.
+memmap2 = "0.9"
+# float16 rows; `bytemuck` lets a mapped byte slice be read as `f16` without `unsafe`.
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = "1"
+thiserror = "2"
+# Text normalisation of the full-text index, and `NSString`'s path functions: the same code the engine ports from Swift.
+engine = { path = "../engine" }
+
+[dev-dependencies]
+tempfile = "3"
+store = { path = ".", features = ["test-hooks"] }

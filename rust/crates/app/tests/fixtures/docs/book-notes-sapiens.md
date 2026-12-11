@@ -1,0 +1,1 @@
+Notes on a history of humankind. The cognitive revolution allowed people to cooperate in large groups through shared myths. The agricultural revolution brought villages, surplus food and social hierarchies.

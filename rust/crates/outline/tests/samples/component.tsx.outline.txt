@@ -1,0 +1,28 @@
+complete: true  why: None  errors: 0  lines: 27
+import react
+#0 interface Props  parent -  lines 3-5  body 3
+    qualified: Props
+    signature: interface Props
+#1 property title  parent 0  lines 4-4  body -
+    qualified: Props.title
+    signature: title: string
+#2 component Counter  parent -  lines 8-11  body 8
+    qualified: Counter
+    signature: function Counter({ title }: Props)
+    modifiers: export
+    doc: A counter button.
+#3 component Label  parent -  lines 13-13  body 13
+    qualified: Label
+    signature: const Label = memo(…)
+    modifiers: export
+#4 function helper  parent -  lines 15-15  body 15
+    qualified: helper
+    signature: const helper = (x: number) =>
+    modifiers: export
+#5 function plain  parent -  lines 17-19  body 17
+    qualified: plain
+    signature: function plain()
+#6 component App  parent -  lines 21-27  body 21
+    qualified: App
+    signature: function App()
+    modifiers: export default

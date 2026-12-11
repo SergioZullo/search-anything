@@ -1,4 +1,6 @@
-//! In-app updates on Windows and Linux (the Mac app has Sparkle: Sources/DigUpApp/Updates.swift). Once a day, unless the
+//! In-app updates on Windows and Linux (the Mac app has Sparkle: Sources/DigUpApp/Updates.swift). A build whose
+//! `plugins.updater.endpoints` is empty (the fork, until it has a feed of its own) has them off: `available_here` is
+//! false, nothing is checked and the menus and Settings show no update controls. Otherwise, once a day, unless the
 //! person turned it off (Settings → General), DigUp reads its update feed (`plugins.updater.endpoints` in
 //! tauri.conf.json: updates/<os>-<arch>.json in DigUp's repository, one file per platform so a release for one
 //! system alone moves only that system's feed; a release adds it last). An update it finds waits
@@ -30,6 +32,8 @@ enum Phase {
 
 #[derive(Default)]
 pub struct Updates {
+    /// This build has an update feed (`available_here`), read once at start.
+    here: bool,
     /// The update found, waiting for the person to take it.
     found: Mutex<Option<Update>>,
     phase: Mutex<Phase>,
@@ -38,6 +42,15 @@ pub struct Updates {
 }
 
 impl Updates {
+    pub fn new(here: bool) -> Updates {
+        Updates { here, ..Updates::default() }
+    }
+
+    /// Whether this build offers updates at all; the pages hide their update controls when it doesn't.
+    pub fn here(&self) -> bool {
+        self.here
+    }
+
     /// What the tray and the pages show: null, or {"version", "state": "available|downloading|installing", "percent",
     /// "installs"} (false where a new package has to be downloaded by hand).
     pub fn snapshot(&self) -> Value {
@@ -58,13 +71,23 @@ impl Updates {
         let version = &found.as_ref()?.version;
         Some(match *self.phase.lock().unwrap() {
             Phase::Downloading => match *self.percent.lock().unwrap() {
-                Some(percent) => (format!("Downloading DigUp {version}… {percent}%"), false),
-                None => (format!("Downloading DigUp {version}…"), false),
+                Some(percent) => (format!("Downloading Search Anything {version}… {percent}%"), false),
+                None => (format!("Downloading Search Anything {version}…"), false),
             },
-            Phase::Installing => (format!("Installing DigUp {version}…"), false),
-            _ => (format!("Update to DigUp {version}…"), true),
+            Phase::Installing => (format!("Installing Search Anything {version}…"), false),
+            _ => (format!("Update to Search Anything {version}…"), true),
         })
     }
+}
+
+/// Updates are on in this build: `plugins.updater.endpoints` in tauri.conf.json names a feed. A build without one (a
+/// fork before it has a feed of its own) never checks, and shows no update controls. The one place that decides it.
+pub fn available_here(app: &AppHandle) -> bool {
+    endpoints_configured(app.config().plugins.0.get("updater"))
+}
+
+fn endpoints_configured(config: Option<&Value>) -> bool {
+    config.and_then(|config| config.get("endpoints")).and_then(Value::as_array).is_some_and(|endpoints| !endpoints.is_empty())
 }
 
 /// The Windows installer and the AppImage replace themselves; a .deb, or a build that no installer put there, doesn't.
@@ -108,8 +131,11 @@ fn log(shell: &Shell, line: &str) {
 /// the last check. Not in dev runs or debug builds (they'd read the real feed), unless `--debug-update-check` asks for
 /// one check at once (then `--debug-update-install` takes what it finds without asking).
 pub fn start(app: &AppHandle) {
+    if !available_here(app) {
+        return;
+    }
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    log(&shell, &format!("DigUp {} started", app.package_info().version));
+    log(&shell, &format!("Search Anything {} started", app.package_info().version));
     let debug = shell.options.debug_update_check;
     if !debug && (cfg!(debug_assertions) || shell.dev_run()) {
         return;
@@ -136,6 +162,9 @@ pub fn start(app: &AppHandle) {
 /// Reads the feed. `asked`: the person chose Check for Updates…, and hears the answer (an update is then offered at
 /// once); a daily check stays quiet and lets an update wait.
 pub async fn check(app: &AppHandle, asked: bool) {
+    if !available_here(app) {
+        return;
+    }
     let shell = app.state::<Arc<Shell>>().inner().clone();
     {
         let mut phase = shell.updates.phase.lock().unwrap();
@@ -185,13 +214,13 @@ pub async fn check(app: &AppHandle, asked: bool) {
             *shell.updates.found.lock().unwrap() = None;
             changed(app);
             if asked {
-                tell(app, "You're up to date", &format!("DigUp {} is the newest version.", app.package_info().version));
+                tell(app, "You're up to date", &format!("Search Anything {} is the newest version.", app.package_info().version));
             }
         }
         Err(error) => {
             log(&shell, &format!("couldn't check: {error}"));
             if asked {
-                tell(app, "Check for Updates", &format!("DigUp couldn't check for updates: {error}"));
+                tell(app, "Check for Updates", &format!("Search Anything couldn't check for updates: {error}"));
             }
         }
     }
@@ -205,7 +234,7 @@ pub fn offer(app: &AppHandle) {
         return;   // already on its way
     }
     let installs = installs_itself();
-    let mut text = format!("DigUp {} is available. You have {}.", update.version, app.package_info().version);
+    let mut text = format!("Search Anything {} is available. You have {}.", update.version, app.package_info().version);
     if let Some(notes) = update.body.as_deref().map(str::trim).filter(|notes| !notes.is_empty()) {
         text.push_str("\n\n");
         text.push_str(notes);
@@ -218,7 +247,7 @@ pub fn offer(app: &AppHandle) {
     app.clone()
         .dialog()
         .message(text)
-        .title("DigUp Update")
+        .title("Search Anything Update")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
         .show(move |yes| {
@@ -295,7 +324,7 @@ fn failed(app: &AppHandle, problem: &str) {
     *shell.updates.percent.lock().unwrap() = None;
     changed(app);
     if !shell.options.debug_update_install {
-        tell(app, "DigUp Update", &format!("The update didn't go through: {problem}"));
+        tell(app, "Search Anything Update", &format!("The update didn't go through: {problem}"));
     }
 }
 
@@ -317,6 +346,23 @@ fn release_page(download: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_are_on_only_where_the_config_names_an_endpoint() {
+        assert!(endpoints_configured(Some(&json!({"pubkey": "k", "endpoints": ["https://example.org/{{target}}.json"]}))));
+        assert!(!endpoints_configured(Some(&json!({"pubkey": "", "endpoints": []}))));
+        assert!(!endpoints_configured(Some(&json!({"pubkey": ""}))));
+        assert!(!endpoints_configured(None));
+    }
+
+    /// The plugin parses `plugins.updater` when the app starts; an empty feed with an empty key must still load.
+    #[test]
+    fn the_shipped_config_loads_in_the_plugin_with_updates_off() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater = config["plugins"]["updater"].clone();
+        assert!(!endpoints_configured(Some(&updater)));
+        assert!(serde_json::from_value::<tauri_plugin_updater::Config>(updater).is_ok());
+    }
 
     #[test]
     fn release_pages() {
