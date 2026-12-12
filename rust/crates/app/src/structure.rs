@@ -107,14 +107,14 @@ pub fn language_of(path: &str) -> Option<Language> {
     Language::of(path.rsplit('/').next().unwrap_or(path))
 }
 
-fn is_inside(path: &str, folder: &str) -> bool {
+pub(crate) fn is_inside(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder.trim_end_matches('/'))
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether the folder that holds `path` (the deepest chosen one, as the crawl gives a file to exactly one) has the
 /// structure level on.
-fn switched_on(roots: &[(String, bool)], path: &str) -> bool {
+pub(crate) fn switched_on(roots: &[(String, bool)], path: &str) -> bool {
     roots
         .iter()
         .filter(|(root, _)| is_inside(path, root))
@@ -427,25 +427,27 @@ impl Structure {
     }
 }
 
-fn remember(set: &mut HashSet<ContentKey>, key: &ContentKey) {
+pub(crate) fn remember(set: &mut HashSet<ContentKey>, key: &ContentKey) {
     if set.len() < MOST_REMEMBERED {
         set.insert(key.clone());
     }
 }
 
-/// One content to outline.
-struct Candidate {
-    path: String,
-    key: ContentKey,
-    language: Language,
+/// One content to outline (or to describe).
+pub(crate) struct Candidate {
+    pub(crate) path: String,
+    pub(crate) key: ContentKey,
+    pub(crate) language: Language,
 }
 
 /// What a walk calls for each page.
 type PageFn<'a, T> = dyn FnMut(&mut T, &mut Structure, Vec<Candidate>) -> Result<Flow> + 'a;
 
 /// Whether a walk went to its end or was ended.
-enum Flow {
+pub(crate) enum Flow {
+    /// The walk went to its end.
     Went,
+    /// It was ended, and why.
     Ended(RunEnd),
 }
 
@@ -610,7 +612,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
     /// One unit of the pass's work, with the governor's leave before it and its cost after it, whatever `f` ends with:
     /// a page of a walk, a chunk of a collection, a batch of outlines. `Err(end)` (inside) when the pass must give way
     /// or the governor said no; `f` was not run then.
-    fn governed<T>(
+    pub(crate) fn governed<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<std::result::Result<T, RunEnd>> {
@@ -643,6 +645,20 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
     /// Calls `each` with the candidates of each page of the code index, in path order. The page is fetched as one governed
     /// unit.
     fn structure_walk(&mut self, st: &mut Structure, each: &mut PageFn<'_, Self>) -> Result<Flow> {
+        let roots = st.roots.clone();
+        self.walk_pages(&roots, st, each)
+    }
+
+    /// [`Indexer::structure_walk`] over the folders `roots` says are switched on (any level's: the purpose level has its
+    /// own list), passing `state` to `each` along with the candidates. Only files outline reads are candidates; one
+    /// content (hash and language) is one candidate per page.
+    #[allow(clippy::type_complexity)] // the one callback type of the walk, said once here
+    pub(crate) fn walk_pages<T>(
+        &mut self,
+        roots: &[(String, bool)],
+        state: &mut T,
+        each: &mut dyn FnMut(&mut Self, &mut T, Vec<Candidate>) -> Result<Flow>,
+    ) -> Result<Flow> {
         let mut after = String::new();
         loop {
             let page = match self.governed(|me| me.view.code_files_after(&after, PAGE_FILES))? {
@@ -661,7 +677,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 let Some(language) = language_of(&path) else {
                     continue;
                 };
-                if !switched_on(&st.roots, &path) {
+                if !switched_on(roots, &path) {
                     continue;
                 }
                 let key = key(hash, language);
@@ -673,7 +689,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     });
                 }
             }
-            if let Flow::Ended(end) = each(self, st, candidates)? {
+            if let Flow::Ended(end) = each(self, state, candidates)? {
                 return Ok(Flow::Ended(end));
             }
             if !full {

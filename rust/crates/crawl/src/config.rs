@@ -40,6 +40,9 @@ pub struct Config {
     /// when a config is made; `None` leaves the rule off. Not stored in settings.
     #[serde(skip, default = "home_from_env")]
     pub home: Option<PathBuf>,
+    /// The language model that writes the purpose level's summaries (a GGUF file the app downloaded and checked). `None`
+    /// until it is there: the level then waits. Nothing is read from this folder or file by the crawl.
+    pub purpose_model: Option<PathBuf>,
 }
 
 fn home_from_env() -> Option<PathBuf> {
@@ -64,6 +67,7 @@ impl Default for Config {
             limits: Limits::default(),
             excluded_patterns: Vec::new(),
             home: home_from_env(),
+            purpose_model: None,
         }
     }
 }
@@ -97,7 +101,7 @@ pub struct CodeFolder {
 pub struct Enhance {
     /// Read each file into its classes and methods (`symbols.sqlite`).
     pub structure: bool,
-    /// A sentence on what each class is for, from a local model. Not built yet; only the switch is kept.
+    /// A sentence on what each method does, from a local model (`summaries.sqlite`). Only where `structure` is on too.
     pub purpose: bool,
 }
 

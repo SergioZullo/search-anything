@@ -15,6 +15,9 @@ tauri-plugin-opener = "2.7.1"
 tauri-plugin-single-instance = "2.5.3"
 tauri-plugin-dialog = "2.8.2"
 tauri-plugin-autostart = "2.5.1"
+# The model that writes descriptions is checked by its SHA-256 before it gets its name (purpose_model.rs). Already in the
+# build through the updater; the same 0.10 line.
+sha2 = "0.10"
 notify = "8.2.0"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }

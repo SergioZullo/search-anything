@@ -54,6 +54,9 @@ mkdir -p "$HELPER" "$APP/Contents/Resources"
 cp "$SHELL_BIN" "$MACOS/$NAME"
 cp "$DIGUP" "$HELPER/digup"
 cp "$ENGINE" "$HELPER/search-anything-engine"
+# The builds keep line tables for readable backtraces while developing; the shipped copies drop debug symbols
+# (names stay, so a crash report still names functions). Done before signing: stripping breaks a signature.
+strip -S "$HELPER/digup" "$HELPER/search-anything-engine"
 cp shell/src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
 # Stops, naming the crate, when a license text is missing.
 python3 -I scripts/notices.py mac "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"

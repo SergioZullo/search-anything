@@ -4,16 +4,19 @@
 // `download-model` fetches the model, `estimate` sizes up folders. The Mac app (Sources/DigUpApp) is the reference for
 // behavior.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// A guard in an `if let` or `match` scrutinee lives to the end of the whole statement, so a lock taken there is held across
+// its body (a lock held for a slow stop, or asked for again in it, freezes the program). Take the value out first (locks.rs).
+#![deny(clippy::significant_drop_in_scrutinee)]
 
 mod access;
 mod clipboard;
-mod code;
 mod editors;
 mod engines;
 mod helper;
 mod hotkey;
 mod hours;
 mod launch;
+mod locks;
 mod mac;
 mod merge;
 mod moments;
@@ -21,6 +24,7 @@ mod options;
 mod places;
 mod preview;
 mod preview_worker;
+mod purpose_model;
 mod razor;
 mod searchers;
 mod settings;
@@ -34,6 +38,7 @@ use engines::{Engine, Turn, Turns};
 use helper::{Helper, IndexService, Launch, ModelDownload, SearchService};
 use searchers::{Folders, Searchers};
 use hotkey::Method;
+use locks::Ordered;
 use options::{Options, DEFAULT_HOTKEY};
 use serde_json::{json, Value};
 use settings::Settings;
@@ -58,71 +63,100 @@ const FIELD_HEIGHT: f64 = 56.0;
 /// The window's label.
 const WINDOW: &str = "main";
 
-/// What the commands and events share.
+/// One start of the descriptions' model download: its own stop flag and number. A new download gets new ones and leaves the
+/// old flag as it is (set, if the old download was stopped), so a download that was let go still hears its stop and never
+/// takes the new one's place.
+#[derive(Clone, Default)]
+struct PurposeRun {
+    stop: Arc<AtomicBool>,
+    generation: u64,
+}
+
+impl PurposeRun {
+    /// The run that starts now (this one is kept in `self`).
+    fn begin(&mut self) -> PurposeRun {
+        self.generation += 1;
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.clone()
+    }
+}
+
+/// What the commands and events share. Its locks have an order, which locks.rs writes down and, in a debug build, checks:
+/// `run_lock`, `save_lock`, `turns`, `status`, `settings`, then the rest, and none of them is held while the main thread
+/// is waited for (a menu item, the tray icon, a window's size).
 struct Shell {
     options: Options,
-    settings: Mutex<Settings>,
+    settings: Ordered<Settings>,
     settings_path: PathBuf,
     /// One save at a time, in the order the changes were made (`update_settings`).
-    save_lock: Mutex<()>,
+    save_lock: Ordered<()>,
     /// How the panel's shortcut reaches DigUp on this desktop (hotkey.rs).
     shortcut: Method,
     /// The desktop places windows itself (GTK on Wayland), so the panel sits where it puts it unless the person has it
     /// centered (Settings): its window then fills the screen and the page places the panel (wayland.rs).
     wayland: bool,
     /// The panel's window now: PANEL, or CENTERED_PANEL when it fills the screen.
-    panel_label: Mutex<&'static str>,
+    panel_label: Ordered<&'static str>,
     /// The two searchers behind one `ask` (searchers.rs).
     searchers: Searchers,
     /// The two indexing helpers: the Swift engine's (documents and media) and the Rust engine's (code and plain text).
     swift_index: IndexService,
     rust_index: IndexService,
     /// Whose turn it is to index: never both at once (engines.rs).
-    turns: Mutex<Turns>,
+    turns: Ordered<Turns>,
     /// One start of indexing at a time: working out what the Swift engine has to read walks folders.
-    run_lock: Mutex<()>,
+    run_lock: Ordered<()>,
     /// What the Swift engine would be started with, once the Rust engine has said idle.
-    swift_launch_ready: Mutex<Option<Launch>>,
+    swift_launch_ready: Ordered<Option<Launch>>,
     /// Files the Swift engine's index holds, as its events say: its searcher isn't started while there are none.
     swift_files: Arc<AtomicU64>,
     /// When the Rust engine's indexing process died lately (not by its own exits, which its supervisor answers).
-    rust_crashes: Mutex<Vec<Instant>>,
+    rust_crashes: Ordered<Vec<Instant>>,
     /// A count of what the filters keep that is running (a newer one, or 30 seconds, ends it).
-    count_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    count_cancel: Ordered<Option<Arc<AtomicBool>>>,
     /// The Rust engine's program is missing, and that was said.
     engine_said: AtomicBool,
     model: ModelDownload,
+    /// The descriptions' model (purpose_model.rs): {"state": "none|downloading|ready|failed", …}, and the stop flag of a
+    /// download that is running.
+    purpose_model: Ordered<Value>,
+    purpose_run: Ordered<PurposeRun>,
+    /// The thread that downloads it, while one does (ended and waited for when the program quits or the level goes off).
+    purpose_thread: Ordered<Option<std::thread::JoinHandle<()>>>,
+    /// Held while "does anyone want the model?" is asked and answered by fetching or discarding it, so that the two don't
+    /// interleave (a fetch decided on the old answer after a discard decided on the new one).
+    purpose_decide: Ordered<()>,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
-    model_state: Mutex<Value>,
+    model_state: Ordered<Value>,
     /// What indexing is doing, from the index helper's events (status.rs).
-    status: Mutex<Status>,
-    watcher: Mutex<Option<FolderWatcher>>,
+    status: Ordered<Status>,
+    watcher: Ordered<Option<FolderWatcher>>,
     /// The Rust engine's watchers: plain text in the main folders, and code.
-    rust_main_watcher: Mutex<Option<FolderWatcher>>,
+    rust_main_watcher: Ordered<Option<FolderWatcher>>,
     /// Code search's folders, watched apart: their changes reach the code index a minute after the code goes quiet.
-    code_watcher: Mutex<Option<FolderWatcher>>,
+    code_watcher: Ordered<Option<FolderWatcher>>,
     /// The tray menu's first line (what's going on), Index Now, and Pause or Resume Indexing.
-    status_item: Mutex<Option<MenuItem<Wry>>>,
-    index_item: Mutex<Option<MenuItem<Wry>>>,
-    pause_item: Mutex<Option<MenuItem<Wry>>>,
+    status_item: Ordered<Option<MenuItem<Wry>>>,
+    index_item: Ordered<Option<MenuItem<Wry>>>,
+    pause_item: Ordered<Option<MenuItem<Wry>>>,
     /// The tray's menu, and the waiting update's line in it with a line under it (while one waits).
-    tray_menu: Mutex<Option<Menu<Wry>>>,
-    update_item: Mutex<Option<(MenuItem<Wry>, PredefinedMenuItem<Wry>)>>,
+    tray_menu: Ordered<Option<Menu<Wry>>>,
+    update_item: Ordered<Option<(MenuItem<Wry>, PredefinedMenuItem<Wry>)>>,
     /// In-app updates (updates.rs).
     updates: updates::Updates,
     /// What the tray icon shows now (tray_icon.rs): redrawn only when that changes.
-    tray_look: Mutex<Option<tray_icon::Look>>,
+    tray_look: Ordered<Option<tray_icon::Look>>,
     /// Whether something draws the tray icon (Linux: a StatusNotifier host on the bus), and when that was last asked.
     #[allow(dead_code)]
-    tray_host: Mutex<Option<(bool, std::time::Instant)>>,
+    tray_host: Ordered<Option<(bool, std::time::Instant)>>,
     /// When the search service last reloaded the index (while indexing, at most every few seconds).
-    reloaded: Mutex<Instant>,
+    reloaded: Ordered<Instant>,
     /// When the index helper's watchdog ended it lately (on a file whose reading ran away).
-    watchdog_stops: Mutex<Vec<Instant>>,
+    watchdog_stops: Ordered<Vec<Instant>>,
     /// The window's size inside its frame, as its page last reported it (GTK's own counts its title bar and shadow).
-    window_inner: Mutex<Option<(f64, f64)>>,
+    window_inner: Ordered<Option<(f64, f64)>>,
     /// A search the panel hands the window (its query, and the kind of results to show): taken when the window opens.
-    window_search: Mutex<Option<(String, Option<String>)>>,
+    window_search: Ordered<Option<(String, Option<String>)>>,
     /// Debug runs with setup: the panel's query waits until the first index is in.
     debug_query_sent: AtomicBool,
     /// Quit was chosen: no helper starts again (an index event arriving meanwhile would start the search service).
@@ -150,10 +184,7 @@ impl Shell {
 
     /// Code search's folders: the launch arguments' in dev runs, else the settings'.
     fn code_folders(&self) -> Vec<String> {
-        if !self.options.code_roots.is_empty() {
-            return self.options.code_roots.iter().map(|root| root.display().to_string()).collect();
-        }
-        self.settings.lock().unwrap().code_folders.clone()
+        code_folders_of(&self.options, &self.settings)
     }
 
     /// Changes the settings and writes them. The lock on the settings is held for the change only: the file is written from a
@@ -198,6 +229,33 @@ impl Shell {
         shortcut_text(&self.hotkey())
     }
 
+    /// The descriptions' model as the window shows it. A file in the models folder that is whole counts as ready.
+    fn purpose_model_state(&self) -> Value {
+        let state = self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if state["state"] == "none" && purpose_model::present(&self.options.models.folder).is_some() {
+            return json!({"state": "ready"});
+        }
+        state
+    }
+
+    /// The model file when it is whole and is the pinned one (its SHA-256 is checked once for the file as it is). A file of the
+    /// right size that isn't it is said, so that the page shows it, and is not handed to the engine.
+    fn verified_purpose_model(&self) -> Option<PathBuf> {
+        let folder = &self.options.models.folder;
+        purpose_model::present(folder)?;
+        // Not stoppable: this is called off the page's thread, as `verified` was.
+        let (found, why) = match purpose_model::verify(folder, &AtomicBool::new(false)) {
+            purpose_model::Check::Good(file) => (Some(file), String::new()),
+            purpose_model::Check::NotTheModel => (None, "the file in the models folder isn't the model this version uses".to_string()),
+            purpose_model::Check::Unreadable(reason) => (None, format!("the model in the models folder can't be read: {reason}")),
+            purpose_model::Check::Stopped => (None, "the model in the models folder wasn't checked".to_string()),
+        };
+        if found.is_none() {
+            *self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "failed", "why": why});
+        }
+        found
+    }
+
     /// The helper's command lines (helper.rs): every one carries `--index` and the model's folder.
     fn helper(&self) -> Helper {
         Helper::new(&self.options, self.settings.lock().unwrap().processor_only)
@@ -229,8 +287,10 @@ impl Shell {
             return Err(format!("the engine for code and text files isn't there ({})", self.options.engine.display()));
         }
         let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let config = serde_json::to_vec_pretty(&engines::rust_config(&settings, &self.folders(), &self.code_folders()))
-            .map_err(|error| error.to_string())?;
+        let mut engine_config = engines::rust_config(&settings, &self.folders(), &self.code_folders());
+        // Only a whole model is handed over: a part that is still arriving is not a model.
+        engine_config.purpose_model = self.verified_purpose_model();
+        let config = serde_json::to_vec_pretty(&engine_config).map_err(|error| error.to_string())?;
         let limits = serde_json::to_vec_pretty(&engines::rust_limits(&settings)).map_err(|error| error.to_string())?;
         let (config_file, limits_file) = self.config_files();
         for (file, bytes) in [(&config_file, &config), (&limits_file, &limits)] {
@@ -309,7 +369,29 @@ fn search_folders(shell: &Shell) -> Folders {
         code_roots: shell.code_folders(),
         code_skipped: settings.code_skipped.clone(),
         ignore: engines::ignore_lines(&settings),
+        purpose: purpose_on(&settings, &shell.code_folders()),
     }
+}
+
+/// Code search's folders: the launch arguments' in dev runs, else the settings'.
+fn code_folders_of(options: &Options, settings: &Ordered<Settings>) -> Vec<String> {
+    if !options.code_roots.is_empty() {
+        return options.code_roots.iter().map(|root| root.display().to_string()).collect();
+    }
+    settings.lock().unwrap().code_folders.clone()
+}
+
+/// Whether any code folder has descriptions on, as the settings are now.
+fn purpose_wanted(settings: &Ordered<Settings>, options: &Options) -> bool {
+    // The folders first: asked inside the same statement as the guard, `code_folders_of` waits for the lock the guard holds.
+    let code_folders = code_folders_of(options, settings);
+    let settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    purpose_on(&settings, &code_folders)
+}
+
+/// Some code folder has descriptions on (with the structure level on, which they need): searches then ask for the re-rank.
+fn purpose_on(settings: &Settings, code_folders: &[String]) -> bool {
+    code_folders.iter().any(|folder| settings.code_enhance.get(folder).is_some_and(|on| on.structure && on.purpose))
 }
 
 // MARK: Commands
@@ -318,7 +400,7 @@ fn search_folders(shell: &Shell) -> Folders {
 #[tauri::command]
 async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
     let op = request.get("op").and_then(Value::as_str).unwrap_or_default();
-    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
+    if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries", "purpose_count"].contains(&op) {
         return Err(format!("not a question the panel asks: {op}"));
     }
     shell.searchers.ask(request).await
@@ -367,27 +449,18 @@ fn open_privacy_settings(app: AppHandle, folder: String) -> Result<(), String> {
     launch::open_url(&app, pane)
 }
 
-/// What the setup window starts from: the folders it offers, the hotkey, the model, the folders already chosen.
+/// What the setup window starts from: the folders it offers (none, unless a dev run gives some), the hotkey, the model,
+/// the folders already chosen. The person adds every folder with the picker, so macOS never asks for one nobody picked.
 #[tauri::command]
-fn setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
-    let offered: Vec<PathBuf> = match &shell.options.offered {
-        Some(folders) => folders.clone(),
-        None => {
-            let paths = app.path();
-            [paths.document_dir(), paths.picture_dir(), paths.video_dir(), paths.audio_dir(), paths.desktop_dir(),
-             paths.download_dir()]
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|folder| folder.is_dir())
-                .collect()
-        }
-    };
+fn setup_info(shell: State<'_, Arc<Shell>>) -> Value {
+    let offered: Vec<PathBuf> = shell.options.offered.clone().unwrap_or_default();
     json!({
         "offered": offered.iter().map(|folder| folder.display().to_string()).collect::<Vec<_>>(),
         "chosen": shell.folders(),
         "skipped": shell.settings.lock().unwrap().skipped.clone(),
-        // A first launch asks about code search too when there's code (a step after the folders).
-        "codeOffered": if shell.is_set_up() { Vec::new() } else { offered_code(&app, &shell) },
+        // Code folders are added in Settings, never suggested at first launch, so none are offered here unless a dev
+        // run gives some.
+        "codeOffered": if shell.is_set_up() { Vec::new() } else { offered_code(&shell) },
         "setUp": shell.is_set_up(),
         "hotkey": shell.hotkey_text(),
         "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
@@ -793,7 +866,8 @@ fn filters_check(ignore: String) -> Vec<Value> {
 async fn filters_count(shell: State<'_, Arc<Shell>>, draft: FiltersDraft) -> Result<Value, String> {
     const LONGEST: Duration = Duration::from_secs(30);
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(older) = shell.count_cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(cancel.clone()) {
+    let older = shell.count_cancel.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(cancel.clone());
+    if let Some(older) = older {
         older.store(true, Ordering::SeqCst);
     }
     let mut settings = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -1012,7 +1086,7 @@ fn main() {
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
-            remove_code_folder, turn_off_code, set_code_editor, set_structure, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
+            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, retry_purpose_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
             set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
         ])
@@ -1037,7 +1111,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     app.set_activation_policy(tauri::ActivationPolicy::Accessory); // the menu bar only, no Dock icon
 
     let handle = app.handle().clone();
-    let logs = app.path().app_log_dir()?;
+    let logs = options.logs(app.path().app_log_dir()?);
     std::fs::create_dir_all(&logs)?;
     let settings_path = match &options.settings {
         Some(path) => path.clone(),
@@ -1061,6 +1135,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         code_roots: code_folders.clone(),
         code_skipped: settings.code_skipped.clone(),
         ignore: engines::ignore_lines(&settings),
+        purpose: purpose_on(&settings, &code_folders),
     }));
     // The Swift searcher: the main folders and what is left out, no code folder (code is the Rust engine's).
     let mut swift_args = engines::swift_index_arguments(&settings, &roots, false, &[]);
@@ -1115,40 +1190,44 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     }
     let shell = Arc::new(Shell {
         options,
-        settings: Mutex::new(settings),
+        settings: Ordered::new(locks::SETTINGS, "settings", settings),
         settings_path,
-        save_lock: Mutex::new(()),
+        save_lock: Ordered::new(locks::SAVE, "save_lock", ()),
         shortcut: hotkey::method(),
         wayland: wayland::active(),
-        panel_label: Mutex::new(PANEL),
+        panel_label: Ordered::new(locks::LEAF, "panel_label", PANEL),
         searchers,
         swift_index,
         rust_index,
-        turns: Mutex::default(),
-        run_lock: Mutex::new(()),
-        swift_launch_ready: Mutex::new(None),
+        turns: Ordered::new(locks::TURNS, "turns", Default::default()),
+        run_lock: Ordered::new(locks::RUN, "run_lock", ()),
+        swift_launch_ready: Ordered::new(locks::LEAF, "swift_launch_ready", None),
         swift_files,
-        rust_crashes: Mutex::default(),
+        rust_crashes: Ordered::new(locks::LEAF, "rust_crashes", Default::default()),
         engine_said: AtomicBool::new(false),
-        count_cancel: Mutex::new(None),
+        count_cancel: Ordered::new(locks::LEAF, "count_cancel", None),
         model,
-        model_state: Mutex::new(json!({"state": "checking"})),
-        watcher: Mutex::new(None),
-        rust_main_watcher: Mutex::new(None),
-        code_watcher: Mutex::new(None),
-        status: Mutex::new(Status::default()),
-        status_item: Mutex::new(None),
-        index_item: Mutex::new(None),
-        pause_item: Mutex::new(None),
-        tray_menu: Mutex::new(None),
-        update_item: Mutex::new(None),
+        purpose_model: Ordered::new(locks::LEAF, "purpose_model", json!({"state": "none"})),
+        purpose_run: Ordered::new(locks::LEAF, "purpose_run", PurposeRun::default()),
+        purpose_thread: Ordered::new(locks::LEAF, "purpose_thread", None),
+        purpose_decide: Ordered::new(locks::DECIDE, "purpose_decide", ()),
+        model_state: Ordered::new(locks::LEAF, "model_state", json!({"state": "checking"})),
+        watcher: Ordered::new(locks::LEAF, "watcher", None),
+        rust_main_watcher: Ordered::new(locks::LEAF, "rust_main_watcher", None),
+        code_watcher: Ordered::new(locks::LEAF, "code_watcher", None),
+        status: Ordered::new(locks::STATUS, "status", Status::default()),
+        status_item: Ordered::new(locks::LEAF, "status_item", None),
+        index_item: Ordered::new(locks::LEAF, "index_item", None),
+        pause_item: Ordered::new(locks::LEAF, "pause_item", None),
+        tray_menu: Ordered::new(locks::LEAF, "tray_menu", None),
+        update_item: Ordered::new(locks::LEAF, "update_item", None),
         updates: updates::Updates::new(updates::available_here(&handle)),
-        tray_look: Mutex::new(None),
-        tray_host: Mutex::new(None),
-        reloaded: Mutex::new(Instant::now()),
-        watchdog_stops: Mutex::default(),
-        window_inner: Mutex::new(None),
-        window_search: Mutex::new(None),
+        tray_look: Ordered::new(locks::LEAF, "tray_look", None),
+        tray_host: Ordered::new(locks::LEAF, "tray_host", None),
+        reloaded: Ordered::new(locks::LEAF, "reloaded", Instant::now()),
+        watchdog_stops: Ordered::new(locks::LEAF, "watchdog_stops", Default::default()),
+        window_inner: Ordered::new(locks::LEAF, "window_inner", None),
+        window_search: Ordered::new(locks::LEAF, "window_search", None),
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         measuring: AtomicBool::new(false),
@@ -1244,6 +1323,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     }
     watch_hours(&handle);
     updates::start(&handle);
+    resume_purpose_model(&handle);
     // The entry that opens DigUp at login is written again: it follows DigUp if it moved, and older ones didn't say
     // `--at-login`.
     if shell.opens_at_login() && app.autolaunch().is_enabled().unwrap_or(false) {
@@ -1383,6 +1463,15 @@ fn start_indexing(app: &AppHandle, work: Work) {
     }
 }
 
+/// The Rust engine isn't started now: it counts as on for the status when there is something for it and indexing isn't
+/// paused.
+fn rust_waits(status: &Ordered<Status>, wanted: bool) {
+    // One lock for both the reading and the change: asked for twice in one statement, the second wait is on the first's guard.
+    let mut status = status.lock().unwrap();
+    let paused = status.paused;
+    status.set_enabled(Engine::Rust, wanted && !paused);
+}
+
 /// The Rust engine's turn: the Swift one stops first, then it is started, or told what changed.
 fn start_rust(shell: &Arc<Shell>, app: &AppHandle, work: &Work, prune: bool) {
     // A prune alone is no reason to start: with no folder the engine would only say `prune_skipped`.
@@ -1394,7 +1483,7 @@ fn start_rust(shell: &Arc<Shell>, app: &AppHandle, work: &Work, prune: bool) {
         take_turns(shell, app, turns);
     }
     if !wanted || !may_index(shell, Engine::Rust) {
-        shell.status.lock().unwrap().set_enabled(Engine::Rust, wanted && !shell.status.lock().unwrap().paused);
+        rust_waits(&shell.status, wanted);
         changed(app);
         return;
     }
@@ -1481,6 +1570,83 @@ fn stop_helpers(app: &AppHandle) {
     shell.swift_index.stop();
     shell.rust_index.stop();
     shell.searchers.stop();
+    stop_purpose_download(&shell);
+}
+
+/// Ends the descriptions' model download, if one runs, and waits for it: its curl is killed, so none outlives the program.
+fn stop_purpose_download(shell: &Shell) {
+    stop_download(&shell.purpose_run, &shell.purpose_thread);
+}
+
+fn stop_download(run: &Ordered<PurposeRun>, thread: &Ordered<Option<std::thread::JoinHandle<()>>>) {
+    /// The longest the caller (which may be the main thread) waits for the download's thread. It looks at the stop flag every
+    /// 250 ms while curl runs and between the 8 MB pieces of a checksum, so it is gone in well under this; past it the
+    /// thread is let go (curl is already killed, and the thread ends when it next looks).
+    const LONGEST_WAIT: Duration = Duration::from_secs(2);
+    run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop.store(true, Ordering::SeqCst);
+    let thread = thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(thread) = thread {
+        let began = Instant::now();
+        while !thread.is_finished() && began.elapsed() < LONGEST_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Ends the download and removes what it had fetched (`.part` and its `.pid`, which can be most of 1.3 GB), and tells the page
+/// there is none. A whole model file is left alone. For when nobody wants the model any more.
+fn discard_download(
+    folder: &Path,
+    run: &Ordered<PurposeRun>,
+    thread: &Ordered<Option<std::thread::JoinHandle<()>>>,
+    state: &Ordered<Value>,
+) {
+    stop_download(run, thread);
+    let part = folder.join(format!("{}.part", purpose_model::FILE));
+    // A curl a dead program left on the part would write it again after it is removed.
+    // A curl a dead program left on the part would write it again after it is removed.
+    purpose_model::end_orphan(&part);
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(format!("{}.pid", part.display()));
+    *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "none"});
+}
+
+/// After any change to the settings that can end the want for descriptions (a folder's levels switched, a folder removed, code
+/// search turned off): when no folder has them on, the download goes.
+fn discard_unwanted_purpose_download(shell: &Shell) {
+    let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !purpose_wanted(&shell.settings, &shell.options) {
+        discard_download(&shell.options.models.folder, &shell.purpose_run, &shell.purpose_thread, &shell.purpose_model);
+    }
+}
+
+/// Fetches the model when descriptions are wanted (and, with `only_if_absent`, when it isn't whole here), deciding under the
+/// same lock as `discard_unwanted_purpose_download`.
+fn fetch_purpose_model_if_wanted(app: &AppHandle, only_if_absent: bool) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wanted = purpose_wanted(&shell.settings, &shell.options);
+    if wanted && (!only_if_absent || purpose_model::present(&shell.options.models.folder).is_none()) {
+        fetch_purpose_model(app);
+    }
+}
+
+/// Runs a download's body so that a panic ends in a failed state (and a new download may start: the start refuses while the
+/// state says "checking" or "downloading") instead of leaving it as it was. Only the newest download writes the state. Gives
+/// back whether the body panicked. (A release build aborts on a panic, as its profile says; this holds in builds that unwind.)
+fn guarded_download(state: &Ordered<Value>, run: &Ordered<PurposeRun>, generation: u64, body: impl FnOnce()) -> bool {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err();
+    if panicked {
+        let current = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation == generation;
+        if current {
+            *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                json!({"state": "failed", "why": "the download stopped without saying why"});
+        }
+    }
+    panicked
 }
 
 fn quit(app: &AppHandle) {
@@ -1599,7 +1765,8 @@ fn toggle_panel(app: &AppHandle) {
 fn show_window(app: &AppHandle) -> tauri::Result<()> {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     if let Some(window) = app.get_webview_window(WINDOW) {
-        if let Some((query, kind)) = shell.window_search.lock().unwrap().take() {
+        let search = shell.window_search.lock().unwrap().take();
+        if let Some((query, kind)) = search {
             let _ = window.emit("window-search", json!({"query": query, "kind": kind}));
         }
         let _ = window.unminimize();
@@ -1652,23 +1819,28 @@ fn remember_place(window: &tauri::WebviewWindow) {
     if !window.is_visible().unwrap_or(false) {
         return;
     }
+    // What the window says is asked before the settings' lock is taken: some of it is the main thread's to answer
+    // (locks.rs).
     let maximized = window.is_maximized().unwrap_or(false);
+    let reported = *shell.window_inner.lock().unwrap();
+    let size = if maximized {
+        None
+    } else {
+        reported.or_else(|| {
+            window.inner_size().ok().zip(window.scale_factor().ok())
+                .map(|(size, scale)| size.to_logical::<f64>(scale)).map(|size| (size.width, size.height))
+        })
+    };
+    let position = if maximized || shell.wayland { None } else { window.outer_position().ok() };
     let mut settings = shell.settings.lock().unwrap();
     let mut place = settings.window.clone().unwrap_or_default();
     place.maximized = maximized;
     // A maximized window keeps the size and place it comes back to.
-    if !maximized {
-        let reported = *shell.window_inner.lock().unwrap();
-        let measured = || window.inner_size().ok().zip(window.scale_factor().ok())
-            .map(|(size, scale)| size.to_logical::<f64>(scale)).map(|size| (size.width, size.height));
-        if let Some((width, height)) = reported.or_else(measured) {
-            (place.width, place.height) = (width, height);
-        }
-        if !shell.wayland {
-            if let Ok(position) = window.outer_position() {
-                (place.x, place.y) = (Some(position.x), Some(position.y));
-            }
-        }
+    if let Some((width, height)) = size {
+        (place.width, place.height) = (width, height);
+    }
+    if let Some(position) = position {
+        (place.x, place.y) = (Some(position.x), Some(position.y));
     }
     settings.window = Some(place);
     let _ = settings.save(&shell.settings_path);
@@ -1763,6 +1935,8 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
             "folders": shell.code_folders(),
             "skipped": settings.code_skipped,
             "structure": settings.code_enhance.iter().filter(|(_, on)| on.structure).map(|(folder, _)| folder.clone()).collect::<Vec<_>>(),
+            "purpose": settings.code_enhance.iter().filter(|(_, on)| on.structure && on.purpose).map(|(folder, _)| folder.clone()).collect::<Vec<_>>(),
+            "purposeModel": shell.purpose_model_state(),
             "editor": if settings.code_editor == "default" { "default" } else {
                 editors::chosen(&settings.code_editor).map(|found| found.editor.id).unwrap_or("default")
             },
@@ -1892,26 +2066,18 @@ fn remove_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -
     Ok(())
 }
 
-/// The folders with code offered for code search: the home folder's (`code.rs`), or `--offer-code`'s; none in a dev run
-/// without it, which never offers real folders.
-fn offered_code(app: &AppHandle, shell: &Shell) -> Vec<String> {
-    let folders = match (&shell.options.offered_code, shell.dev_run()) {
-        (Some(folders), _) => folders.clone(),
-        (None, true) => Vec::new(),
-        (None, false) => app.path().home_dir().map(|home| code::candidates(&home)).unwrap_or_default(),
-    };
-    folders.iter().map(|folder| folder.display().to_string()).collect()
+/// The folders with code offered for code search: only `--offer-code`'s, none otherwise. Nothing is suggested from the
+/// home folder, so macOS never asks for a folder nobody picked.
+fn offered_code(shell: &Shell) -> Vec<String> {
+    shell.options.offered_code.iter().flatten().map(|folder| folder.display().to_string()).collect()
 }
 
 /// The code folders window (setup's folder list for code): the folders with code it offers, those chosen, and the
 /// folders skipped in them.
 #[tauri::command]
-async fn code_setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
+async fn code_setup_info(shell: State<'_, Arc<Shell>>) -> Result<Value, String> {
     let shell = shell.inner().clone();
-    let offered = {
-        let (app, shell) = (app.clone(), shell.clone());
-        tauri::async_runtime::spawn_blocking(move || offered_code(&app, &shell)).await.map_err(|error| error.to_string())?
-    };
+    let offered = offered_code(&shell);
     Ok(json!({
         "code": true,
         "setUp": true,
@@ -1924,10 +2090,10 @@ async fn code_setup_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result
 /// The code folders window's Save: the folders whose code is searched (code search starts with the first; none turns
 /// it off), and the folders skipped in them.
 #[tauri::command]
-fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
+async fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<String>, skipped: Vec<String>)
     -> Result<(), String> {
     if folders.is_empty() {
-        return turn_off_code(app, shell);
+        return turn_off_code(app, shell).await;
     }
     {
         let mut settings = shell.settings.lock().unwrap();
@@ -1940,6 +2106,8 @@ fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders: Vec<S
         settings.delete_code_index = false;
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
+    // A folder that had descriptions on may be gone: no folder wanting them ends the download.
+    discard_unwanted_purpose_download(&shell);
     apply_folders(&app);
     Ok(())
 }
@@ -1953,7 +2121,7 @@ fn choose_code_folders(app: AppHandle) {
 
 /// Settings → Code: stops searching the code in a folder (its files leave the code index).
 #[tauri::command]
-fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
+async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
     let off = {
         let mut settings = shell.settings.lock().unwrap();
         settings.remove_code_folder(&folder);
@@ -1961,8 +2129,9 @@ fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Stri
         settings.code_folders.is_empty()
     };
     if off {
-        return turn_off_code(app, shell);
+        return turn_off_code(app, shell).await;
     }
+    discard_unwanted_purpose_download(&shell);
     shell.prune.store(true, Ordering::SeqCst);
     apply_folders(&app);
     Ok(())
@@ -1971,7 +2140,7 @@ fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Stri
 /// Settings → Code → Turn Off Code Search: no code folders, and the code index is deleted once the helpers let it go
 /// (the search service closes it on hearing there are none; the index helper starts again without it).
 #[tauri::command]
-fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     {
         let mut settings = shell.settings.lock().unwrap();
         settings.code_folders.clear();
@@ -1981,6 +2150,7 @@ fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), Str
         settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
     }
     let shell = shell.inner().clone();
+    discard_unwanted_purpose_download(&shell);
     let folders = search_folders(&shell);
     tauri::async_runtime::spawn(async move {
         shell.searchers.set_folders(folders).await;
@@ -2032,7 +2202,7 @@ fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), S
 
 /// Settings → Code: "Understand classes and methods" for one code folder. The engine is given the new choice at once.
 #[tauri::command]
-fn set_structure(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, on: bool) -> Result<(), String> {
+async fn set_structure(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, on: bool) -> Result<(), String> {
     if !shell.code_folders().contains(&folder) {
         return Err(format!("{folder} isn't one of the code folders"));
     }
@@ -2040,6 +2210,10 @@ fn set_structure(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, o
         let before = settings.code_enhance.get(&folder).copied().unwrap_or_default();
         let mut now = before;
         now.structure = on;
+        // The descriptions need the structure level: they go when it does.
+        if !on {
+            now.purpose = false;
+        }
         if now == crawl::Enhance::default() {
             settings.code_enhance.remove(&folder);
         } else {
@@ -2048,9 +2222,148 @@ fn set_structure(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, o
         Ok(before != now)
     })?;
     if changed {
+        // Switching the structure level off switches the descriptions off with it.
+        discard_unwanted_purpose_download(&shell);
+        tell_searchers(&app);
         run_index(&app);
     }
     Ok(())
+}
+
+/// Settings → Code: "Describe what each method does" for one code folder. Only where the structure level is on. Switching it
+/// on fetches the model first if it isn't here (1.3 GB, once, from the pinned address); the engine is told when it is.
+/// Switching it off needs nothing more: the engine deletes its file when no folder has the level on.
+#[tauri::command]
+async fn set_purpose(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String, on: bool) -> Result<(), String> {
+    if !shell.code_folders().contains(&folder) {
+        return Err(format!("{folder} isn't one of the code folders"));
+    }
+    let changed = shell.update_settings(|settings| {
+        let before = settings.code_enhance.get(&folder).copied().unwrap_or_default();
+        if on && !before.structure {
+            return Err("Understand classes and methods has to be on first".to_string());
+        }
+        let mut now = before;
+        now.purpose = on;
+        if now == crawl::Enhance::default() {
+            settings.code_enhance.remove(&folder);
+        } else {
+            settings.code_enhance.insert(folder.clone(), now);
+        }
+        Ok(before != now)
+    })?;
+    if changed {
+        if on {
+            fetch_purpose_model_if_wanted(&app, false);
+        } else {
+            // Nobody wants the model any more: the download ends and what it had fetched goes (it can be most of 1.3 GB).
+            discard_unwanted_purpose_download(&shell);
+        }
+        tell_searchers(&app);
+        run_index(&app);
+    }
+    Ok(())
+}
+
+/// Settings → Code: the model's download again, after it failed or was left unfinished.
+#[tauri::command]
+fn retry_purpose_model(app: AppHandle) {
+    fetch_purpose_model_if_wanted(&app, false);
+}
+
+/// The searchers are told what is searched as it is now (the flag for the re-rank is part of it).
+fn tell_searchers(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let folders = search_folders(&shell);
+    tauri::async_runtime::spawn(async move { shell.searchers.set_folders(folders).await });
+}
+
+/// A model download that was left unfinished (the program quit, the network failed) goes on a minute after the program
+/// starts, for as long as a code folder has descriptions on and the model isn't whole. Never for a person who has not asked
+/// for them: with no folder switched on this does nothing, so a first launch downloads nothing.
+fn resume_purpose_model(app: &AppHandle) {
+    const AFTER: Duration = Duration::from_secs(60);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(AFTER);
+        let shell = app.state::<Arc<Shell>>().inner().clone();
+        if shell.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        fetch_purpose_model_if_wanted(&app, true);
+    });
+}
+
+/// The descriptions' model is fetched when it is wanted and not here, one download at a time, on a thread of its own. The
+/// engine gets it (a new config) when it is whole.
+fn fetch_purpose_model(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let folder = shell.options.models.folder.clone();
+    {
+        let mut state = shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(state["state"].as_str(), Some("downloading" | "checking")) {
+            return;
+        }
+        *state = json!({"state": "checking"});
+    }
+    let run = shell.purpose_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin();
+    let app = app.clone();
+    let handle = std::thread::spawn(move || {
+        let shell = app.state::<Arc<Shell>>().inner().clone();
+        if guarded_download(&shell.purpose_model, &shell.purpose_run, run.generation, || download_purpose_model(&app, &shell, &folder, &run)) {
+            let _ = app.emit("purpose-model", shell.purpose_model_state());
+        }
+    });
+    *shell.purpose_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+}
+
+/// The download thread's work: check what is here, or fetch it, and say how it went.
+fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, run: &PurposeRun) {
+    // A download that was let go (the wait for it ran out) and a newer one may run together for a moment: only the
+    // newest says anything, so an old end can't write over what the new one is doing.
+    let say = |state: Value| -> bool {
+        let current = shell.purpose_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation == run.generation;
+        if current {
+            *shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+            let _ = app.emit("purpose-model", shell.purpose_model_state());
+        }
+        current
+    };
+    // A model that is here and is the right one is only said to be ready (its sum is worked out here, off the page's thread).
+    if purpose_model::verified_unless_stopped(folder, &run.stop).is_some() {
+        if say(json!({"state": "ready"})) {
+            run_index(app);
+        }
+        return;
+    }
+    // The check was ended by a stop (or gave up waiting): nothing is known against the file, and a download must not start
+    // on top of a model that may be whole.
+    if run.stop.load(Ordering::SeqCst) {
+        say(json!({"state": "none"}));
+        return;
+    }
+    if !say(json!({"state": "downloading", "bytes": 0, "total": purpose_model::BYTES})) {
+        return;
+    }
+    let url = purpose_model::url();
+    let fetch = purpose_model::Fetch { url: &url, proto: "=https", bytes: purpose_model::BYTES, sha256: purpose_model::SHA256 };
+    let told = std::sync::atomic::AtomicU64::new(0);
+    let outcome = purpose_model::download(folder, &fetch, &run.stop, |bytes| {
+        // At most about every 16 MB, and the last: the window asks nothing more often.
+        if bytes == purpose_model::BYTES || bytes.saturating_sub(told.load(Ordering::Relaxed)) >= (16 << 20) {
+            told.store(bytes, Ordering::Relaxed);
+            say(json!({"state": "downloading", "bytes": bytes, "total": purpose_model::BYTES}));
+        }
+    });
+    let state = match outcome {
+        purpose_model::Outcome::Done => json!({"state": "ready"}),
+        purpose_model::Outcome::Stopped => json!({"state": "none"}),
+        purpose_model::Outcome::Failed(why) => json!({"state": "failed", "why": why}),
+    };
+    let ready = state["state"] == "ready";
+    if say(state) && ready {
+        run_index(app);
+    }
 }
 
 /// Settings → Folders: the folders skipped inside the ones searched.
@@ -2335,40 +2648,56 @@ fn set_paused(app: &AppHandle, paused: bool) {
 
 /// A problem to see in the tray's first line (the shortcut is taken…), until indexing next has news.
 fn set_status(app: &AppHandle, text: &str) {
-    if let Some(status) = app.state::<Arc<Shell>>().status_item.lock().unwrap().as_ref() {
-        let _ = status.set_text(text);
-    }
+    locks::none_held("set_status");
+    let (shell, text) = (app.state::<Arc<Shell>>().inner().clone(), text.to_string());
+    // On the main thread, where the tray's items live: from any other a menu call waits for it, and a lock held meanwhile
+    // that the main thread then asks for is a freeze (locks.rs).
+    let _ = app.run_on_main_thread(move || {
+        if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
+            let _ = status.set_text(&text);
+        }
+    });
 }
 
 /// Indexing or the model moved on: the tray's first line and items, and every page, follow (status.rs has the words).
+/// Callable from any thread, with no lock held: the work is posted to the main thread and this doesn't wait for it. The state
+/// is read there, when the work runs, so that two threads posting in opposite orders can't leave an older state showing.
 fn changed(app: &AppHandle) {
+    locks::none_held("changed");
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let snapshot = shell.snapshot();
-    let folders = !shell.folders().is_empty();
-    if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
-        let _ = status.set_text(snapshot["line"].as_str().unwrap_or_default());
-    }
-    if let Some(index) = shell.index_item.lock().unwrap().as_ref() {
-        let _ = index.set_enabled(folders && snapshot["busy"] == false);
-    }
-    if let Some(pause) = shell.pause_item.lock().unwrap().as_ref() {
-        let _ = pause.set_text(if snapshot["paused"] == true { "Resume Indexing" } else { "Pause Indexing" });
-        let _ = pause.set_enabled(folders);
-    }
-    update_line(app, &shell);
-    // The ring when it moves a step, the bars when paused, a dot while an update waits.
-    let look = tray_icon::Look::new(snapshot["progress"].as_f64(), snapshot["paused"] == true)
-        .with_update(!snapshot["update"].is_null());
-    let mut shown = shell.tray_look.lock().unwrap();
-    if shown.is_some() && *shown != Some(look) && tray_host_present(&shell) {
-        if let Some(tray) = app.tray_by_id("digup") {
-            if tray.set_icon(Some(tray_icon::image(look))).is_ok() {
-                *shown = Some(look);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let snapshot = shell.snapshot();
+        let folders = !shell.folders().is_empty();
+        // The ring when it moves a step, the bars when paused, a dot while an update waits.
+        let look = tray_icon::Look::new(snapshot["progress"].as_f64(), snapshot["paused"] == true)
+            .with_update(!snapshot["update"].is_null());
+        if let Some(status) = shell.status_item.lock().unwrap().as_ref() {
+            let _ = status.set_text(snapshot["line"].as_str().unwrap_or_default());
+        }
+        if let Some(index) = shell.index_item.lock().unwrap().as_ref() {
+            let _ = index.set_enabled(folders && snapshot["busy"] == false);
+        }
+        if let Some(pause) = shell.pause_item.lock().unwrap().as_ref() {
+            let _ = pause.set_text(if snapshot["paused"] == true { "Resume Indexing" } else { "Pause Indexing" });
+            let _ = pause.set_enabled(folders);
+        }
+        update_line(&handle, &shell);
+        let differs = {
+            let shown = shell.tray_look.lock().unwrap();
+            shown.is_some() && *shown != Some(look)
+        };
+        // On Linux this asks the bus (at most every 30 s), and only when the icon would be redrawn.
+        if differs && tray_host_present(&shell) {
+            let mut shown = shell.tray_look.lock().unwrap();
+            if let Some(tray) = handle.tray_by_id("digup") {
+                if tray.set_icon(Some(tray_icon::image(look))).is_ok() {
+                    *shown = Some(look);
+                }
             }
         }
-    }
-    drop(shown);
-    let _ = app.emit("state", snapshot);
+        let _ = handle.emit("state", snapshot);
+    });
 }
 
 /// Whether something will draw the tray icon. On Linux libappindicator needs a StatusNotifier host (a bar with a
@@ -2403,10 +2732,11 @@ fn tray_host_present(shell: &Shell) -> bool {
 }
 
 /// The waiting update's line in the tray menu, under the status line: added when one is found, its words following the
-/// download, gone when there's none.
+/// download, gone when there's none. On the main thread (`changed`), where the menu's calls don't wait for anything.
 fn update_line(app: &AppHandle, shell: &Shell) {
-    let menu = shell.tray_menu.lock().unwrap();
-    let Some(menu) = menu.as_ref() else { return };
+    // A copy of the menu, so that its lock is let go before the other one is taken (locks.rs: no two of these together).
+    let menu = shell.tray_menu.lock().unwrap().clone();
+    let Some(menu) = menu else { return };
     let mut shown = shell.update_item.lock().unwrap();
     match (shell.updates.menu_text(), shown.as_ref()) {
         (Some((text, enabled)), Some((item, _))) => {
@@ -2500,7 +2830,7 @@ fn index_ended(app: &AppHandle, engine: Engine, event: &Value) {
     const STOPPED_ON_FILE: i64 = 75;
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let status = event["status"].as_i64();
-    let crashed = |stops: &Mutex<Vec<Instant>>| {
+    let crashed = |stops: &Ordered<Vec<Instant>>| {
         let mut stops = stops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         stops.retain(|stop| stop.elapsed() < Duration::from_secs(600));
         stops.push(Instant::now());
@@ -2594,7 +2924,7 @@ fn measure_then_index(app: &AppHandle) {
         let mut command = shell.helper().command(
             ["speed", "--model", "--if-needed", "--when-quiet", "60", "--json"].map(String::from).to_vec());
         // Its reply goes to speed.log after what it said on the way (the model's own lines go to the index's worker.log).
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("speed.log")).ok();
+        let log = helper::open_log(&shell.logs.join("speed.log"));
         if let Some(log) = log.as_ref().and_then(|log| log.try_clone().ok()) {
             command.stderr(log);
         }
@@ -2649,6 +2979,315 @@ fn reload(app: &AppHandle, now: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// The code of a source file as statements: comments gone, string and character literals emptied (a `//` or a `{` inside
+    /// one is no code), `#[cfg(test)] mod` blocks left out (found by their braces), cut at `;`, `{` and `}`.
+    fn statements(source: &str) -> Vec<String> {
+        let chars: Vec<char> = source.chars().collect();
+        let (mut code, mut at) = (String::new(), 0);
+        while at < chars.len() {
+            let rest = |from: usize, text: &str| chars[from..].iter().take(text.chars().count()).copied().eq(text.chars());
+            if rest(at, "//") {
+                while at < chars.len() && chars[at] != '\n' {
+                    at += 1;
+                }
+            } else if rest(at, "/*") {
+                let mut depth = 0;
+                while at < chars.len() {
+                    if rest(at, "/*") {
+                        depth += 1;
+                        at += 2;
+                    } else if rest(at, "*/") {
+                        depth -= 1;
+                        at += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        at += 1;
+                    }
+                }
+            } else if chars[at] == 'r' && (rest(at + 1, "\"") || rest(at + 1, "#")) && !chars.get(at.wrapping_sub(1)).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                // A raw string: r"…", r#"…"#.
+                let mut hashes = 0;
+                let mut end = at + 1;
+                while chars.get(end) == Some(&'#') {
+                    hashes += 1;
+                    end += 1;
+                }
+                if chars.get(end) != Some(&'"') {
+                    code.push('r');
+                    at += 1;
+                    continue;
+                }
+                let close: String = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                end += 1;
+                while end < chars.len() && !rest(end, &close) {
+                    end += 1;
+                }
+                code.push_str("\"\"");
+                at = end + close.chars().count();
+            } else if chars[at] == '"' {
+                at += 1;
+                while at < chars.len() && chars[at] != '"' {
+                    at += if chars[at] == '\\' { 2 } else { 1 };
+                }
+                code.push_str("\"\"");
+                at += 1;
+            } else if chars[at] == '\'' && (rest(at + 2, "'") || (chars.get(at + 1) == Some(&'\\') && chars[at + 2..].iter().take(8).any(|c| *c == '\''))) {
+                // A character literal ('x', '\n', '\u{…}'), not a lifetime.
+                at += 2;
+                while at < chars.len() && chars[at] != '\'' {
+                    at += 1;
+                }
+                code.push_str("''");
+                at += 1;
+            } else if rest(at, "#[cfg(test)]") && {
+                let after: String = chars[at + 12..].iter().take(40).collect();
+                after.trim_start().starts_with("mod ") || after.trim_start().starts_with("pub mod ")
+            } {
+                // A test module: to the brace that closes it.
+                while at < chars.len() && chars[at] != '{' {
+                    at += 1;
+                }
+                let mut depth = 0;
+                while at < chars.len() {
+                    // Strings and comments inside it may hold braces: tracked by the same rules, one level down.
+                    match chars[at] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    at += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            } else {
+                code.push(chars[at]);
+                at += 1;
+            }
+        }
+        code.split([';', '{', '}']).map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    /// The methods of `Shell` that take a lock, directly or through another of them, as `.name(`. Named with a lock guard in
+    /// one statement they lock again, which the text `.lock()` doesn't show. Found in the source of `impl Shell`, so a
+    /// method added later is in the list without anyone remembering to put it there.
+    fn locking_methods() -> Vec<String> {
+        let source = include_str!("main.rs");
+        let start = source.find("\nimpl Shell {").unwrap_or(0);
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap_or(0)];
+        let methods: Vec<(String, String)> = body
+            .split("\n    fn ")
+            .skip(1)
+            .filter_map(|text| {
+                let name = text.split(['(', '<']).next()?.to_string();
+                let takes_self = text.split(')').next()?.contains("self");
+                takes_self.then(|| (name, text.to_string()))
+            })
+            .collect();
+        let mut locking: Vec<String> = methods.iter().filter(|(_, text)| text.contains(".lock()") || text.contains("&self.settings") || text.contains("&self.status")).map(|(name, _)| name.clone()).collect();
+        for _ in 0..4 {
+            let known = locking.clone();
+            for (name, text) in &methods {
+                if !locking.contains(name) && known.iter().any(|other| text.contains(&format!("self.{other}("))) {
+                    locking.push(name.clone());
+                }
+            }
+        }
+        locking.into_iter().map(|name| format!(".{name}(")).collect()
+    }
+
+    /// Statements that ask for a lock twice, or ask for one and call something that does. Two guards of one statement both
+    /// live to its end: on one mutex that is a thread waiting for itself, on two it fixes an order that nothing checks.
+    /// Clippy can't see the first (`significant_drop_in_scrutinee` is about `if let` and `match`), so this reads the sources.
+    fn statements_locking_twice(source: &str) -> Vec<String> {
+        let methods = locking_methods();
+        statements(source)
+            .into_iter()
+            // The entries of a `json!({"key": value, …})` are statements of their own once the macro is expanded.
+            .flat_map(|statement| statement.split(", \"\": ").map(str::to_string).collect::<Vec<_>>())
+            .filter(|statement| {
+                let locks = statement.matches(".lock()").count();
+                let hidden = methods.iter().any(|method| statement.contains(method.as_str()));
+                locks >= 2 || (locks >= 1 && hidden && !statement.contains("status.lock()"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_statement_that_asks_for_the_same_lock_twice_is_found() {
+        let line = "shell.status.lock().unwrap().set_enabled(Engine::Rust, wanted && !shell.status.lock().unwrap().paused);";
+        assert_eq!(statements_locking_twice(line).len(), 1);
+        assert!(statements_locking_twice("let paused = shell.status.lock().unwrap().paused;\nshell.status.lock().unwrap().x = 1;").is_empty());
+    }
+
+    #[test]
+    fn the_methods_that_lock_are_found_in_the_source_not_listed() {
+        let found = locking_methods();
+        for wanted in [".folders(", ".code_folders(", ".is_set_up(", ".snapshot(", ".rust_launch(", ".swift_launch(", ".hotkey("] {
+            assert!(found.iter().any(|method| method == wanted), "{wanted} missing in {found:?}");
+        }
+        assert!(!found.iter().any(|method| method == ".dev_run("), "a method that locks nothing is not in it: {found:?}");
+    }
+
+    #[test]
+    fn the_reading_of_sources_sees_through_strings_comments_and_test_modules_only() {
+        let hidden = "let url = \"http://x\"; a.lock().unwrap(); b.lock().unwrap().x(); // c.lock()\n#[cfg(test)]\nfn one_item() {} \nfn late() { s.lock().unwrap().f(t.lock().unwrap().x); }\n#[cfg(test)]\nmod tests { fn t() { s.lock().unwrap().f(t.lock().unwrap()); } }\n";
+        assert_eq!(statements_locking_twice(hidden).len(), 1, "{:?}", statements_locking_twice(hidden));
+        assert_eq!(statements_locking_twice("let wanted = purpose_on(&shell.settings.lock().unwrap(), &shell.code_folders());").len(), 1);
+        assert!(statements_locking_twice("let a = self.status.lock().unwrap().snapshot(!self.folders().is_empty());").is_empty());
+    }
+
+    #[test]
+    fn no_statement_in_the_shell_asks_for_two_locks_at_once() {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                found.extend(statements_locking_twice(&source).into_iter().map(|statement| format!("{}: {statement}", path.display())));
+            }
+        }
+        assert!(found.is_empty(), "a statement locks twice (take the value out first):\n{}", found.join("\n"));
+    }
+
+    /// What `resume_purpose_model` (a minute after every start) and `retry_purpose_model` ask, with no `--code-roots` as in
+    /// every normal run: the code folders come from the settings, which the same statement had locked already.
+    #[test]
+    fn asking_whether_descriptions_are_wanted_does_not_lock_the_settings_twice() {
+        let options = crate::options::Options::parse(["--index", "i", "--models", "m"].map(String::from), crate::places::Os::Mac,
+                                                     &crate::places::Env::default()).unwrap();
+        let mut settings = crate::settings::Settings { code_folders: vec!["/code/a".to_string()], ..Default::default() };
+        settings.code_enhance.insert("/code/a".into(), crawl::Enhance { structure: true, purpose: true });
+        let settings = std::sync::Arc::new(super::Ordered::new(crate::locks::SETTINGS, "settings", settings));
+        let asked = settings.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::purpose_wanted(&asked, &options));
+        });
+        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn a_new_download_does_not_reset_the_stop_of_one_that_was_let_go() {
+        let mut run = super::PurposeRun::default();
+        let first = run.begin();
+        run.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let second = run.begin();
+        assert!(first.stop.load(std::sync::atomic::Ordering::SeqCst), "the old download still hears its stop");
+        assert!(!second.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert_ne!(first.generation, second.generation);
+        assert_eq!(run.generation, second.generation, "the old one can tell it is no longer the current");
+    }
+
+    /// `start_rust` needs a running app (a tray, windows), which a test can't make without Tauri's test runtime; the line in it
+    /// that waited on itself is this one.
+    #[test]
+    fn the_rust_engine_not_starting_does_not_wait_on_the_status_lock_it_holds() {
+        let status = std::sync::Arc::new(super::Ordered::new(crate::locks::STATUS, "status", super::Status::default()));
+        let (done, finished) = std::sync::mpsc::channel();
+        let asked = status.clone();
+        std::thread::spawn(move || {
+            super::rust_waits(&asked, true);
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "rust_waits did not return");
+    }
+
+    #[test]
+    fn descriptions_count_only_where_the_structure_level_is_on_too() {
+        let mut settings = crate::settings::Settings::default();
+        let folders = vec!["/code/a".to_string(), "/code/b".to_string()];
+        assert!(!super::purpose_on(&settings, &folders));
+        settings.code_enhance.insert("/code/a".into(), crawl::Enhance { structure: false, purpose: true });
+        assert!(!super::purpose_on(&settings, &folders), "a choice without its first level is not on");
+        settings.code_enhance.insert("/code/b".into(), crawl::Enhance { structure: true, purpose: true });
+        assert!(super::purpose_on(&settings, &folders));
+        assert!(!super::purpose_on(&settings, &folders[..1]), "only folders that are still code folders count");
+    }
+
+    fn leaf<T>(name: &'static str, value: T) -> super::Ordered<T> {
+        super::Ordered::new(crate::locks::LEAF, name, value)
+    }
+
+    #[test]
+    fn a_download_nobody_wants_any_more_loses_its_part_and_pid_and_is_stopped() {
+        let folder = Scratch::new("discard");
+        let part = folder.0.join(format!("{}.part", crate::purpose_model::FILE));
+        let pid = folder.0.join(format!("{}.part.pid", crate::purpose_model::FILE));
+        let whole = folder.0.join(crate::purpose_model::FILE);
+        for file in [&part, &pid, &whole] {
+            fs::write(file, b"x").unwrap();
+        }
+        let run = leaf("run", super::PurposeRun::default());
+        let stop = run.lock().unwrap().begin().stop;
+        let thread = leaf("thread", None);
+        let state = leaf("state", serde_json::json!({"state": "downloading"}));
+        super::discard_download(&folder.0, &run, &thread, &state);
+        assert!(!part.exists() && !pid.exists(), "the part and its pid file go");
+        assert!(whole.exists(), "a whole model is not the download's to delete");
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(state.lock().unwrap()["state"], "none");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_the_download_ends_a_curl_a_dead_program_left_on_the_part() {
+        use std::process::{Command, Stdio};
+        let folder = Scratch::new("discard-orphan");
+        let part = folder.0.join(format!("{}.part", crate::purpose_model::FILE));
+        let pipe = folder.0.join("silent");
+        assert!(Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        let mut orphan = Command::new("curl")
+            .args(["--disable", "--proto", "=file", "--output"])
+            .arg(&part)
+            .arg(format!("file://{}", pipe.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::write(format!("{}.pid", part.display()), orphan.id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (run, thread, state) = (leaf("run", super::PurposeRun::default()), leaf("thread", None), leaf("state", serde_json::json!({})));
+        super::discard_download(&folder.0, &run, &thread, &state);
+        let ended = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            orphan.try_wait().unwrap().is_some()
+        });
+        if !ended {
+            let _ = orphan.kill();
+            let _ = orphan.wait();
+        }
+        assert!(ended, "the orphan curl still runs");
+    }
+
+    /// The commands that change which folders want descriptions. Each ends by throwing away a download nobody wants now.
+    #[test]
+    fn every_command_that_can_end_the_want_for_descriptions_discards_the_download() {
+        let source = include_str!("main.rs");
+        for command in ["fn set_purpose(", "fn set_structure(", "fn remove_code_folder(", "fn turn_off_code(", "fn set_code_folders("] {
+            let start = source.find(command).unwrap();
+            let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+            assert!(body.contains("discard_unwanted_purpose_download("), "{command} does not");
+        }
+    }
+
+    #[test]
+    fn a_download_thread_that_panics_leaves_a_failed_state_and_not_checking() {
+        let run = leaf("run", super::PurposeRun::default());
+        let generation = run.lock().unwrap().begin().generation;
+        let state = leaf("state", serde_json::json!({"state": "checking"}));
+        let panicked = super::guarded_download(&state, &run, generation, || panic!("the hash thread broke"));
+        assert!(panicked);
+        assert_eq!(state.lock().unwrap()["state"], "failed");
+        // An old download that panics after a newer one began does not write over the newer one's state.
+        *state.lock().unwrap() = serde_json::json!({"state": "downloading"});
+        run.lock().unwrap().begin();
+        super::guarded_download(&state, &run, generation, || panic!("late"));
+        assert_eq!(state.lock().unwrap()["state"], "downloading");
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
 

@@ -27,6 +27,12 @@ pub struct Log {
     pub sizes: Mutex<Vec<usize>>,
     /// The QoS class of the thread that ran each batch (0x09 background, 0x11 utility, 0x15 default).
     pub qos: Mutex<Vec<Option<u32>>>,
+    /// Encoders alive now (opened and not yet dropped).
+    pub live: AtomicUsize,
+    /// Times an encoder was opened while the other model (see `other_live`) was alive.
+    pub overlapped: AtomicUsize,
+    /// How many of the other model (the summaries') are alive now, when a test cares that the two are never together.
+    pub other_live: Mutex<Option<Arc<AtomicUsize>>>,
 }
 
 pub struct FakeSource {
@@ -59,11 +65,22 @@ impl EncoderSource for FakeSource {
     }
     fn open(&mut self) -> Result<FakeEncoder> {
         self.log.opened.fetch_add(1, Ordering::SeqCst);
+        self.log.live.fetch_add(1, Ordering::SeqCst);
+        let other = self.log.other_live.lock().unwrap().clone();
+        if other.is_some_and(|n| n.load(Ordering::SeqCst) > 0) {
+            self.log.overlapped.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(FakeEncoder {
             log: self.log.clone(),
             die_at_batch: self.die_at_batch,
             ran: 0,
         })
+    }
+}
+
+impl Drop for FakeEncoder {
+    fn drop(&mut self) {
+        self.log.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

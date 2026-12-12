@@ -25,6 +25,8 @@ governor = { path = "../governor" }
 # The structure level of the enhanced index: what a code file declares, and where that is kept.
 outline = { path = "../outline" }
 symbols = { path = "../symbols" }
+# The purpose level: a sentence for each method, and its vector.
+summaries = { path = "../summaries" }
 llama = { path = "../llama" }
 # What a file's content is called: a hash of its bytes (the brief: BLAKE3).
 blake3 = "1"

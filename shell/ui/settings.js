@@ -225,7 +225,7 @@ function folderRow(folder, summary, code = false) {
   text.append(name, element("div", "path", shown(folder)));
   if (refused) text.append(element("div", "problem-line", REFUSED_TEXT));
   else if (summary && Object.keys(summary.kinds || {}).length) text.append(element("div", "counts", countsText(summary.kinds)));
-  if (code && !refused) text.append(structureOption(folder));
+  if (code && !refused) text.append(structureOption(folder), purposeOption(folder));
   const side = element("div", "side");
   if (refused && access.get(folder)?.pane) {
     // The system's own list of who may read what: the person allows it there.
@@ -291,6 +291,8 @@ function structureOption(folder) {
       await invoke("set_structure", { folder, on: box.checked });
       const others = (info.code.structure || []).filter((path) => path !== folder);
       info.code.structure = box.checked ? [...others, folder] : others;
+      if (!box.checked) info.code.purpose = (info.code.purpose || []).filter((path) => path !== folder);
+      renderCode();
     } catch (error) {
       box.checked = !box.checked;
       fail(error);
@@ -298,6 +300,91 @@ function structureOption(folder) {
   });
   label.append(box, "Understand classes and methods");
   return label;
+}
+
+/// What describing every method costs, from the number of methods (the engine counts them in the outlines) at the measured
+/// 0.84 seconds a method, twice that at the default pace of working in the background.
+const SECONDS_PER_METHOD = 0.84;
+const BACKGROUND_SLOWDOWN = 2;
+
+function hoursText(methods) {
+  const hours = (methods * SECONDS_PER_METHOD * BACKGROUND_SLOWDOWN) / 3600;
+  if (hours < 1) return "less than an hour";
+  const rounded = Math.round(hours);
+  return `about ${rounded.toLocaleString()} ${rounded === 1 ? "hour" : "hours"}`;
+}
+
+/// The line under the switch, before it is on: the download, and the time. The count comes from the engine when asked.
+function costLine(methods, outlined, capped = false) {
+  const parts = [];
+  if ((info.code?.purposeModel || {}).state !== "ready") parts.push("Downloads a 1.3 GB model once.");
+  if (methods === 0) {
+    parts.push(outlined ? "No methods to describe yet." : "Counts the methods once they are read.");
+  } else {
+    parts.push(`${methods.toLocaleString()}${capped ? " or more" : ""} ${methods === 1 ? "method" : "methods"}${outlined && !capped ? "" : " so far"}, ${hoursText(methods)}${capped ? " or more" : ""} in the background.`);
+  }
+  return parts.join(" ");
+}
+
+/// What the model's download is doing, as a line under the switch while it is on, and whether it can be tried again.
+function modelLine() {
+  const model = info.code?.purposeModel || {};
+  if (model.state === "downloading") {
+    const percent = model.total ? Math.min(99, Math.floor((100 * (model.bytes || 0)) / model.total)) : 0;
+    return { text: `Downloading the model… ${percent}%`, retry: false };
+  }
+  if (model.state === "checking") return { text: "Checking the model…", retry: false };
+  if (model.state === "failed") return { text: `The model couldn't be downloaded: ${model.why || "try again"}`, retry: true };
+  if (model.state === "none") return { text: "The model isn't downloaded yet.", retry: true };
+  return { text: "", retry: false };
+}
+
+/// One code folder's switch for describing what each method does. Needs the first switch; the engine does it in the
+/// background after the structure is read.
+function purposeOption(folder) {
+  const wrap = element("div", "purpose");
+  const label = element("label", "structure");
+  const box = element("input");
+  box.type = "checkbox";
+  const structure = (info.code?.structure || []).includes(folder);
+  box.checked = structure && (info.code?.purpose || []).includes(folder);
+  box.disabled = !structure;
+  label.append(box, "Describe what each method does");
+  const note = element("div", "purpose-note");
+  const show = () => {
+    note.textContent = "";
+    const line = box.checked ? modelLine() : { text: "", retry: false };
+    note.textContent = line.text;
+    if (line.retry) {
+      const again = element("button", "retry", "Try again");
+      again.onclick = () => invoke("retry_purpose_model").catch(fail);
+      note.append(" ", again);
+    }
+    note.hidden = !note.textContent;
+  };
+  show();
+  wrap.append(label, note);
+  if (structure && !box.checked) {
+    // The cost, asked once the row is up: a folder that was never counted says what it can.
+    note.hidden = false;
+    note.textContent = "Counting the methods…";
+    invoke("ask", { request: { op: "purpose_count", folder } }).then((count) => {
+      if (!box.checked) note.textContent = costLine(count.methods || 0, count.not_outlined === 0 && count.structure, count.capped === true);
+    }).catch(() => { note.hidden = true; });
+  }
+  box.addEventListener("change", async () => {
+    $("problem").hidden = true;
+    try {
+      await invoke("set_purpose", { folder, on: box.checked });
+      const others = (info.code.purpose || []).filter((path) => path !== folder);
+      info.code.purpose = box.checked ? [...others, folder] : others;
+      if (box.checked) await refresh(); else show();
+    } catch (error) {
+      box.checked = !box.checked;
+      fail(error);
+    }
+  });
+  return wrap;
 }
 
 /// "Stop searching “Pictures”?", in place, as the Mac app asks.
@@ -955,6 +1042,17 @@ window.addEventListener("focus", () => { refresh().catch(() => {}); });
 
 // Indexing as it goes, and what's indexed under each folder at most every two seconds.
 let summariesTimer = null;
+// The descriptions' model while it downloads.
+tauri.event.listen("purpose-model", ({ payload }) => {
+  if (!info.code) return;
+  const was = (info.code.purposeModel || {}).state;
+  info.code.purposeModel = payload;
+  if (payload.state !== was || payload.state !== "downloading") renderCode();
+  else for (const note of document.querySelectorAll(".purpose-note")) {
+    if (note.textContent.startsWith("Downloading")) note.textContent = modelLine().text;
+  }
+});
+
 tauri.event.listen("state", ({ payload }) => {
   const before = info.state || {};
   info.state = payload;

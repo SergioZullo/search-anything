@@ -16,7 +16,7 @@ use crate::encoder::{Encoder, EncoderSource};
 use crate::error::{Error, Result};
 use crate::identity::Side;
 use crate::index_view::IndexView;
-use crate::search::{Found, Hit, Query, Searcher};
+use crate::search::{Found, Hit, PURPOSE_TOP, Query, Searcher};
 use engine::query::{code_query, prompts};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -409,6 +409,18 @@ impl<S: EncoderSource> SearchService<S> {
         if !self.has(side) {
             return Ok(json!({"hits": [], "strong": 0, "meaning": false, "index_state": "none"}));
         }
+        // The purpose re-rank: only when asked for, only for code, only with a query vector and a summaries file. With the
+        // flag off, or no file, nothing below differs from a search without the level.
+        let purpose = code
+            && request["purpose"].as_bool().unwrap_or(false)
+            && vector.is_some()
+            && self.searcher(side).is_ok_and(Searcher::purpose_ready);
+        if purpose {
+            query.limit = query.limit.max(PURPOSE_TOP * 2);
+        } else if code && request["purpose"].as_bool().unwrap_or(false) {
+            // A file that could not be opened is said once, though no re-rank came of it.
+            self.say_purpose_problem(side);
+        }
         let mut found = match self.searcher(side).and_then(|s| s.search(&query)) {
             Ok(found) => found,
             Err(e) => {
@@ -420,6 +432,9 @@ impl<S: EncoderSource> SearchService<S> {
             }
         };
         let mut more = self.filter(&mut found, code);
+        if purpose && let Some(vector) = vector.as_deref() {
+            self.rerank(side, &mut found, &mut more, vector);
+        }
         found.hits.truncate(limit);
         more.truncate(limit);
         if code {
@@ -454,6 +469,85 @@ impl<S: EncoderSource> SearchService<S> {
                 "embed": u64::try_from(embedded.duration_since(started).as_millis()).unwrap_or(u64::MAX),
                 "search": u64::try_from(embedded.elapsed().as_millis()).unwrap_or(u64::MAX),
             },
+        }))
+    }
+
+    /// Says what went wrong with the purpose level's file, once (the searcher keeps it until it is taken).
+    fn say_purpose_problem(&mut self, side: Side) {
+        let problem = self
+            .searcher(side)
+            .ok()
+            .and_then(Searcher::take_purpose_problem);
+        self.say_problem(problem);
+    }
+
+    fn say_problem(&self, problem: Option<String>) {
+        if let Some(problem) = problem {
+            let message: String = problem.chars().take(300).collect();
+            self.sink.emit(&event(
+                "error",
+                json!({"message": format!("{message}. Results go without the descriptions' help until the index is opened again"), "fatal": false, "kind": "purpose", "code": true}),
+            ));
+        }
+    }
+
+    /// Puts the best of the hits in the order the purpose level gives them (see `Searcher::purpose_order`). A failure of
+    /// its file costs the re-rank, never the search.
+    fn rerank(
+        &mut self,
+        side: Side,
+        found: &mut Found,
+        more: &mut Vec<usize>,
+        vector: &[f32; 768],
+    ) {
+        let (ordered, problem) = match self.searcher(side) {
+            Ok(searcher) => {
+                let ordered = searcher.purpose_order(&found.hits, vector);
+                (ordered, searcher.take_purpose_problem())
+            }
+            Err(_) => (None, None),
+        };
+        if let Some((order, scores)) = ordered {
+            let mut hits: Vec<Option<Hit>> = std::mem::take(&mut found.hits)
+                .into_iter()
+                .map(Some)
+                .collect();
+            let mut extra: Vec<Option<usize>> =
+                std::mem::take(more).into_iter().map(Some).collect();
+            let top = order.len();
+            for &from in &order {
+                if let (Some(mut hit), Some(rest)) = (hits[from].take(), extra[from].take()) {
+                    hit.score = scores[from];
+                    found.hits.push(hit);
+                    more.push(rest);
+                }
+            }
+            for i in top..hits.len() {
+                if let (Some(hit), Some(rest)) = (hits[i].take(), extra[i].take()) {
+                    found.hits.push(hit);
+                    more.push(rest);
+                }
+            }
+        }
+        self.say_problem(problem);
+    }
+
+    /// How many methods the purpose level would describe in a code folder (`purpose_count`), for the cost shown in
+    /// Settings before the level is switched on.
+    fn purpose_count(&mut self, request: &Value) -> Result<Value> {
+        let folder = request["folder"]
+            .as_str()
+            .ok_or_else(|| Error::Usage("which folder?".into()))?
+            .to_owned();
+        if !self.has(Side::Code) {
+            return Ok(
+                json!({"methods": 0, "files": 0, "not_outlined": 0, "structure": false, "capped": false}),
+            );
+        }
+        let count = self.searcher(Side::Code)?.count_methods(&folder)?;
+        Ok(json!({
+            "methods": count.methods, "files": count.files, "not_outlined": count.not_outlined,
+            "structure": count.structure, "capped": count.capped,
         }))
     }
 
@@ -608,6 +702,7 @@ impl<S: EncoderSource> SearchService<S> {
                 json!({"ok": true, "vectors": vectors, "code_vectors": code_vectors})
             }
             "summaries" => self.summaries(request)?,
+            "purpose_count" => self.purpose_count(request)?,
             "folders" => {
                 if let Some(v) = Self::strings(request, "roots") {
                     self.roots = Some(v);

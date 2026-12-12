@@ -1,0 +1,20 @@
+[package]
+name = "summaries"
+description = "Where the one-sentence summaries of methods and their vectors are kept: the purpose level of the enhanced index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# SQLite, built in, at the store's version.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# The key of a content (hash and language) is the structure level's, so a summary and the outline it was made from are
+# found by the same key.
+symbols = { path = "../symbols" }
+
+[dev-dependencies]
+tempfile = "3"

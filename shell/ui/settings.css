@@ -38,11 +38,14 @@ main.settings h3:first-child { margin-top: 14px; }
 .row .text { flex: 1; min-width: 0; }
 .row .structure { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--secondary); }
 .row .structure input { margin: 0; accent-color: var(--moss); }
+.row .structure:has(input:disabled) { opacity: 0.5; }
+.row .purpose-note { margin: 2px 0 0 20px; font-size: 11px; color: var(--secondary); }
 .row .name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .row .path, .row .counts { font-size: 11px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .side { flex: none; text-align: right; }
 .row .indexed { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .row .states { font-size: 11px; color: var(--secondary); }
+.row .retry { font: inherit; font-size: 11px; color: var(--accent, #4a8); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
 .row .why { font: inherit; font-size: 11px; color: var(--accent, #4a8); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
 .row .reasons { font-size: 11px; color: var(--secondary); margin-top: 3px; white-space: normal; }
 .row .allow { font: inherit; font-size: 11px; padding: 3px 9px; border-radius: 6px; }

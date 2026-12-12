@@ -108,6 +108,9 @@ A folder of its own, never DigUp's:
 - `engine.sqlite`: files, contents, stretches with a full-text index. WAL; one writer.
 - `symbols.sqlite` (only where the structure level is on): outlines by content hash and outline version, with a full-text index of
   their own. Deleting it switches the level off; nothing in `engine.sqlite` points at it.
+- `summaries.sqlite` (only where the purpose level is on): one sentence and an f16 vector per method, keyed by content hash,
+  language, outline version, the method's place in its outline, the model's SHA-256 and the prompt's version. Same rules as
+  `symbols.sqlite`: its own lock, set aside when damaged, deleted when the level is off everywhere.
 - `vectors.f16`: one fixed-size row per stretch, only ever added to; rows no longer used are reclaimed by writing a new file
   and swapping it in. Mapped for reading, so it isn't a copy in memory.
 
@@ -120,14 +123,19 @@ Off by default, switched on per folder, after the normal index of that folder is
 1. **Structure.** tree-sitter reads each file into symbols: namespace, class, method, base types, attributes, doc comments, lines.
    C#, TypeScript, JavaScript, Python and Rust first. No model, so it is quick. Search then knows that
    a stretch is the body of `OrderService.Cancel`, and that `OrderService` implements `IPriced`.
-2. **Purpose.** A small language model on this computer writes a sentence or two on what each class is for, from its structure and its
-   code. The sentence gets a vector of its own, so "where do we decide if an order can still be cancelled" finds a class that never
-   says so.
+2. **Purpose.** A small language model on this computer (Qwen3.5-2B, on the graphics chip) writes one sentence on what each method
+   of three lines or more does, from the method's code and its class's name and comment. The sentence gets a vector of its own, so
+   "where do we decide if an order can still be cancelled" finds a method that never says so. Search uses it only to re-rank:
+   when asked (`purpose: true`) the best 50 code hits are ordered by `score + 2 x cosine(query, best sentence of a method that
+   overlaps the hit)`. It never adds a hit. Needs the structure level; its pass goes after that one's, and the model and the encoder
+   are never loaded together (generate, let go, then embed).
 
-Both write rows of their own, keyed by content hash, in files beside the index (`symbols.sqlite`, later one for summaries). Nothing existing changes, so search works before, during
+Both write rows of their own, keyed by content hash, in files beside the index (`symbols.sqlite`, `summaries.sqlite`). Nothing existing changes, so search works before, during
 and after, and switching a level off just deletes its rows. A summary is made again only when its content's hash changes.
 The language model and the encoder are never loaded together, and both go through the governor. What a summary says is a
 guess by a model: it is used for finding and is labelled as such wherever it is shown.
+
+The model (1.3 GB) is downloaded by the app, once, only when a person switches descriptions on for a folder: from a pinned address, with limits on connecting, speed and time, resumed after a restart, stopped when the app quits, and given its name only after its size and SHA-256 are checked. A model that fails on several methods in a row stops the level for that run without counting against any file.
 
 ### Preview
 

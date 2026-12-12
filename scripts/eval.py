@@ -130,6 +130,8 @@ def main():
     ap.add_argument("--per-query", action="store_true", help="one line a query: number, rank, score; no text")
     ap.add_argument("--testbed", help="stands for ~/DigUpTestbed in the eval's base (like DIGUP_TESTBED in Swift)")
     ap.add_argument("--models", default=os.environ.get("DIGUP_MODELS"))
+    ap.add_argument("--purpose", action="store_true",
+                    help="send purpose: true (code queries), so the best 50 are re-ranked by the methods' descriptions")
     ap.add_argument("--symbols", action="store_true",
                     help="send symbols: true (code queries), so the structure level's keyword channel is fused in")
     ap.add_argument("--file-only", action="store_true",
@@ -161,6 +163,8 @@ def main():
                 request["kinds"] = [query["kind"]]
             if args.symbols:
                 request["symbols"] = True
+            if args.purpose:
+                request["purpose"] = True
             reply = service.ask(request)
             if reply.get("index_state") != "ready":
                 raise SystemExit(f"query {number}: index is {reply.get('index_state')}")

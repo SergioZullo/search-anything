@@ -585,6 +585,117 @@ fn a_side_whose_folders_were_all_taken_away_is_emptied_by_a_prune() {
     assert_eq!(sink.named("pruned")[0]["code"], true);
 }
 
+/// A second start of the service over the same index, with these folders and `--prune`.
+fn prune_run(bench: &Bench, code: Vec<PathBuf>) -> (Arc<Recorder>, Arc<common::Log>) {
+    let mut opts = options(bench);
+    opts.config.code = code.into_iter().map(crawl::CodeFolder::new).collect();
+    opts.prune = true;
+    let sink = Arc::new(Recorder::default());
+    let source = FakeSource::new();
+    let log = source.log.clone();
+    let (_tx, rx) = std::sync::mpsc::sync_channel(4);
+    let mut service = Service::open(
+        opts,
+        source,
+        FakeHost::new(),
+        sink.clone() as Arc<dyn Sink>,
+        rx,
+        Arc::new(Shared::default()),
+    )
+    .unwrap();
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    (sink, log)
+}
+
+#[test]
+fn a_prune_keeps_the_files_of_a_folder_that_is_still_chosen_even_when_a_folder_inside_it_was_taken_away()
+ {
+    let bench = Bench::new();
+    bench.write("a.py", &python(1));
+    bench.write("lib/b.py", &python(2));
+    // Both the code folder and the one inside it were chosen: b.py is filed under the inner one.
+    let (code, inner) = (bench.code(), bench.code().join("lib"));
+    let mut opts = options(&bench);
+    opts.config.code = vec![
+        crawl::CodeFolder::new(code.clone()),
+        crawl::CodeFolder::new(inner),
+    ];
+    let (_tx, rx) = std::sync::mpsc::sync_channel(4);
+    let mut service = Service::open(
+        opts,
+        FakeSource::new(),
+        FakeHost::new(),
+        Arc::new(Recorder::default()) as Arc<dyn Sink>,
+        rx,
+        Arc::new(Shared::default()),
+    )
+    .unwrap();
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    assert!(bench.dump().contains("b.py code done"), "{}", bench.dump());
+
+    // The inner folder is taken away; the outer one stays, and the start has --prune.
+    let (sink, log) = prune_run(&bench, vec![code]);
+    assert!(
+        sink.named("pruned").is_empty(),
+        "{:?}",
+        sink.named("pruned")
+    );
+    assert!(
+        log.texts.lock().unwrap().is_empty(),
+        "nothing was read again: {:?}",
+        log.texts.lock().unwrap()
+    );
+    let dump = bench.dump();
+    assert!(
+        dump.contains("a.py code done") && dump.contains("b.py code done"),
+        "{dump}"
+    );
+}
+
+#[test]
+fn a_prune_keeps_the_files_of_a_chosen_folder_that_is_not_there_now() {
+    let bench = Bench::new();
+    bench.write("a.py", &python(1));
+    let (_sink, _log) = prune_run(&bench, vec![bench.code()]);
+    assert!(bench.dump().contains("a.py code done"), "{}", bench.dump());
+    // An unplugged drive: the folder is chosen and gone (its real name can't be asked for either).
+    std::fs::rename(bench.code(), bench.root.path().join("away")).unwrap();
+    let (sink, _log) = prune_run(&bench, vec![bench.code()]);
+    assert!(
+        sink.named("pruned").is_empty(),
+        "{:?}",
+        sink.named("pruned")
+    );
+    assert!(bench.dump().contains("a.py code done"), "{}", bench.dump());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prune_keeps_the_files_of_a_folder_that_is_now_given_by_a_link() {
+    let bench = Bench::new();
+    bench.write("a.py", &python(1));
+    // (First by the folder's real name: the files are filed under the spelling they were found by.)
+    let real = std::fs::canonicalize(bench.code()).unwrap();
+    let (_sink, _log) = prune_run(&bench, vec![real]);
+    assert!(bench.dump().contains("a.py code done"), "{}", bench.dump());
+    // The same folder, named through a link (as /var is for /private/var): its files are where they were.
+    let link = bench.root.path().join("link");
+    std::os::unix::fs::symlink(bench.code(), &link).unwrap();
+    let (sink, log) = prune_run(&bench, vec![link]);
+    assert!(
+        sink.named("pruned").is_empty(),
+        "{:?}",
+        sink.named("pruned")
+    );
+    assert!(
+        log.texts.lock().unwrap().is_empty(),
+        "nothing was encoded again: {:?}",
+        log.texts.lock().unwrap()
+    );
+}
+
 #[test]
 fn an_index_held_by_another_process_is_waited_for_once_said_and_not_a_crash() {
     use std::io::{BufRead, BufReader, Write};

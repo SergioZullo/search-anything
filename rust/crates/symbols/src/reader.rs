@@ -239,6 +239,35 @@ impl Reader {
         }))
     }
 
+    /// How many symbols of `kind` an outline has that span at least `min_lines` lines (first and last line counted), for
+    /// a content at this outline version; 0 when it has no outline. Answered from the index; the outline is not read.
+    /// What the purpose level counts to say how many methods it has to describe.
+    pub fn count_spans(
+        &self,
+        key: &ContentKey,
+        kind: outline::Kind,
+        min_lines: u32,
+    ) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM outlines o JOIN symbols s ON s.outline = o.id
+             WHERE o.hash = ?1 AND o.variant = ?2 AND o.version = ?3 AND s.kind = ?4
+               AND s.last_line - s.first_line + 1 >= ?5",
+            )?
+            .query_row(
+                params![
+                    hash_param(key),
+                    key.variant,
+                    self.outline_version,
+                    crate::codec::kind_code(kind),
+                    i64::from(min_lines)
+                ],
+                |r| r.get(0),
+            )?;
+        Ok(n.max(0) as u64)
+    }
+
     /// The innermost symbol that holds `line` (1-based): of those whose first and last line enclose it, the one with
     /// the fewest lines; of equal extent, the one that comes later in the outline (the one inside). `None` between
     /// symbols and outside them, and for a content with no outline. Answered from the index on lines, over at most

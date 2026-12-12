@@ -286,6 +286,32 @@ fn prune_takes_out_files_of_folders_that_are_no_longer_kept() {
     assert_eq!(w.keyword_rows().unwrap(), 1);
 }
 
+#[test]
+fn prune_keeps_what_is_under_a_kept_folder_whichever_folder_it_was_filed_under() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    // A folder inside a kept one was chosen too (its files are filed under it), and is now taken away: its files are still
+    // under the kept folder, and stay (the Swift engine prunes by where a file is).
+    let mut inner = seen("/Users/test/src/vendor/b.rs", 2);
+    inner.root = "/Users/test/src/vendor".into();
+    let mut sibling = seen("/Users/test/src-old/c.rs", 3);
+    sibling.root = "/Users/test/src-old".into();
+    let mut other = seen("/elsewhere/x.rs", 4);
+    other.root = "/elsewhere".into();
+    w.see_files(&[seen("/Users/test/src/a.rs", 1), inner, sibling, other])
+        .unwrap();
+    // A trailing slash on the kept folder is the same folder; `src-old` is not under `src`.
+    assert_eq!(
+        w.prune_outside(&["/Users/test/src/".to_owned()], 10)
+            .unwrap(),
+        2
+    );
+    assert!(w.file("/Users/test/src/a.rs").unwrap().is_some());
+    assert!(w.file("/Users/test/src/vendor/b.rs").unwrap().is_some());
+    assert!(w.file("/Users/test/src-old/c.rs").unwrap().is_none());
+    assert!(w.file("/elsewhere/x.rs").unwrap().is_none());
+}
+
 // ----- vectors --------------------------------------------------------------------------------------------------
 
 fn many(w: &mut Writer, contents: u64, per: usize) {
@@ -738,6 +764,181 @@ fn another_fingerprint_sets_the_index_aside_and_starts_again() {
     // The old index is whole where it was put.
     let (mut old, _) = (Reader::open(&moved, FINGERPRINT).unwrap(), ());
     assert_eq!(old.snapshot().unwrap().counts().unwrap().stretches, 9);
+}
+
+#[test]
+fn the_indexes_set_aside_for_other_models_are_kept_to_the_newest_few() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    many(&mut w, 2, 2);
+    drop(w);
+    let mut moved = Vec::new();
+    // Six changes of model in a row, quicker than the clock's second: the folders' names differ only by their number.
+    for n in 0..6 {
+        let mut other = config();
+        other.fingerprint = format!("model-{n}/vectors2/cutter1");
+        let (mut w, report) = Writer::open(dir.path(), other).unwrap();
+        moved.push(report.set_aside.expect("set aside").0);
+        many(&mut w, 1, 1);
+    }
+    let left = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("set-aside-")
+            })
+            .count()
+    };
+    assert_eq!(left(dir.path()), store::MAX_SET_ASIDE);
+    let (older, newest) = moved.split_at(moved.len() - store::MAX_SET_ASIDE);
+    assert!(
+        newest
+            .iter()
+            .all(|folder| folder.join("engine.sqlite").exists()),
+        "the newest are kept: {newest:?}"
+    );
+    assert!(
+        older.iter().all(|folder| !folder.exists()),
+        "the oldest are gone: {older:?}"
+    );
+}
+
+/// An index folder as a set-aside leaves it: what makes it ours is the database in it.
+fn fake_aside(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let folder = dir.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("engine.sqlite"), b"old").unwrap();
+    folder
+}
+
+/// The folder the old index was put in, and the old set-asides this open deleted.
+fn change_model_reporting(
+    dir: &std::path::Path,
+    n: u32,
+) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    let mut other = config();
+    other.fingerprint = format!("model-{n}/vectors2/cutter1");
+    let (mut w, report) = Writer::open(dir, other).unwrap();
+    many(&mut w, 1, 1);
+    (
+        report.set_aside.expect("set aside").0,
+        report.set_aside_removed,
+    )
+}
+
+fn change_model(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
+    change_model_reporting(dir, n).0
+}
+
+#[test]
+fn after_the_clock_was_set_back_the_newest_set_asides_are_still_the_ones_kept() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    many(&mut w, 1, 1);
+    drop(w);
+    // Two made when the clock was ahead of what it says now.
+    fake_aside(dir.path(), "set-aside-4000000000-other-model");
+    fake_aside(dir.path(), "set-aside-4000000001-other-model");
+    let first = change_model(dir.path(), 1);
+    let second = change_model(dir.path(), 2);
+    assert!(
+        first.exists() && second.exists(),
+        "the two newest are kept: {first:?} {second:?}"
+    );
+    assert!(!dir.path().join("set-aside-4000000001-other-model").exists());
+}
+
+#[test]
+fn a_damaged_copy_is_not_pushed_out_by_changes_of_model() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    many(&mut w, 1, 1);
+    drop(w);
+    let damaged = fake_aside(dir.path(), "set-aside-1-damaged");
+    for n in 1..=5 {
+        change_model(dir.path(), n);
+    }
+    assert!(damaged.exists(), "the damaged copy stays");
+    let models = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains("other-model"))
+        .count();
+    assert_eq!(models, store::MAX_SET_ASIDE);
+}
+
+#[test]
+fn a_folder_that_only_looks_like_a_set_aside_is_neither_counted_nor_deleted() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    many(&mut w, 1, 1);
+    drop(w);
+    // Names with `%` and `_` (what a pattern match would trip on), and one holding someone's own files.
+    let lookalikes: Vec<_> = [
+        "set-aside-2-100%_done",
+        "set-aside-3-a_b-c",
+        "set-aside-7-other-model",
+    ]
+    .iter()
+    .map(|name| {
+        let folder = dir.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"mine").unwrap();
+        folder
+    })
+    .collect();
+    for n in 1..=4 {
+        change_model(dir.path(), n);
+    }
+    assert!(
+        lookalikes
+            .iter()
+            .all(|folder| folder.join("notes.txt").exists()),
+        "someone's folders are left alone"
+    );
+}
+
+#[test]
+fn every_set_aside_that_is_deleted_is_reported_by_the_open_that_deleted_it() {
+    let dir = tempdir().unwrap();
+    let other_dir = tempdir().unwrap();
+    for folder in [dir.path(), other_dir.path()] {
+        let mut w = open_writer(folder);
+        many(&mut w, 1, 1);
+    }
+    // Two stores at once in this process: each says its own.
+    let mut moved = Vec::new();
+    let mut removed = Vec::new();
+    for n in 1..=4 {
+        let (m, r) = change_model_reporting(dir.path(), n);
+        moved.push(m);
+        removed.extend(r);
+        let (_, others) = change_model_reporting(other_dir.path(), n + 100);
+        assert!(
+            others
+                .iter()
+                .all(|folder| folder.starts_with(other_dir.path())),
+            "{others:?}"
+        );
+    }
+    assert_eq!(removed, moved[..2].to_vec());
+}
+
+#[test]
+fn a_set_aside_still_works_when_a_failed_move_left_an_empty_folder_with_the_next_number() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    many(&mut w, 1, 1);
+    drop(w);
+    fake_aside(dir.path(), "set-aside-5-other-model");
+    // What a move that stopped after making its folder leaves.
+    std::fs::create_dir(dir.path().join("set-aside-6-other-model")).unwrap();
+    let moved = change_model(dir.path(), 1);
+    assert!(moved.join("engine.sqlite").exists(), "{moved:?}");
 }
 
 #[test]

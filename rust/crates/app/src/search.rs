@@ -109,6 +109,31 @@ pub struct SymbolLabel {
     pub kind: &'static str,
 }
 
+/// The most code files `Searcher::count_methods` looks at: a folder of a million files is answered with what the first
+/// 200,000 hold, and says so.
+pub const MAX_COUNT_FILES: u64 = 200_000;
+
+/// The most code files `count_methods` walks past, of any folder, and the longest it walks: past either, the count says it
+/// is a lower bound (`capped`).
+pub const MAX_COUNT_SCANNED: u64 = 1_000_000;
+/// The longest `count_methods` walks.
+pub const MAX_COUNT_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What `Searcher::count_methods` found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MethodCount {
+    /// Methods of three lines or more.
+    pub methods: u64,
+    /// C# files under the folder.
+    pub files: u64,
+    /// Contents (of those files) with no outline yet: the number of methods is at least what it says.
+    pub not_outlined: u64,
+    /// The structure level's file is there.
+    pub structure: bool,
+    /// More files than the count looks at.
+    pub capped: bool,
+}
+
 /// What a search found.
 #[derive(Debug)]
 pub struct Found {
@@ -133,6 +158,8 @@ pub struct Searcher {
     dir: PathBuf,
     /// The structure level's file, when there is one and it can be read.
     sym: SymbolsSide,
+    /// The purpose level's file, when there is one and it can be read.
+    pur: SummariesSide,
 }
 
 /// Symbols that match the words are asked for this many at most, for the channel.
@@ -146,6 +173,14 @@ const RRF_K: f64 = 60.0;
 /// differences), which is why the request flag is off by default.
 const SYMBOL_WEIGHT: f64 = 0.5;
 
+/// How many of the code search's best hits the purpose level re-ranks (the plain top 50, as measured).
+pub const PURPOSE_TOP: usize = 50;
+/// How much the best description's cosine with the query counts in a hit's score: `score + PURPOSE_WEIGHT x cosine`.
+/// The one number of the re-rank. Offline it was 2 (R@1 7 to 8, R@5 11 to 15, R@10 13 to 16 of 20 on the tune split of the
+/// owner's C# eval); with the finished code and a real pass, 2026-12-12: W=1 gave 8, 14, 16, W=2 gave 8, 15, 16 and W=3 gave
+/// 8, 16, 16 (one question more at R@5), none worse than without. 2 is kept (rust/DECISIONS.md, 15).
+pub const PURPOSE_WEIGHT: f64 = 2.0;
+
 /// The structure level's file as a search sees it: opened when it is there, left when it is gone or has failed.
 #[derive(Default)]
 struct SymbolsSide {
@@ -156,6 +191,54 @@ struct SymbolsSide {
     problem: Option<String>,
     /// Which file the reader was opened on (see [`file_id`]).
     opened: Option<FileId>,
+}
+
+/// The purpose level's file as a search sees it: opened when it is there, left when it is gone or has failed.
+#[derive(Default)]
+struct SummariesSide {
+    reader: Option<summaries::Reader>,
+    failed: bool,
+    problem: Option<String>,
+    opened: Option<FileId>,
+}
+
+impl SummariesSide {
+    fn refresh(&mut self, dir: &Path) {
+        let path = dir.join(summaries::DB_FILE);
+        let now = file_id(&path);
+        if now.is_none() {
+            self.reader = None;
+            self.failed = false;
+            self.opened = None;
+            return;
+        }
+        // A file that was deleted and made again is another file: see `SymbolsSide::refresh`.
+        if self.opened.is_some() && self.opened != now {
+            self.reader = None;
+            self.failed = false;
+        }
+        if self.reader.is_some() || self.failed {
+            return;
+        }
+        match summaries::Reader::open(dir, crate::purpose::summaries_config()) {
+            Ok(reader) => {
+                self.reader = Some(reader);
+                self.opened = now;
+            }
+            Err(summaries::Error::NotFound(_)) => {}
+            Err(e) => {
+                // Remembered as the file it was: a file made again in its place (a damaged one set aside) is tried anew.
+                self.opened = now;
+                self.fail(&e);
+            }
+        }
+    }
+
+    fn fail(&mut self, error: &summaries::Error) {
+        self.problem.get_or_insert_with(|| error.to_string());
+        self.reader = None;
+        self.failed = true;
+    }
 }
 
 /// Which file a path names, so that the same name for another file is noticed: the device and inode where there are
@@ -244,12 +327,155 @@ impl Searcher {
             shapes: std::collections::HashMap::new(),
             dir: dir.to_owned(),
             sym: SymbolsSide::default(),
+            pur: SummariesSide::default(),
         })
     }
 
     /// What went wrong with the structure level's file since this was last asked, said in words. Once for a failure.
     pub fn take_symbols_problem(&mut self) -> Option<String> {
         self.sym.problem.take()
+    }
+
+    /// Whether `summaries.sqlite` is there and can be read: a search then re-ranks when asked to.
+    pub fn purpose_ready(&mut self) -> bool {
+        self.pur.refresh(&self.dir);
+        self.pur.reader.is_some()
+    }
+
+    /// What went wrong with the purpose level's file since this was last asked, said in words. Once for a failure.
+    pub fn take_purpose_problem(&mut self) -> Option<String> {
+        self.pur.problem.take()
+    }
+
+    /// The order the best [`PURPOSE_TOP`] of `hits` (best first) take when each one's score is raised by
+    /// [`PURPOSE_WEIGHT`] times the cosine of the query with the best description of a method whose lines overlap the
+    /// hit's, and those scores. Never adds a hit, and a hit with no description keeps its score. `None` when there is no
+    /// file or nothing was found, or the file failed (the search goes on without it). Ties keep the code search's order.
+    pub fn purpose_order(
+        &mut self,
+        hits: &[Hit],
+        vector: &[f32; 768],
+    ) -> Option<(Vec<usize>, Vec<f64>)> {
+        self.pur.refresh(&self.dir);
+        let reader = self.pur.reader.as_ref()?;
+        let top = hits.len().min(PURPOSE_TOP);
+        let mut scores: Vec<f64> = hits.iter().take(top).map(|h| h.score).collect();
+        let mut raised = false;
+        let mut failure = None;
+        for (i, hit) in hits.iter().take(top).enumerate() {
+            if hit.kind != FileKind::Code.as_str() {
+                continue;
+            }
+            let (Some(language), Some(first), Some(last)) =
+                (structure::language_of(&hit.path), hit.loc, hit.loc_end)
+            else {
+                continue;
+            };
+            let Ok(Some(hash)) = self.view.hash_of_path(&hit.path) else {
+                continue;
+            };
+            let key = structure::key(hash, language);
+            match reader.overlapping(&key, first as u32, last as u32) {
+                Ok(vectors) => {
+                    let best = vectors
+                        .iter()
+                        .map(|v| cosine_f16(vector, v))
+                        .fold(None, |best: Option<f64>, c| {
+                            Some(best.map_or(c, |b| b.max(c)))
+                        });
+                    if let Some(best) = best {
+                        scores[i] += PURPOSE_WEIGHT * best;
+                        raised = true;
+                    }
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failure {
+            self.pur.fail(&e);
+            return None;
+        }
+        if !raised {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..top).collect();
+        // Stable: equal scores keep the code search's order.
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        Some((order, scores))
+    }
+
+    /// Methods of three lines or more in the outlines of the C# files under `folder` (what the purpose level would write a
+    /// sentence for), counted from the code index and `symbols.sqlite`; nothing is read from the files. At most
+    /// [`MAX_COUNT_FILES`] files are looked at (`capped`).
+    pub fn count_methods(&mut self, folder: &str) -> Result<MethodCount> {
+        self.sym.refresh(&self.dir);
+        let mut count = MethodCount::default();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut after = String::new();
+        let (began, mut scanned) = (std::time::Instant::now(), 0u64);
+        'walk: loop {
+            let page = self.view.code_files_after(&after, 1000)?;
+            let Some(last) = page.last.clone() else { break };
+            after = last;
+            for (path, hash) in page.files {
+                // Files of every folder are walked past to find this one's: the walk is bounded by what it looks at, and by
+                // time, so that a folder with few files in a huge index does not hold the search service.
+                scanned += 1;
+                if scanned > MAX_COUNT_SCANNED || began.elapsed() > MAX_COUNT_TIME {
+                    count.capped = true;
+                    break 'walk;
+                }
+                if !structure::is_inside(&path, folder) {
+                    continue;
+                }
+                let Some(language) = structure::language_of(&path) else {
+                    continue;
+                };
+                if !crate::purpose::described(language) {
+                    continue;
+                }
+                count.files += 1;
+                if count.files > MAX_COUNT_FILES {
+                    count.capped = true;
+                    break 'walk;
+                }
+                if !seen.insert(hash) {
+                    continue;
+                }
+                let key = structure::key(hash, language);
+                let Some(reader) = self.sym.reader.as_ref() else {
+                    count.not_outlined += 1;
+                    continue;
+                };
+                // A failure of the file is an error of the count, not a number: a count of 0 would be shown as "nothing to do".
+                match reader.status(&key).map_err(|e| {
+                    crate::error::Error::Settings(format!("the outlines can't be read: {e}"))
+                })? {
+                    symbols::Status::Outlined => {
+                        count.methods += reader
+                            .count_spans(
+                                &key,
+                                outline::Kind::Method,
+                                crate::purpose::MIN_METHOD_LINES,
+                            )
+                            .map_err(|e| {
+                                crate::error::Error::Settings(format!(
+                                    "the outlines can't be read: {e}"
+                                ))
+                            })?;
+                    }
+                    _ => count.not_outlined += 1,
+                }
+            }
+            if !page.full {
+                break;
+            }
+        }
+        count.structure = self.sym.reader.is_some();
+        Ok(count)
     }
 
     /// Labels code hits with the innermost symbol around their line, when `symbols.sqlite` is there: the `focus` line,
@@ -680,6 +906,18 @@ impl Searcher {
             vectors: live,
         })
     }
+}
+
+/// The cosine of a query's vector with a stored vector (float16, little-endian). Both have length 1, so it is their dot
+/// product.
+fn cosine_f16(query: &[f32; 768], stored: &[u8]) -> f64 {
+    stored
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(query.iter())
+        .map(|(b, q)| f64::from(half::f16::from_le_bytes(*b).to_f32()) * f64::from(*q))
+        .sum()
 }
 
 /// What fusing the symbols' list with the code search's list made.

@@ -8,7 +8,8 @@
 //! - stdout, one JSON event a line: `scanning`, `sync`, `file`, `summary`, `idle`, `waiting`, `missing`, `error`,
 //!   `exit` as in the original; new here `held` (the governor says wait, and why), `paused` and `resumed` (a full
 //!   disk), `model` (the encoder was loaded), `restart`, `stop`, `prune_skipped` (a `--prune` with no folder chosen at
-//!   all removes nothing). Events about code files and the code folders say
+//!   all removes nothing) and `set_aside_removed` (an old set-aside copy of an index was deleted to keep to the limit).
+//!   Events about code files and the code folders say
 //!   `"code": true`, so a shell that sets those apart still can.
 //! - the exit code says why it ended: see `exit`.
 
@@ -21,6 +22,7 @@ use crate::host::{Host, RealHost};
 use crate::identity::{self, Side};
 use crate::index_view::IndexView;
 use crate::indexer::{Indexer, RunEnd, Settings, Shared};
+use crate::purpose::{self, Purpose};
 use crate::settings;
 use crate::structure::{self, Structure};
 use crate::sync::{self, SyncSummary};
@@ -151,6 +153,8 @@ pub struct Service<S: EncoderSource, H: Host> {
     started: Instant,
     /// The structure level of the code index, when a code folder has it on.
     structure: Option<Structure>,
+    /// The purpose level, when a code folder has it (and the structure level) on.
+    purpose: Option<Purpose>,
 }
 
 /// What the loop does after the structure level had its turn.
@@ -210,6 +214,13 @@ fn open_store(
         other => other?,
     };
     let (writer, report) = opened;
+    // Old set-aside copies deleted to keep to the limit: said, as each is a whole old index.
+    for removed in &report.set_aside_removed {
+        sink.emit(&event(
+            "set_aside_removed",
+            json!({"path": removed.display().to_string(), "code": side.is_code()}),
+        ));
+    }
     if let Some((path, reason)) = &report.set_aside {
         sink.emit(&event(
             "reindex",
@@ -235,6 +246,23 @@ fn with(mut fields: Map<String, Value>, more: Value) -> Value {
         }
     }
     Value::Object(fields)
+}
+
+/// The folders a prune keeps, each as it was given and, when the disk spells it differently, as the disk does (a link, `/var`
+/// for `/private/var`, an accent the disk keeps precomposed): files were filed under the spelling of an earlier run, and a
+/// file in a folder that is still chosen must not leave because of that. The Swift engine's prune keeps both spellings too.
+fn kept_spellings<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let mut keep = Vec::new();
+    for root in roots {
+        keep.push(root.to_string_lossy().into_owned());
+        if let Ok(real) = std::fs::canonicalize(root) {
+            let real = real.to_string_lossy().into_owned();
+            if !keep.contains(&real) {
+                keep.push(real);
+            }
+        }
+    }
+    keep
 }
 
 impl<S: EncoderSource, H: Host> Service<S, H> {
@@ -360,6 +388,16 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             }
             None
         };
+        let purpose = if !manage_structure {
+            None
+        } else if opened.iter().any(|(side, ..)| side.is_code()) {
+            Purpose::open(&code_dir, &options.config, &sink)
+        } else {
+            if !no_folders {
+                purpose::switch_off_said(&code_dir, &sink);
+            }
+            None
+        };
         let mut opened = opened.into_iter();
         let (first_side, writer, view, plan) = opened
             .next()
@@ -392,6 +430,7 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             last_missing: None,
             started: Instant::now(),
             structure,
+            purpose,
         })
     }
 
@@ -445,6 +484,12 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             out.insert(
                 "code_structure".into(),
                 json!({"done": st.done, "waiting": st.waiting}),
+            );
+        }
+        if let Some(pu) = &self.purpose {
+            out.insert(
+                "code_purpose".into(),
+                json!({"done": pu.done, "waiting": pu.waiting}),
             );
         }
         out
@@ -562,6 +607,12 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
         {
             st.contents_removed();
         }
+        if removed > 0
+            && self.indexer.side.is_code()
+            && let Some(pu) = self.purpose.as_mut()
+        {
+            pu.contents_removed();
+        }
         let compacted = self.indexer.writer.compact_if_over(COMPACT_OVER)?.is_some();
         if removed > 0 || compacted {
             self.say(
@@ -655,12 +706,7 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
     }
 
     fn prune_side(&mut self) -> Result<()> {
-        let keep: Vec<String> = self
-            .indexer
-            .plan
-            .roots()
-            .map(|r| r.to_string_lossy().into_owned())
-            .collect();
+        let keep = kept_spellings(self.indexer.plan.roots());
         if keep.is_empty() {
             return Ok(());
         }
@@ -842,6 +888,46 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             return Ok(StructureStep::Idle);
         }
         let end = self.structure_pass();
+        self.step_after(end)
+    }
+
+    /// One pass of the purpose level over the code index, as the loop runs it (a test runs one without the loop).
+    /// `Done` when there is no level.
+    pub fn purpose_pass(&mut self) -> Result<RunEnd> {
+        let Some(mut pu) = self.purpose.take() else {
+            return Ok(RunEnd::Done);
+        };
+        let here = self.indexer.side;
+        self.indexer.activate(Side::Code);
+        let end = self.indexer.purpose_pass(&mut pu);
+        self.indexer.activate(here);
+        self.purpose = Some(pu);
+        end
+    }
+
+    /// The purpose level, when a code folder has it on.
+    pub fn purpose(&self) -> Option<&Purpose> {
+        self.purpose.as_ref()
+    }
+
+    /// Gives the purpose level its language model (without one it does nothing). A no-op when no folder has the level on.
+    pub fn set_purpose_source(&mut self, source: Box<dyn purpose::SummarySource>) {
+        if let Some(pu) = self.purpose.as_mut() {
+            pu.set_source(source);
+        }
+    }
+
+    /// The purpose level's turn: after the structure level's, and only when it caught up and nothing is waiting.
+    fn purpose_step(&mut self) -> Result<StructureStep> {
+        if self.purpose.is_none() {
+            return Ok(StructureStep::Idle);
+        }
+        let end = self.purpose_pass();
+        self.step_after(end)
+    }
+
+    /// What the loop does after a level's pass ended as it did.
+    fn step_after(&mut self, end: Result<RunEnd>) -> Result<StructureStep> {
         Ok(match end? {
             RunEnd::Done => StructureStep::Idle,
             RunEnd::SyncWanted | RunEnd::BackfillOff => StructureStep::Again,
@@ -949,6 +1035,11 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             self.indexer.drop_model();
             if !work && self.shared.backfill.load(Ordering::SeqCst) {
                 match self.structure_step()? {
+                    StructureStep::Idle => {}
+                    StructureStep::Again => continue,
+                    StructureStep::Exit(code) => return Ok(code),
+                }
+                match self.purpose_step()? {
                     StructureStep::Idle => {}
                     StructureStep::Again => continue,
                     StructureStep::Exit(code) => return Ok(code),
@@ -1076,6 +1167,9 @@ pub fn run(args: &Args, sink: Arc<dyn Sink>) -> Result<i32> {
     let processor_only = args.value("--device") == Some("cpu")
         || std::env::var("DIGUP_DEVICE").is_ok_and(|d| d == "cpu");
     let source = LlamaSource::new(models, processor_only);
+    // The purpose level's model is where the config says (the app downloads it only when a folder asks for the level).
+    let purpose_source =
+        purpose::LlamaSummarySource::new(options.config.purpose_model.clone(), processor_only);
     let shared = Arc::new(Shared::default());
     crate::supervise::watch_parent(shared.clone());
     {
@@ -1100,6 +1194,7 @@ pub fn run(args: &Args, sink: Arc<dyn Sink>) -> Result<i32> {
         commands,
         shared,
     )?;
+    service.set_purpose_source(Box::new(purpose_source));
     service.serve()
 }
 

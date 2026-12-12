@@ -26,6 +26,17 @@ pub(crate) fn init_backend() {
     });
 }
 
+/// Whether llama.cpp has a graphics device (a GPU, or an integrated one) to run a model on: the Metal device on a Mac.
+/// With none, `Device::Metal` runs on the processor, which is not what a caller that asks for graphics wants.
+pub(crate) fn gpu_available() -> bool {
+    init_backend();
+    // SAFETY: needs only the backend initialised above; returns NULL when no device of the type exists, and a pointer to a
+    // device owned by ggml's registry, which this function does not keep or use.
+    let found = |kind| !unsafe { sys::ggml_backend_dev_by_type(kind) }.is_null();
+    found(sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU)
+        || found(sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU)
+}
+
 /// llama.cpp's log callback. It may be called from any thread llama.cpp or ggml uses, and no panic may leave it.
 unsafe extern "C" fn log_callback(
     level: sys::ggml_log_level,

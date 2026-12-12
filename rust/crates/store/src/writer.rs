@@ -74,6 +74,10 @@ pub const MAX_BATCH_STRETCHES: usize = 4096;
 pub const MAX_BATCH_FILES: usize = 10_000;
 /// Files `see_files`, `mark_gone` and `prune_outside` change per transaction.
 pub const FILES_PER_TRANSACTION: usize = 1000;
+/// How many `set-aside-*` folders are kept of each kind (each is a whole old index: damaged ones, and those made for another
+/// model, counted apart so that changing model never pushes out the evidence of a damage). The oldest go when a new one is made, as the structure and description levels' do (`symbols`, `summaries`): what is in
+/// them can be made again from the person's files, and without a bound a model changed often fills the disk.
+pub const MAX_SET_ASIDE: usize = 2;
 /// The most contents `purge_unreferenced` deletes in one call.
 pub const MAX_PURGE: usize = 1000;
 /// A compaction is worth it when this share of the vector file is rows nobody uses (and at least `MIN_DEAD_ROWS`).
@@ -124,6 +128,8 @@ pub struct OpenReport {
     pub created: bool,
     /// The old index, renamed, with the reason; `created` is true as well when the reason was the fingerprint.
     pub set_aside: Option<(PathBuf, SetAsideReason)>,
+    /// Old set-aside folders this open deleted to keep to [`MAX_SET_ASIDE`] of each kind, oldest first.
+    pub set_aside_removed: Vec<PathBuf>,
     /// Bytes cut off the end of the vector file: rows a killed commit had written and never committed.
     pub tail_cut_bytes: u64,
     /// Vector files of other generations that were deleted (a killed compaction's new file, or an old one).
@@ -308,6 +314,8 @@ impl Writer {
             .conn
             .pragma_update(None, "checkpoint_fullfsync", true)?;
         report.stale_files_removed = writer.remove_stale()?;
+        // Old set-aside copies past the limit go now, once an index is open (a failed open leaves them for the next).
+        report.set_aside_removed = drop_old_set_asides(dir);
         Ok((writer, report))
     }
 
@@ -614,8 +622,12 @@ impl Writer {
         Ok(gone)
     }
 
-    /// Takes out up to `limit` files whose `root` isn't one of `keep` (a folder the person removed). Call again until
-    /// it returns 0. `keep` can't be empty: that would be every file.
+    /// Takes out up to `limit` files that are not inside any of the folders `keep` (a folder the person removed). Call
+    /// again until it returns 0. `keep` can't be empty: that would be every file.
+    ///
+    /// By where a file is, not by the folder it was filed under: a folder chosen inside a kept one, and taken away now,
+    /// leaves its files where they are (the Swift engine's prune is by path as well). The next sync files them under the
+    /// folder that has them.
     pub fn prune_outside(&mut self, keep: &[String], limit: usize) -> Result<usize> {
         self.guard()?;
         self.lock.check()?;
@@ -626,12 +638,24 @@ impl Writer {
         }
         let limit = limit.clamp(1, FILES_PER_TRANSACTION);
         let tx = db::begin(&self.conn)?;
-        let placeholders = vec!["?"; keep.len()].join(",");
+        // Each kept folder is a range of paths: from `folder/` up to what no path of a folder can reach.
+        let ranges: Vec<String> = keep
+            .iter()
+            .flat_map(|folder| {
+                let mut from = folder.clone();
+                if !from.ends_with(['/', std::path::MAIN_SEPARATOR]) {
+                    from.push(std::path::MAIN_SEPARATOR);
+                }
+                let to = format!("{from}\u{10FFFF}");
+                [from, to]
+            })
+            .collect();
+        let inside = vec!["(path >= ? AND path < ?)"; keep.len()].join(" OR ");
         let victims: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, name_row FROM files WHERE root NOT IN ({placeholders}) LIMIT {limit}"
+                "SELECT id, name_row FROM files WHERE NOT ({inside}) LIMIT {limit}"
             ))?;
-            stmt.query_map(rusqlite::params_from_iter(keep), |r| {
+            stmt.query_map(rusqlite::params_from_iter(&ranges), |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<std::result::Result<_, _>>()?
@@ -1428,21 +1452,30 @@ fn open_existing(dir: &Path, db_path: &Path, config: &Config, lock: &Lock) -> Re
 }
 
 /// Moves the whole index (database, its log files, every vector file) into a folder of its own inside `dir` and says
-/// where. Nothing is deleted.
+/// where. The folder is `set-aside-<n>-<why>`, `n` one above the highest of ours there is (the clock is not used, so one
+/// that was set back can't make a new folder look old); the first is numbered with the time. The oldest of the same
+/// kind past [`MAX_SET_ASIDE`] are deleted (`drop_old_set_asides`).
 fn set_aside(dir: &Path, why: &str, lock: &Lock) -> Result<PathBuf> {
     lock.check()?;
-    let stamp = SystemTime::now()
+    let first = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut target = dir.join(format!("set-aside-{stamp}-{why}"));
-    let mut n = 1;
-    while target.exists() {
-        target = dir.join(format!("set-aside-{stamp}-{why}-{n}"));
-        n += 1;
-    }
-    std::fs::create_dir(&target)
-        .map_err(|e| Error::io(format!("making {}", target.display()), e))?;
+        .unwrap_or(1);
+    // Every `set-aside-<n>-…` name counts for the number, whatever is in the folder: an empty one is what a move that
+    // stopped halfway left (ours: it is removed), anything else is not ours and only keeps its number to itself.
+    let mut next = highest_set_aside_number(dir).map_or(first, |n| n.saturating_add(1));
+    let mut tries = 0;
+    let target = loop {
+        let target = dir.join(format!("set-aside-{next}-{why}"));
+        match std::fs::create_dir(&target) {
+            Ok(()) => break target,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < MAX_NUMBER_TRIES => {
+                tries += 1;
+                next = next.saturating_add(1);
+            }
+            Err(e) => return Err(Error::io(format!("making {}", target.display()), e)),
+        }
+    };
     let entries =
         std::fs::read_dir(dir).map_err(|e| Error::io(format!("reading {}", dir.display()), e))?;
     for entry in entries.flatten() {
@@ -1459,6 +1492,93 @@ fn set_aside(dir: &Path, why: &str, lock: &Lock) -> Result<PathBuf> {
     }
     vecfile::sync_dir(dir)?;
     Ok(target)
+}
+
+/// How many other numbers `set_aside` tries when the one it chose is taken.
+const MAX_NUMBER_TRIES: usize = 8;
+
+/// The highest `<n>` of any `set-aside-<n>-…` folder in `dir`; empty ones (left by a move that stopped after making its
+/// folder) are removed on the way, as a folder with nothing in it is nobody's copy.
+fn highest_set_aside_number(dir: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut highest = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(number) = name
+            .strip_prefix("set-aside-")
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        // `remove_dir` only removes a folder with nothing in it.
+        if std::fs::remove_dir(entry.path()).is_ok() {
+            continue;
+        }
+        highest = highest.max(Some(number));
+    }
+    highest
+}
+
+/// Deletes the oldest set-aside folders in `dir` past [`MAX_SET_ASIDE`] of each kind (those made for another model, and the
+/// rest: damaged ones), oldest first by their numbers, and says which. Only folders that hold what a set-aside holds (the
+/// database or a vector file) are ours; a folder that only has such a name is left alone. One that can't be deleted stays
+/// and is tried again at the next open; the index itself is already where it should be, so this is no error.
+fn drop_old_set_asides(dir: &Path) -> Vec<PathBuf> {
+    let all = set_aside_folders(dir);
+    let mut removed = Vec::new();
+    for for_model in [true, false] {
+        let mut kind: Vec<&AsideFolder> = all
+            .iter()
+            .filter(|folder| folder.for_model == for_model)
+            .collect();
+        kind.sort_by_key(|folder| folder.number);
+        let excess = kind.len().saturating_sub(MAX_SET_ASIDE);
+        for folder in kind.into_iter().take(excess) {
+            if std::fs::remove_dir_all(&folder.path).is_ok() {
+                removed.push(folder.path.clone());
+            }
+        }
+    }
+    removed
+}
+
+/// A folder that is one of our set-asides.
+struct AsideFolder {
+    path: PathBuf,
+    /// The number in its name.
+    number: u64,
+    /// Made for another model (as against damaged).
+    for_model: bool,
+}
+
+/// The `set-aside-<n>-<why>` folders in `dir` that hold an index: a database or a vector file.
+fn set_aside_folders(dir: &Path) -> Vec<AsideFolder> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix("set-aside-")?;
+            let (number, why) = rest.split_once('-')?;
+            let number = number.parse::<u64>().ok()?;
+            let holds_an_index = std::fs::read_dir(entry.path()).ok()?.flatten().any(|file| {
+                let file = file.file_name().to_string_lossy().into_owned();
+                file == DB_FILE || vecfile::generation_of_name(&file).is_some()
+            });
+            holds_an_index.then(|| AsideFolder {
+                path: entry.path(),
+                number,
+                for_model: why.starts_with("other-model"),
+            })
+        })
+        .collect()
 }
 
 /// Whether any vector file in `dir` holds rows (as opposed to only its header, which is what a first start killed

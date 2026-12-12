@@ -31,6 +31,8 @@ pub struct Folders {
     pub code_skipped: Vec<String>,
     /// The ignore list: a hit of the Swift engine in what it leaves out isn't shown.
     pub ignore: Vec<String>,
+    /// Some code folder has descriptions on: code searches ask for the re-rank they allow.
+    pub purpose: bool,
 }
 
 impl Folders {
@@ -116,7 +118,14 @@ impl Searchers {
         let op = request["op"].as_str().unwrap_or_default().to_string();
         let code = request["code"].as_bool().unwrap_or(false);
         match op.as_str() {
-            "search" if code => self.rust.ask(request).await.map(|reply| merge::tagged(Engine::Rust, reply)),
+            "search" if code => {
+                let mut request = request;
+                if self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).purpose {
+                    request["purpose"] = json!(true);
+                }
+                self.rust.ask(request).await.map(|reply| merge::tagged(Engine::Rust, reply))
+            }
+            "purpose_count" => self.rust.ask(request).await,
             "search" => self.search(request).await,
             "text" => {
                 let tagged = request["segment"].as_i64().ok_or("which segment?")?;
@@ -372,5 +381,26 @@ mod tests {
         assert_eq!(paths, ["/a/x.md", "/a/y.pdf"]);
         both.stop();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A stand-in that says in the path of its one hit whether the request it was given carried `"purpose":true`.
+    fn echoing_purpose() -> Launch {
+        let script = r#"while read line; do id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); op=$(echo "$line" | sed -n 's/.*"op":"\([a-z_]*\)".*/\1/p');
+            case "$line" in *'"purpose":true'*) p=asked;; *) p=plain;; esac;
+            echo '{"id":'$id',"op":"'$op'","hits":[{"path":"/a/'$p'.cs","score":0.9,"segment_id":1,"kind":"code"}],"strong":1,"meaning":false,"files":3}'; done"#;
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), script.into(), "r".into(), "--index".into()], env: Vec::new(), log: None,
+                 background: false, stamp: String::new() }
+    }
+
+    #[test]
+    fn a_code_search_asks_for_the_re_rank_only_while_a_code_folder_has_descriptions_on() {
+        let both = searchers(echoing_purpose(), stand_in("s", PDF, "0", false), 0);
+        let path = |reply: Value| reply["hits"][0]["path"].as_str().unwrap_or_default().to_string();
+        assert!(path(run(both.ask(question(true))).unwrap()).ends_with("plain.cs"));
+        both.folders.lock().unwrap().purpose = true;
+        assert!(path(run(both.ask(question(true))).unwrap()).ends_with("asked.cs"));
+        both.folders.lock().unwrap().purpose = false;
+        assert!(path(run(both.ask(question(true))).unwrap()).ends_with("plain.cs"));
+        both.stop();
     }
 }

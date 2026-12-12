@@ -1,6 +1,6 @@
 // Search Anything's setup window: what to search and the shortcut, with the model downloading in the background from the moment
-// it opens (the shell starts that), as the Mac app's onboarding does. The usual folders are listed, none of them checked, and
-// nothing is searched until a folder is checked or added. A folder is looked at (what it holds, and how long its first pass
+// it opens (the shell starts that), as the Mac app's onboarding does. The folders list starts empty: the person adds each
+// folder with the picker, and nothing is searched until a folder is added. A folder is looked at (what it holds, and how long its first pass
 // takes: `digup estimate`; the times once the helper has timed this computer with the model) only once it is checked, never
 // before: macOS asks the person's leave the first time a protected folder is read, and it must ask only for what was chosen,
 // when it was chosen. Checked folders open to their subfolders. Indexing starts as the folders step is left; the last step shows it going (the download, then the
@@ -13,7 +13,7 @@ const tauri = window.__TAURI__;
 const invoke = (command, args) => tauri.core.invoke(command, args);
 const isMac = /Mac/.test(navigator.platform);
 const isWindows = /Win/.test(navigator.platform);
-// A first launch that finds code in the home folder also asks about code search, after the folders (`code`).
+// A first launch that is given code folders (`codeOffered`, dev runs only) also asks about code search, after the folders.
 let PAGES = ["welcome", "folders", "shortcut", "ready"];
 const SHORT_LIST = 6;   // subfolders shown before "Show N more"
 const CHEVRON = '<svg viewBox="0 0 16 16"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -196,8 +196,8 @@ function renderFolders() {
   const list = $("folder-list");
   const scroll = list.closest("main").scrollTop;
   list.replaceChildren(...rows.map(folderBox));
-  if (codeMode && !rows.length) list.append(element("p", "note", "No folders with code turned up in your home folder. Add "
-                                                    + "the ones that hold your repositories."));
+  if (codeMode && !rows.length) list.append(element("p", "note", "Add the folders that hold your code."));
+  else if (!rows.length) list.append(element("p", "note", "No folders yet. Add the ones to search."));
   list.closest("main").scrollTop = scroll;
   renderFooter();
   if (estimatesStarted) lookAtChosen();
@@ -726,9 +726,9 @@ async function start() {
       + "code shows up only when you search for code.";
   }
   progress.state = info.state || {};
-  // The usual folders are listed as suggestions, then any chosen before (a chosen subfolder of a folder listed shows inside
-  // it). Only what was chosen before is checked: on a first launch nothing is, and nothing is searched (or opened to count)
-  // until the person checks a folder or adds one. A dev run's `--roots` are the folders chosen.
+  // Nothing is suggested: the folders listed are the ones added before (a chosen subfolder of a folder listed shows inside
+  // it), and a dev run's `--offer` ones. Only what was chosen before is checked: on a first launch nothing is, and nothing
+  // is searched (or opened to count) until the person adds a folder. A dev run's `--roots` are the folders chosen.
   for (const path of info.offered) addRow(path);
   for (const path of info.chosen) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
   selection.chosen = info.chosen.map(canon);

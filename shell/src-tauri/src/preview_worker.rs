@@ -83,7 +83,8 @@ pub fn run() {
         let mut line = String::new();
         loop {
             line.clear();
-            match stdin.lock().read_line(&mut line) {
+            let read = stdin.lock().read_line(&mut line);
+            match read {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     if sender.send(line.clone()).is_err() {

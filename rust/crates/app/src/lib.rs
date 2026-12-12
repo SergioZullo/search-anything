@@ -14,6 +14,7 @@ pub mod index_view;
 pub mod indexer;
 pub mod lines;
 pub mod oneshot;
+pub mod purpose;
 pub mod read;
 pub mod search;
 pub mod search_service;

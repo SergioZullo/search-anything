@@ -79,4 +79,9 @@ pub use generator::{
     Event, FinishReason, Flow, Generation, Generator, GeneratorOptions, Prompt, Request, Run,
 };
 pub use log::{LogLevel, set_log_hook};
+
+/// Whether llama.cpp has a graphics device to run a model on (a Mac's Metal device). See [`Device::Metal`].
+pub fn gpu_available() -> bool {
+    ffi::gpu_available()
+}
 pub use vector::{DIM, F16_BYTES, Vector};

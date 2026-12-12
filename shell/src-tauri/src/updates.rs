@@ -56,12 +56,14 @@ impl Updates {
     pub fn snapshot(&self) -> Value {
         let found = self.found.lock().unwrap();
         let Some(update) = found.as_ref() else { return Value::Null };
-        let state = match *self.phase.lock().unwrap() {
+        let phase = *self.phase.lock().unwrap();
+        let percent = *self.percent.lock().unwrap();
+        let state = match phase {
             Phase::Downloading => "downloading",
             Phase::Installing => "installing",
             _ => "available",
         };
-        json!({"version": update.version, "state": state, "percent": *self.percent.lock().unwrap(),
+        json!({"version": update.version, "state": state, "percent": percent,
                "installs": installs_itself()})
     }
 
@@ -69,8 +71,10 @@ impl Updates {
     pub fn menu_text(&self) -> Option<(String, bool)> {
         let found = self.found.lock().unwrap();
         let version = &found.as_ref()?.version;
-        Some(match *self.phase.lock().unwrap() {
-            Phase::Downloading => match *self.percent.lock().unwrap() {
+        let phase = *self.phase.lock().unwrap();
+        let percent = *self.percent.lock().unwrap();
+        Some(match phase {
+            Phase::Downloading => match percent {
                 Some(percent) => (format!("Downloading Search Anything {version}… {percent}%"), false),
                 None => (format!("Downloading Search Anything {version}…"), false),
             },
@@ -122,7 +126,7 @@ fn log(shell: &Shell, line: &str) {
     if cfg!(debug_assertions) {
         println!("updates: {line}");
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(shell.logs.join("updates.log")) {
+    if let Ok(mut file) = crate::helper::open_log(&shell.logs.join("updates.log")).ok_or(()) {
         let _ = writeln!(file, "{stamp} {line}");
     }
 }

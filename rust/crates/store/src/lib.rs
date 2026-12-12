@@ -40,7 +40,7 @@ pub use types::{
 pub use vecfile::{DIM, HEADER_BYTES, ROW_BYTES};
 pub use writer::{
     CompactReport, Config, DEFAULT_COMPACT_SHARE, MAX_BATCH_FILES, MAX_BATCH_STRETCHES, MAX_PURGE,
-    MIN_DEAD_ROWS, OpenReport, PurgeReport, SetAsideReason, Writer,
+    MAX_SET_ASIDE, MIN_DEAD_ROWS, OpenReport, PurgeReport, SetAsideReason, Writer,
 };
 
 /// What the checksum row of `meta` holds for these values (tests make a damaged index whose checksum is right).

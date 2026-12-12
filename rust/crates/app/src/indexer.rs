@@ -266,7 +266,7 @@ pub struct Indexer<S: EncoderSource, H: Host> {
     pub host: H,
     /// Where encoders come from.
     pub source: S,
-    encoder: Option<S::Enc>,
+    pub(crate) encoder: Option<S::Enc>,
     /// Where events go.
     pub sink: Arc<dyn Sink>,
     /// What the process was told.
@@ -1032,7 +1032,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
     }
 
-    fn ensure_encoder(&mut self, threads: u32) -> Result<()> {
+    pub(crate) fn ensure_encoder(&mut self, threads: u32) -> Result<()> {
         if self.encoder.is_none() {
             let started = self.host.now();
             let encoder = self.source.open()?;

@@ -25,18 +25,46 @@ A phase is done when its checks pass on this Mac and the orchestrator has rerun 
 
 Reported by agents or only simulated so far, to be seen by the orchestrator on the finished app:
 
-- [ ] A question while indexing runs, Balanced and Full
-- [ ] `tests/preview_worker.rs` failed once of four with load 6 (a 1 s budget for coloring); rerun on a quiet Mac, and if it fails there it is a fault, not timing
-- [ ] Code search on a realistic folder (on 2 tiny files Rust and Swift both find nothing: inherited, check it holds on real ones)
-- [ ] A Swift search hidden by the ignore list: the 500-folder and 20,000-folder limits of what is passed to Swift
-- [ ] A restart over the memory limit with the real model
-- [ ] `kill -9` of the service in the middle, five times; a search during compaction; another model's index; a read-only index folder; a code folder taken away and brought back
-- [ ] The whole app, hidden: both engines, one list, the ignore list on PDFs, footprints, nothing left after quitting or `kill -9`
-- [ ] An open, idle app under 1% of a core; a big folder for an hour with memory recorded
+Run on 2026-12-11/12 by a test agent, all hidden, at utility priority, on scratch folders. The bundle's shell froze at every start
+(two locks of `status` in one statement), so these ran on a copy with that line split; the freeze and a second one found by review
+are fixed since. The final bundle, measured hidden for 15 minutes while indexing 3,345 code files: the whole app 8.9% of one core
+mean, 14% max; footprints: shell 24 MB, indexer 213 MB, searcher 4 MB between questions. A document question and a code question
+answered through the hidden window. Idle, after a small index finished: no helper running, the app alone 26 MB and 0.00% of a
+core by `ps` over 10 minutes (117 samples).
+
+- [x] A question while indexing: Balanced 5.1 s on a cold file cache (0.56 s warm), Full 0.64 s; later questions 0.00 to 0.02 s
+- [ ] `preview_worker` hang test: 4 of 14 runs fail under load (a stuck file is answered at 225 ms by design, the test allows 300; 302 to 327 ms
+      seen). Not a product fault; the limit is the owner's call (proposed: 450 ms, or count from the request). An engine queue test
+      (`supervise.rs`) failed once under load and passed three reruns
+- [x] Code search on a realistic folder: the C# eval (above) and an hour on a big source tree
+- [x] The ignore list and Swift: 620 matching folders pass exactly 500 `--exclude`; at 21,061 folders none are passed and hits are
+      filtered after; nothing ignored shown in either
+- [ ] A restart over the memory limit with the real model: not reachable with real data (peaks 224 to 264 MB, lowest limit 300 MB);
+      covered only by the fake-encoder tests
+- [x] `kill -9` of the index service five times: counts equal an uninterrupted run, `integrity_check` ok. A search during compaction: no
+      error, longest 0.4 s. Another model's index: set aside and rebuilt (set-asides now kept to two of each kind). Read-only index:
+      search works, indexing says why. A code folder taken away and back: kept, nothing re-encoded
+- [x] The whole app, hidden: one merged list, the ignore list holds on PDFs, nothing left 1 s after quitting, SIGTERM or `kill -9`.
+      Footprints: shell 33 to 45 MB, Rust indexer 192 to 229 MB, searcher 168 MB while answering. The Swift indexer peaked at 875 MB on
+      520 small PDFs (the original engine, outside the 400 MB limit of the Rust side)
+- [x] Idle: 0.21% of one core for the whole app. An hour on a big source tree: indexer mean 10.2% of a core, max 29%, memory 245 MB
+      mean, 264 MB max. Indexing did not finish in the hour
+- [x] Found and fixed after: removing a folder re-indexed the whole side (a porting fault; Swift prunes by path prefix); dev runs wrote
+      logs to the app's real log folder; set-asides and logs had no limit (now two of each kind, 5 MB per log)
+- [ ] Left on purpose: the method-summary download from the real address was never run; the Settings page never seen on screen; three
+      tiny races accepted after review (a status line can show an older state for an instant, a stop between the final checksum and the
+      rename is not heard, two processes rotating one log can lose the `.old`). Also known: release builds abort on a panic, so the
+      guard that turns a panic in the download thread into a failed state only works in debug builds; a method file that stays
+      unreadable makes every start walk the index again (bounded, governed); loading the summary model (a few seconds) can't be
+      interrupted
 - [ ] On screen, with the Mac unlocked: search, previews, Open With, Settings, first start
-- [ ] Clean up, last of all (asked for by the owner): build folders of `rust/` and `shell/src-tauri/` down to the one release app, `.build`, everything in
-      `.dev/` (it holds copies of private files), the agents' scratch folder, the `search-anything-*.progress` files in `$TMPDIR`, what `Vendor/` only needs to build. Only things this project made;
-      never `~/Library/Application Support/DigUp`. About 21 GB on 2026-12-11. The shipped programs without debug symbols
+- [x] Clean up, 2026-12-12: build folders of `rust/` and `shell/src-tauri/` (29 GB), `.build`, `.dev/` except `eval-cs-purpose` (the C# eval's
+      index with its method summaries, kept for the held-out run once the owner approves the questions) and `models/` (the Qwen3.5-2B
+      file it needs), the agents' scratch folder, the progress and test folders in `$TMPDIR`, `Vendor/llama-build` and
+      `Vendor/cmake-venv` (`scripts/build-llama.sh` makes them again). The shipped helpers have no debug symbols (`strip -S` in
+      `package-mac.sh`; the shell was already stripped)
+- [ ] The shell's tests leave temporary folders behind (`search-anything-preview-*`, `-places-*`, `-settings-folder-*`, `-editors-*`:
+      2,100 of them, 47 MB, after one night)
 
 **Done when**: code evals no lower than Swift's (41 queries: first place 0.95); indexing peaks under 400 MB; an open, idle app uses under
 1% of one core; killing it at any moment leaves an index that opens.
@@ -52,7 +80,7 @@ Reported by agents or only simulated so far, to be seen by the orchestrator on t
 - [x] An eval on real C# (40 questions, structure and purpose, half held out), kept out of git; the owner approves `evals/csharp.local.md`. Baseline of the plain index, Rust and Swift identical: R@1 0.38, R@10 0.68 (structure 0.60 / 0.85, purpose 0.15 / 0.50). Indexing that solution: Rust 582 s at 261 MB, Swift 587 s at 893 MB. `scripts/eval.py` scores Rust indexes by Swift's rules; on the code testbed outside any repo both engines score 1.00 (the 0.95 came from Swift skipping a testbed inside an ignored folder)
 - [ ] Structure: the reader (`outline`, done and checked: 47,351 files of `~/Source`, median 0.27 ms, 15 with syntax errors), then `symbols.sqlite`, the catch-up pass and labels on hits (built, audited twice, fixed, checked 2026-12-11; switch per code folder, off by default). A keyword channel on symbols was built and measured worse on the owner's eval; it stays off. Off by default; the parity tests stay as they are
 - [x] Compare small language models (Qwen3.5 0.8B and 2B): the owner chose 2B (DECISIONS 14). Text generation in `llama` audited; fixes under way. Still to do: summaries on the owner's C# eval
-- [ ] Purpose
+- [x] Purpose: one sentence per method by Qwen3.5-2B, used to re-rank the code top 50 (built; off by default, per code folder, only with the structure level on; the model is downloaded only when a folder switches it on). Measured on the tune split with the finished code and a real pass (2026-12-12): R@1 7→8, R@5 11→15, R@10 13→16 of 20 at W=2, none worse (structure 0.60/0.70/0.90 → 0.70/0.90/0.90, purpose 0.10/0.40/0.40 → 0.10/0.60/0.70); flag off the full set stays R@1 0.38, R@5 0.57, R@10 0.68. A pass over the C# solution: 3,293 methods, 71 minutes at Balanced, 208 to 218 MB, 7.4 MB of summaries. Held-out is not looked at until the owner approves the questions
 
 **Done when**: it does better on that eval than the plain index. If a level doesn't, it isn't shipped.
 

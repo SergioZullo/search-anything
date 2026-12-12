@@ -397,6 +397,31 @@ fn symbol_at_gives_the_innermost_symbol() {
 }
 
 #[test]
+fn count_spans_counts_the_symbols_of_a_kind_that_are_long_enough() {
+    let dir = tempdir().unwrap();
+    let mut w = writer(dir.path());
+    let (k, o) = orders();
+    put_one(&mut w, &k, &o);
+    let expect = |min: u32| {
+        o.symbols
+            .iter()
+            .filter(|s| s.kind == Kind::Method && s.last_line - s.first_line + 1 >= min)
+            .count() as u64
+    };
+    assert!(
+        expect(1) > expect(3),
+        "the sample has methods under three lines"
+    );
+    assert_eq!(w.count_spans(&k, Kind::Method, 3).unwrap(), expect(3));
+    assert_eq!(w.count_spans(&k, Kind::Method, 1).unwrap(), expect(1));
+    assert_eq!(
+        w.count_spans(&key(999_999), Kind::Method, 1).unwrap(),
+        0,
+        "no outline"
+    );
+}
+
+#[test]
 fn symbol_at_between_symbols_gives_what_holds_the_line() {
     let dir = tempdir().unwrap();
     let mut w = writer(dir.path());

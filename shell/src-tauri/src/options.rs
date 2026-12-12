@@ -28,10 +28,9 @@ pub struct Options {
     pub hotkey: Option<String>,
     /// The settings file, instead of the one in the app's config folder (a fresh first launch in tests).
     pub settings: Option<PathBuf>,
-    /// The folders setup offers, instead of the usual ones (Documents, Pictures…): dev runs never offer real folders.
+    /// The folders setup offers. None by default: the person adds every folder with the picker. Dev runs give some.
     pub offered: Option<Vec<PathBuf>>,
-    /// The folders with code that Settings offers, instead of the ones found in the home folder (dev runs offer none
-    /// without it).
+    /// The folders with code that Settings offers. None by default: the person adds them. Dev runs give some.
     pub offered_code: Option<Vec<PathBuf>>,
     /// Debug runs: setup clicks through by itself (all offered folders, the default hotkey).
     pub debug_setup: bool,
@@ -140,6 +139,12 @@ impl Options {
             }
         };
         Ok(options)
+    }
+
+    /// Where the helpers' and the shell's logs go: beside the index when one was asked for (a run on scratch data leaves
+    /// nothing in the app's real log folder), else `default`, the system's place for this app's logs.
+    pub fn logs(&self, default: PathBuf) -> PathBuf {
+        if self.index_given { self.index.join("logs") } else { default }
     }
 
     /// A dev run: its own index, folders or settings file. It leaves alone what an installed app keeps outside its
@@ -256,5 +261,12 @@ mod tests {
     fn the_models_folder_is_ours_when_digups_is_not_there() {
         let options = parse(Os::Linux, &[]).unwrap();
         assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/search-anything/Models"));
+    }
+
+    #[test]
+    fn a_run_with_its_own_index_keeps_its_logs_beside_it_and_others_in_the_apps_place() {
+        let apps = PathBuf::from("/home/me/Library/Logs/app");
+        assert_eq!(parse(Os::Mac, &["--index", ".dev/x"]).unwrap().logs(apps.clone()), PathBuf::from(".dev/x/logs"));
+        assert_eq!(parse(Os::Mac, &[]).unwrap().logs(apps.clone()), apps);
     }
 }

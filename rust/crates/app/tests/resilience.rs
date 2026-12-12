@@ -127,6 +127,37 @@ fn an_index_made_for_another_model_is_unreadable_to_search_and_made_again_by_the
 }
 
 #[test]
+fn a_set_aside_copy_deleted_to_keep_to_the_limit_is_said() {
+    let bench = Bench::new();
+    bench.write("a.py", &python(1));
+    let other = store::Config {
+        fingerprint: "another-model text 768 | other cutters".into(),
+        home: None,
+    };
+    let (writer, _) = store::Writer::open(&bench.code_index(), other).unwrap();
+    drop(writer);
+    for n in [5, 6] {
+        let old = bench
+            .code_index()
+            .join(format!("set-aside-{n}-other-model"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("engine.sqlite"), b"old").unwrap();
+    }
+    let (code, sink, _) = serve(&bench);
+    assert_eq!(code, app::exit::DONE);
+    let said = sink.named("set_aside_removed");
+    assert_eq!(said.len(), 1, "{:?}", sink.all());
+    assert!(
+        said[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("set-aside-5-other-model"),
+        "{said:?}"
+    );
+    assert!(!bench.code_index().join("set-aside-5-other-model").exists());
+}
+
+#[test]
 fn a_read_only_index_folder_is_an_error_event_and_exit_1_not_a_panic() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

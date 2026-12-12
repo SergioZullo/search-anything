@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -120,7 +120,7 @@ impl Launch {
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(match self.log.as_ref().and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok()) {
+            .stderr(match self.log.as_ref().and_then(|path| open_log(path)) {
                 Some(file) => Stdio::from(file),
                 None => Stdio::null(),
             });
@@ -148,6 +148,28 @@ impl Launch {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         Ok((child, stdin, stdout))
     }
+}
+
+/// A log file grows to this and is then moved to `<name>.old` (the one before that is deleted) at the next start of what
+/// writes it: 5 MB, so a log and its `.old` are at most 10 MB, plus what one run writes after it is opened.
+pub const LOG_LIMIT: u64 = 5 << 20;
+
+/// Opens a log to append to, after moving one that has reached `LOG_LIMIT` aside (`.old`). None when it can't be opened:
+/// the process then runs without a log, as it did.
+pub fn open_log(path: &Path) -> Option<std::fs::File> {
+    {
+        // One at a time: the look at the size and the rename are one step, or a second thread would find the big log gone,
+        // take the fresh one for it and move that over the `.old`.
+        static ROTATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ROTATING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".old");
+            // A rename over an older `.old` replaces it; if it fails the log goes on growing, which is the lesser harm.
+            let _ = std::fs::rename(path, old);
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
 /// A process started apart from the helpers here (the speed check, folder estimates): on Windows it joins their job, so it
@@ -293,7 +315,8 @@ impl SearchService {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                 match message.get("id").and_then(Value::as_u64) {
                     Some(id) => {
-                        if let Some(sender) = replies.lock().unwrap().remove(&id) {
+                        let waiting = replies.lock().unwrap().remove(&id);
+                        if let Some(sender) = waiting {
                             let _ = sender.send(message);
                         }
                     }
@@ -315,7 +338,9 @@ impl SearchService {
     }
 
     pub fn stop(&self) {
-        if let Some(searching) = self.running.lock().unwrap().take() {
+        // Taken out first: stopping waits up to two seconds, and the lock isn't held for that.
+        let running = self.running.lock().unwrap().take();
+        if let Some(searching) = running {
             stop(searching.child, searching.stdin, &json!({"op": "quit"}).to_string());
         }
     }
@@ -327,6 +352,12 @@ impl SearchService {
 /// code, "owed": whether a sync asked of it never started}; one stopped here doesn't report.
 pub struct IndexService {
     running: Arc<Mutex<Option<Indexing>>>,
+    /// Held by `run` from the look at `running` to the new helper being in it (so the stop of an old one is not under
+    /// `running`).
+    starting: Mutex<()>,
+    /// `stop` was called since the start in progress began: what that start installs is stopped too (the stop would
+    /// otherwise find the old helper gone and the new one not there yet).
+    stopping: AtomicBool,
     on_event: EventSink,
 }
 
@@ -342,30 +373,47 @@ struct Indexing {
 
 impl IndexService {
     pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> IndexService {
-        IndexService { running: Arc::default(), on_event: Arc::new(on_event) }
+        IndexService { running: Arc::default(), starting: Mutex::new(()), stopping: AtomicBool::new(false), on_event: Arc::new(on_event) }
     }
 
     pub fn run(&self, launch: &Launch) -> Result<(), String> {
-        let mut running = self.running.lock().unwrap();
-        if let Some(indexing) = running.as_mut() {
-            if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args && indexing.stamp == launch.stamp {
-                indexing.owed = true;
-                return writeln!(indexing.stdin, "sync").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
+        // Starts and restarts take turns here, so that `running` needn't be held while an old helper is stopped (up to two
+        // seconds): whoever asks about the helper, and its reader threads, aren't kept waiting for that.
+        let _starting = self.starting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stopping.store(false, Ordering::SeqCst);
+        let old = {
+            let mut running = self.running.lock().unwrap();
+            if let Some(indexing) = running.as_mut() {
+                if matches!(indexing.child.try_wait(), Ok(None)) && indexing.args == launch.args && indexing.stamp == launch.stamp {
+                    indexing.owed = true;
+                    return writeln!(indexing.stdin, "sync").and_then(|_| indexing.stdin.flush()).map_err(|e| e.to_string());
+                }
             }
-        }
-        // Gone, or other folders: (stop it and) start anew.
-        if let Some(Indexing { child, stdin, .. }) = running.take() {
+            // Gone, or other folders: (stop it and) start anew.
+            running.take()
+        };
+        if let Some(Indexing { child, stdin, .. }) = old {
             stop(child, stdin, "stop");
         }
         let (child, stdin, stdout) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let (on_event, slot) = (self.on_event.clone(), self.running.clone());
+        // Taken before the reader starts, so that it finds its own entry when it looks for it.
+        *self.running.lock().unwrap() = Some(Indexing { child, stdin, args: launch.args.clone(), stamp: launch.stamp.clone(), number, owed: false });
+        // A `stop` that came while the old one was being stopped found nothing to stop: it is done now.
+        if self.stopping.load(Ordering::SeqCst) {
+            let installed = self.running.lock().unwrap().take();
+            if let Some(Indexing { child, stdin, .. }) = installed {
+                stop(child, stdin, "stop");
+            }
+        }
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
                 if event["event"] == "sync" {
-                    if let Some(indexing) = slot.lock().unwrap().as_mut().filter(|indexing| indexing.number == number) {
+                    let mut slot = slot.lock().unwrap();
+                    if let Some(indexing) = slot.as_mut().filter(|indexing| indexing.number == number) {
                         indexing.owed = false;
                     }
                 }
@@ -380,7 +428,6 @@ impl IndexService {
                 }
             }
         });
-        *running = Some(Indexing { child, stdin, args: launch.args.clone(), stamp: launch.stamp.clone(), number, owed: false });
         Ok(())
     }
 
@@ -412,7 +459,9 @@ impl IndexService {
     }
 
     pub fn stop(&self) {
-        if let Some(indexing) = self.running.lock().unwrap().take() {
+        self.stopping.store(true, Ordering::SeqCst);
+        let running = self.running.lock().unwrap().take();
+        if let Some(indexing) = running {
             stop(indexing.child, indexing.stdin, "stop");
         }
     }
@@ -468,7 +517,8 @@ impl ModelDownload {
     }
 
     pub fn stop(&self) {
-        if let Some((mut child, _)) = self.running.lock().unwrap().take() {
+        let running = self.running.lock().unwrap().take();
+        if let Some((mut child, _)) = running {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -636,6 +686,86 @@ mod tests {
         wait(2);
         assert_eq!(pids.lock().unwrap().len(), 2, "other filters: a new process");
         service.stop();
+    }
+
+    /// A helper that doesn't leave when told to: stopping it takes the full two seconds, then it is killed.
+    fn stubborn_indexer(stamp: &str) -> Launch {
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), "trap '' TERM; sleep 30".into(), "x".into(), "--index".into()],
+                 env: Vec::new(), log: None, background: false, stamp: stamp.into() }
+    }
+
+    #[test]
+    fn asking_about_the_helper_does_not_wait_while_another_launch_stops_the_old_one() {
+        let service = Arc::new(IndexService::new(|_| {}));
+        service.run(&stubborn_indexer("one")).unwrap();
+        let starting = {
+            let service = service.clone();
+            std::thread::spawn(move || service.run(&stand_in_indexer("two")).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let asked = std::time::Instant::now();
+        let _ = service.is_running_as(&stand_in_indexer("two"));
+        let waited = asked.elapsed();
+        starting.join().unwrap();
+        service.stop();
+        assert!(waited < Duration::from_millis(500), "waited {waited:?} for the old helper's stop");
+    }
+
+    #[test]
+    fn a_stop_while_a_new_helper_is_replacing_an_old_one_stops_the_new_one_too() {
+        let service = Arc::new(IndexService::new(|_| {}));
+        service.run(&stubborn_indexer("one")).unwrap();
+        let starting = {
+            let service = service.clone();
+            std::thread::spawn(move || service.run(&stand_in_indexer("two")).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        service.stop();
+        starting.join().unwrap();
+        let left_running = service.is_running_as(&stand_in_indexer("two"));
+        service.stop();
+        assert!(!left_running, "a helper was started after the stop");
+    }
+
+    #[test]
+    fn a_log_that_reached_its_limit_is_moved_aside_and_a_new_one_started() {
+        let folder = std::env::temp_dir().join(format!("sa-log-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("x.log");
+        std::fs::write(&log, vec![b'a'; LOG_LIMIT as usize]).unwrap();
+        std::fs::write(folder.join("x.log.old"), b"older").unwrap();
+        let mut file = open_log(&log).unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        assert!(std::fs::read(&log).unwrap() == b"new");
+        assert_eq!(std::fs::metadata(folder.join("x.log.old")).unwrap().len(), LOG_LIMIT);
+        // Under the limit a log is only added to.
+        drop(file);
+        let again = open_log(&log).unwrap();
+        drop(again);
+        assert!(std::fs::read(&log).unwrap() == b"new");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn two_threads_opening_a_log_at_its_limit_leave_the_big_one_as_the_old_one() {
+        for round in 0..30 {
+            let folder = std::env::temp_dir().join(format!("sa-log-race-{}-{round}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let log = folder.join("x.log");
+            std::fs::write(&log, vec![b'a'; LOG_LIMIT as usize]).unwrap();
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let log = log.clone();
+                    std::thread::spawn(move || drop(open_log(&log)))
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let old = std::fs::metadata(folder.join("x.log.old")).map(|meta| meta.len());
+            let _ = std::fs::remove_dir_all(&folder);
+            assert_eq!(old.ok(), Some(LOG_LIMIT), "round {round}: the big log was lost");
+        }
     }
 
     #[test]
