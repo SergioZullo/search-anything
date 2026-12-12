@@ -388,6 +388,7 @@ fn equal_scores_rank_the_lower_row_first() {
     // Three stretches with the same vector.
     let same = vector_for("same");
     let stretch = |text: &str| store::NewStretch {
+        owed: false,
         first_line: 1,
         last_line: 2,
         text: text.to_owned(),
@@ -492,6 +493,7 @@ fn zero_vectors_and_wrong_lengths_are_refused_and_nothing_is_written() {
             key: key(1),
             title: None,
             stretches: vec![store::NewStretch {
+                owed: false,
                 first_line: 1,
                 last_line: 1,
                 text: "x".into(),
@@ -525,6 +527,7 @@ fn a_batch_over_the_limit_is_refused() {
             title: None,
             stretches: (0..store::MAX_BATCH_STRETCHES + 1)
                 .map(|i| store::NewStretch {
+                    owed: false,
                     first_line: 1,
                     last_line: 1,
                     text: format!("s{i}"),
@@ -1069,6 +1072,7 @@ fn a_full_database_is_refused_after_the_vectors_are_written_and_the_next_commit_
             title: None,
             stretches: (0..40)
                 .map(|i| store::NewStretch {
+                    owed: false,
                     first_line: 1,
                     last_line: 2,
                     text: format!("big{i} {}", "word ".repeat(400)),
@@ -1215,6 +1219,7 @@ fn the_keyword_index_keeps_arabic_as_written_and_finds_it_normalised() {
             key: key(77),
             title: None,
             stretches: vec![store::NewStretch {
+                owed: false,
                 first_line: 1,
                 last_line: 1,
                 text: text.into(),

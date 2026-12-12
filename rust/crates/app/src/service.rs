@@ -186,6 +186,8 @@ pub fn counts_fields(writer: &store::Writer) -> Result<Map<String, Value>> {
     out.insert("pending".into(), pending.into());
     out.insert("unfinished".into(), 0.into());
     out.insert("vectors".into(), counts.vectors.into());
+    // New: contents found by their words that still wait for their vectors (the meaning stage).
+    out.insert("meaning_waiting".into(), counts.owed.into());
     Ok(out)
 }
 
@@ -453,7 +455,14 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
     fn counts(&mut self) -> Map<String, Value> {
         let here = self.indexer.side;
         let mut out = Map::new();
-        for name in ["files", "searchable", "pending", "unfinished", "vectors"] {
+        for name in [
+            "files",
+            "searchable",
+            "pending",
+            "unfinished",
+            "vectors",
+            "meaning_waiting",
+        ] {
             out.insert(name.into(), 0.into());
             out.insert(format!("code_{name}"), 0.into());
         }
@@ -468,7 +477,14 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
                 }
                 Err(e) => {
                     // Not 0: a count that couldn't be read is left out, and said.
-                    for name in ["files", "searchable", "pending", "unfinished", "vectors"] {
+                    for name in [
+                        "files",
+                        "searchable",
+                        "pending",
+                        "unfinished",
+                        "vectors",
+                        "meaning_waiting",
+                    ] {
                         out.remove(&format!("{prefix}{name}"));
                     }
                     self.sink.emit(&event(
@@ -731,7 +747,9 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
         self.indexer.drop_model();
         // Tells a supervisor whether this process got anywhere (see `supervise::Backoff`).
         if let Some(path) = std::env::var_os(crate::supervise::PROGRESS_VARIABLE) {
-            let finished: usize = self.indexer.stats.states.values().sum();
+            // A file whose words were committed and a content whose vectors were: both are progress.
+            let finished: usize =
+                self.indexer.stats.states.values().sum::<usize>() + self.indexer.stats.paid;
             // The supervisor made the file; it is written into, never made and never reached through a link.
             if let Err(e) = crate::supervise::write_progress(Path::new(&path), finished) {
                 self.say(
@@ -834,20 +852,26 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
     /// What a run has done so far: files finished and commits made.
     fn progress_mark(&self) -> (usize, usize) {
         (
-            self.indexer.stats.states.values().sum(),
+            self.indexer.stats.states.values().sum::<usize>() + self.indexer.stats.paid,
             self.indexer.stats.commits,
         )
     }
 
-    /// Whether either index has files to read, and the side to start with: fresh files on either side first, then the
-    /// backlog.
-    fn side_with_work(&mut self) -> Result<Option<(Side, bool)>> {
+    /// Whether either index has work, and the side to start with: fresh files on either side first, then the backlog.
+    /// Work is a file to read and cut, or, when `model` is there, a content that owes its vectors: without a model only
+    /// the words can be made.
+    fn side_with_work(&mut self, model: bool) -> Result<Option<(Side, bool)>> {
         let here = self.indexer.side;
         let mut backlog = None;
         let mut found = None;
         for side in self.indexer.sides() {
             self.indexer.activate(side);
-            if self.indexer.has_work()? {
+            let work = if model {
+                self.indexer.has_work()?
+            } else {
+                self.indexer.has_pending()?
+            };
+            if work {
                 if self.indexer.has_fresh()? {
                     found = Some((side, true));
                     break;
@@ -861,6 +885,22 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             None => self.indexer.activate(here),
         }
         Ok(found)
+    }
+
+    /// Whether a content owes its vectors on either index, and this process may pay it (backfill is on, or a person just
+    /// changed the file it came from): the work that waits for a model that isn't there.
+    fn vectors_wait_for_model(&mut self, backfill: bool) -> Result<bool> {
+        let here = self.indexer.side;
+        let mut wait = false;
+        for side in self.indexer.sides() {
+            self.indexer.activate(side);
+            if self.indexer.writer.has_owed()? && (backfill || self.indexer.has_fresh()?) {
+                wait = true;
+                break;
+            }
+        }
+        self.indexer.activate(here);
+        Ok(wait)
     }
 
     /// One pass of the structure level over the code index, as the loop runs it (a test runs one without the loop).
@@ -987,17 +1027,19 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
                 }
                 continue;
             }
-            let found = self.side_with_work()?;
+            let model = self.indexer.source.available();
+            let found = self.side_with_work(model)?;
             let backfill = self.shared.backfill.load(Ordering::SeqCst);
             let work = found.is_some();
             let fresh_waiting = found.is_some_and(|(_, fresh)| fresh);
+            // Words need no model. What is left once they are made is the vectors, and they wait for it.
+            if !model && !work && self.vectors_wait_for_model(backfill)? {
+                let counts = self.counts();
+                self.sink
+                    .emit(&event("waiting", with(counts, json!({"for": "model"}))));
+                return Ok(self.finish(exit::DONE, "model"));
+            }
             if work && (backfill || fresh_waiting) {
-                if !self.indexer.source.available() {
-                    let counts = self.counts();
-                    self.sink
-                        .emit(&event("waiting", with(counts, json!({"for": "model"}))));
-                    return Ok(self.finish(exit::DONE, "model"));
-                }
                 let before = self.indexer.stats.states.clone();
                 let mark = self.progress_mark();
                 let end = self.indexer.run();

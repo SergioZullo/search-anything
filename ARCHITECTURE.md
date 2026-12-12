@@ -65,12 +65,17 @@ the rest of the code to it.
 ### Indexing
 
 ```
+ 1. WORDS (no model)
  folders ─► crawl ─► filters ─► hash ─► known content? ─ yes ─► point the file at it. Done.
                                             │ no
                                             ▼
-                              cut into stretches ─► encoder ─► one transaction: words + vectors
-                                  (queue of 2 batches at most)        ▲
-                                                             the governor decides when
+                              cut into stretches ─► one transaction: stretches and their words, no vectors yet;
+                                  (2 files ready,      those meant to have one are listed as owed
+                                   1000 files or 1,024 stretches a commit)
+ 2. MEANING                                                      │ the file can be found by its words from here on
+                              owed stretches, read back from the index ─► encoder ─► one transaction: the vectors
+                                                                              ▲        of whole contents
+                                                                     the governor decides when
 ```
 
 - **Filters**: presets (dependencies, build output, generated code, bundled web libraries), then **the app's ignore list**, then the folder's own
@@ -82,7 +87,23 @@ the rest of the code to it.
   the model.
 - **Only what changed.** The watcher passes on the paths that changed, and only those are looked at. Every folder is read
   again when the app starts, when the system says it dropped events, and when the person asks.
-- **Interrupted at any moment**, the index is whole: a file's words and vectors are written together or not at all.
+- **Words first, meaning later.** A file is found by its words as soon as its words are committed, long before the encoder
+  has read it. The two stages are two commits: a file's words are in one or none, and a content's vectors are in one or
+  none. Breadth first: the words stage runs over every file waiting before the meaning stage starts, and a file that turns
+  up while the meaning stage works is read first; a file a person just changed goes through both stages ahead of the rest.
+  The encoder is loaded only by the meaning stage.
+- **What "owes a vector" means.** A stretch written without a vector is listed in the `owed` table (per stretch, keyed by
+  content, so copies share the debt). A stretch with no vector and no row there has none by design (text with too few
+  words). The meaning stage takes the text from the index, as it was cut, not from the file, so the file is read once and an
+  edit in between can't put other text under the words; the edited file is simply pending again. A debt counts only if it
+  names a stretch that exists and has no vector, in a content some file points at: a trigger on `contents` takes a content's
+  debts with it (so an older engine's purge can't leave any), and a writer deletes any it finds when it opens. A content the
+  encoder refuses is deleted whole, words included, so a copy that comes later is read again and refused again.
+- **Restarts.** A restarted process that goes over the memory limit again is stopped unless it made progress first: files
+  whose words were committed count while reading, contents whose vectors were committed count while encoding.
+- **Interrupted at any moment**, the index is whole and ends up as an uninterrupted run would leave it.
+- **A folder is done** (what the structure and purpose levels wait for) when no file waits to be read and no content owes a
+  vector.
 
 ### Limits
 
@@ -94,18 +115,20 @@ One part, the **governor**, is asked before every batch. Nothing else decides wh
 | Memory, search idle | the process ends 2 minutes after the last search. Dropping the encoder isn't enough: about 110 MB stays with the process (measured 2026-12-11) |
 | Memory, search in use | the encoder (about 190 MB); vectors are a mapped file the system can drop |
 | Processor | 2 threads by default. The indexer is started capped at QoS utility (`taskpolicy -c utility`), which also covers the threads llama.cpp makes; the thread that encodes stays at utility, only the one that reads files goes to background (DECISIONS 10) |
-| Graphics | the share of time it may work: Quiet 25%, Balanced 50%, Full 100%. After a batch that took *t*, it rests |
+| Graphics | the share of time it may work: Quiet 25%, Balanced 50%, Full 100%. After a batch that took *t*, it rests. Only the meaning stage uses the chip: reading and cutting files takes no share and is asked of the governor every 64 files |
 | When | not on Low Power Mode, not when the Mac is hot, on battery only if allowed and above 20%, within chosen hours |
 | New and edited files | pass the hours, Low Power and battery rules at the Quiet share, up to 2 minutes of graphics work an hour. Never memory or heat |
 | Waiting | the model isn't kept in memory through a wait: the process ends and a fresh one waits before loading it |
-| Queues | 2 batches ready, 1 being written |
+| Queues | words: 2 files ready, 7 handed to the reader, a commit of at most 1,000 files and 1,024 stretches (5 s at most); meaning: at most 64 contents and about 1,024 stretches loaded at a time, 1 commit being written. Contents of fresh files remembered: 10,000 |
 | One file | 1 MB of code; past it, left out and said so |
 
 ### Storage
 
 A folder of its own, never DigUp's:
 
-- `engine.sqlite`: files, contents, stretches with a full-text index. WAL; one writer.
+- `engine.sqlite`: files, contents, stretches with a full-text index, and `owed` (the stretches waiting for a vector). WAL; one
+  writer. An index made before `owed` existed has all its vectors: opening it makes the table, empty, and changes nothing else
+  (no version step, so a search can read it before an indexer has run).
 - `symbols.sqlite` (only where the structure level is on): outlines by content hash and outline version, with a full-text index of
   their own. Deleting it switches the level off; nothing in `engine.sqlite` points at it.
 - `summaries.sqlite` (only where the purpose level is on): one sentence and an f16 vector per method, keyed by content hash,

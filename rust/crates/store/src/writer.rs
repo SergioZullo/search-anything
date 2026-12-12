@@ -59,7 +59,8 @@ use crate::lock::Lock;
 use crate::scan::encode_row;
 use crate::schema;
 use crate::types::{
-    Batch, CommitReport, ContentKey, Counts, FileInfo, FileOutcome, FileSeen, Outcome, Seen,
+    Batch, CommitReport, ContentKey, Counts, FileInfo, FileOutcome, FileSeen, NewVectors, Outcome,
+    Owed, OwedStretch, Seen, State, VectorsReport,
 };
 use crate::vecfile::{self, DIM, ROW_BYTES};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -813,6 +814,11 @@ impl Writer {
             for s in &c.stretches {
                 if let Some(v) = &s.vector {
                     check_vector(v)?;
+                    if s.owed {
+                        return Err(Error::Invalid(
+                            "a stretch has a vector and is also said to owe one".into(),
+                        ));
+                    }
                 }
             }
             if known(&self.conn, &c.key)?.is_some() {
@@ -827,6 +833,7 @@ impl Writer {
             }
             report.contents_added += 1;
             report.stretches_added += c.stretches.len();
+            report.stretches_owed += c.stretches.iter().filter(|s| s.owed).count();
             fresh.push(c);
         }
 
@@ -859,6 +866,8 @@ impl Writer {
             let mut add_words = tx.prepare_cached(
                 "INSERT INTO fts(rowid, name, body, original) VALUES(?1, '', ?2, ?3)",
             )?;
+            let mut add_owed =
+                tx.prepare_cached("INSERT INTO owed(content, ordinal) VALUES(?1, ?2)")?;
             for c in &fresh {
                 add_content.execute(params![&c.key.hash[..], c.key.variant, c.title])?;
                 let content_id = tx.last_insert_rowid();
@@ -879,6 +888,9 @@ impl Writer {
                     ])?;
                     let (body, original) = schema::stretch_row_text(&s.text);
                     add_words.execute(params![next_row, body, original])?;
+                    if s.owed {
+                        add_owed.execute(params![content_id, ordinal as i64])?;
+                    }
                     next_row += 1;
                 }
             }
@@ -979,6 +991,249 @@ impl Writer {
         }
         self.fault("after-commit")?;
         Ok(report)
+    }
+
+    // ----- vectors that come after the words --------------------------------------------------------------------
+
+    /// Whether any content that a file points at owes a vector.
+    pub fn has_owed(&self) -> Result<bool> {
+        self.guard()?;
+        if !db::has_owed_table(&self.conn)? {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {})", db::OWING_ROWS),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether this content owes a vector and some file points at it.
+    pub fn owes(&self, content: i64) -> Result<bool> {
+        self.guard()?;
+        if !db::has_owed_table(&self.conn)? {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {} AND o.content = ?1)",
+                db::OWING_ROWS
+            ),
+            [content],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many contents owe a vector (those some file points at).
+    pub fn owed_count(&self) -> Result<u64> {
+        self.guard()?;
+        db::owed_contents(&self.conn)
+    }
+
+    /// The contents that owe vectors, oldest first (the order their words were written in), as many as `max_contents`
+    /// and until `max_stretches` stretches are listed (the first content is listed whatever its size: at most
+    /// `MAX_BATCH_STRETCHES`). Contents no file points at are not listed.
+    pub fn owed_contents(&self, max_contents: usize, max_stretches: usize) -> Result<Vec<Owed>> {
+        self.guard()?;
+        if !db::has_owed_table(&self.conn)? {
+            return Ok(Vec::new());
+        }
+        // Walks the debts in order of content, one seek each: a list that asks only for the first few must not read them
+        // all (a listing of every debt first took 92 ms with 300,000 stretches owed).
+        let mut next = self.conn.prepare_cached(
+            "SELECT content FROM owed WHERE content > ?1 ORDER BY content LIMIT 1",
+        )?;
+        let mut out = Vec::new();
+        let mut stretches = 0usize;
+        let mut after = i64::MIN;
+        while out.len() < max_contents && (out.is_empty() || stretches < max_stretches) {
+            let Some(id) = next.query_row([after], |r| r.get::<_, i64>(0)).optional()? else {
+                break;
+            };
+            after = id;
+            // A row that names nothing owed (the content is nobody's, or its stretches have their vectors) is passed by.
+            if let Some(owed) = load_owed(&self.conn, id)? {
+                stretches += owed.stretches.len();
+                out.push(owed);
+            }
+        }
+        Ok(out)
+    }
+
+    /// What these contents owe, in the order given: the ones that owe nothing now (paid, purged, or nobody's) are left
+    /// out. For the files a person just changed, whose contents are paid first. Stops once `max_stretches` stretches
+    /// are listed (the first content is listed whatever its size). Returns what is owed and how many of `contents`
+    /// were looked at; the rest were not and are for the caller to ask about again.
+    pub fn owed_among(&self, contents: &[i64], max_stretches: usize) -> Result<(Vec<Owed>, usize)> {
+        self.guard()?;
+        if !db::has_owed_table(&self.conn)? {
+            return Ok((Vec::new(), contents.len()));
+        }
+        let mut out = Vec::new();
+        let mut stretches = 0usize;
+        let mut looked = 0usize;
+        for &id in contents {
+            if !out.is_empty() && stretches >= max_stretches {
+                break;
+            }
+            looked += 1;
+            if let Some(owed) = load_owed(&self.conn, id)? {
+                stretches += owed.stretches.len();
+                out.push(owed);
+            }
+        }
+        Ok((out, looked))
+    }
+
+    /// Pays the debts of these contents with the vectors the encoder made: each content's vectors go to the vector file
+    /// and are synced, then one transaction gives its stretches their rows and takes it off the list of what is owed.
+    /// A content is paid whole or not at all (`vectors` must be exactly its owed stretches), and a kill at any point
+    /// leaves the index as `commit` does (see the notes at the top). A content that owes nothing any more (purged, or
+    /// nobody's now) is left out and counted.
+    pub fn commit_vectors(&mut self, items: &[NewVectors]) -> Result<VectorsReport> {
+        self.guard()?;
+        self.lock.check()?;
+        if self.pragmas_dirty && self.restore_pragmas().is_ok() {
+            self.pragmas_dirty = false;
+        }
+        let total: usize = items.iter().map(|i| i.vectors.len()).sum();
+        if total > MAX_BATCH_STRETCHES {
+            return Err(Error::Invalid(format!(
+                "a batch has at most {MAX_BATCH_STRETCHES} stretches, this one {total}"
+            )));
+        }
+        let mut report = VectorsReport::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut apply: Vec<&NewVectors> = Vec::new();
+        for item in items {
+            if !seen.insert(item.content) {
+                return Err(Error::Invalid("a batch pays the same content twice".into()));
+            }
+            for (_, v) in &item.vectors {
+                check_vector(v)?;
+            }
+            let Some(owed) = load_owed(&self.conn, item.content)? else {
+                report.contents_gone += 1;
+                continue;
+            };
+            let wanted: std::collections::BTreeSet<i64> =
+                owed.stretches.iter().map(|s| s.id).collect();
+            let given: std::collections::BTreeSet<i64> =
+                item.vectors.iter().map(|(id, _)| *id).collect();
+            if given.len() != item.vectors.len() || given != wanted {
+                return Err(Error::Invalid(format!(
+                    "the vectors for content {} are not exactly the stretches it owes",
+                    item.content
+                )));
+            }
+            apply.push(item);
+        }
+        if apply.is_empty() {
+            return Ok(report);
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for item in &apply {
+            for (_, v) in &item.vectors {
+                encode_row(v, &mut bytes);
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.fault.disk_full.get() {
+            return Err(Error::DiskFull);
+        }
+        vecfile::write_all_at(&self.vec, &bytes, vecfile::bytes_for(self.rows))
+            .map_err(|e| Error::io("writing the vector file", e))?;
+        self.fault("after-vector-write")?;
+        self.vec
+            .sync_all()
+            .map_err(|e| Error::io("syncing the vector file", e))?;
+        self.fault("after-vector-sync")?;
+
+        let tx = db::begin(&self.conn)?;
+        let mut row = self.rows;
+        {
+            let mut give_row = tx.prepare_cached(
+                "UPDATE stretches SET vec_row = ?2 WHERE id = ?1 AND vec_row IS NULL",
+            )?;
+            let mut paid = tx.prepare_cached("DELETE FROM owed WHERE content = ?1")?;
+            for item in &apply {
+                for (id, _) in &item.vectors {
+                    let r = i64::try_from(row).unwrap_or(i64::MAX);
+                    if give_row.execute(params![id, r])? != 1 {
+                        return Err(Error::Corrupt {
+                            detail: format!("stretch {id} owed a vector and has one, or is gone"),
+                            set_aside: None,
+                        });
+                    }
+                    row += 1;
+                }
+                paid.execute([item.content])?;
+                report.contents_paid += 1;
+                report.vectors_added += item.vectors.len();
+            }
+        }
+        if row != self.rows {
+            db::write_position(
+                &tx,
+                &Position {
+                    generation: self.generation,
+                    rows: row,
+                    next_row: self.next_row,
+                },
+            )?;
+        }
+        self.fault("before-commit")?;
+        let committed = tx
+            .commit()
+            .map_err(Error::from)
+            .and_then(|()| self.fault("commit-reports-error"));
+        if let Err(e) = committed {
+            self.resync();
+            return Err(e);
+        }
+        self.rows = row;
+        self.commits_since_sweep += 1;
+        if !self.retired.is_empty()
+            && (!self.sweep_refused || self.commits_since_sweep >= SWEEP_EVERY_COMMITS)
+        {
+            let _ = self.sweep_retired();
+        }
+        self.fault("after-commit")?;
+        Ok(report)
+    }
+
+    /// A content whose vectors can't be made (the encoder refused a stretch of it): its files fail with `why`, and the
+    /// content, words and all, leaves the index, as it did when words and vectors were written together. Returns the
+    /// paths of the files that failed.
+    pub fn give_up_vectors(&mut self, content: i64, why: &str) -> Result<Vec<String>> {
+        self.guard()?;
+        self.lock.check()?;
+        let tx = db::begin(&self.conn)?;
+        let paths: Vec<String> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT path FROM files WHERE content = ?1 ORDER BY path")?;
+            let rows = stmt.query_map([content], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE files SET content = NULL, state = ?2, detail = ?3, indexed_at = ?4 WHERE content = ?1",
+            params![content, State::Failed.as_str(), why, now_secs()],
+        )?;
+        // The content goes whole, words included: a copy of the same bytes that comes later must be read again and meet
+        // the encoder's refusal again, as it did when words and vectors were written together.
+        tx.execute("DELETE FROM orphans WHERE content = ?1", [content])?;
+        delete_content_rows(&tx, content, &mut PurgeReport::default())?;
+        self.fault("before-commit")?;
+        let committed = tx
+            .commit()
+            .map_err(Error::from)
+            .and_then(|()| self.fault("commit-reports-error"));
+        if let Err(e) = committed {
+            self.resync();
+            return Err(e);
+        }
+        self.fault("after-commit")?;
+        Ok(paths)
     }
 
     /// Deletes up to `max_contents` (at most `MAX_PURGE`) contents that no file points at, with their stretches and
@@ -1284,6 +1539,45 @@ fn delete_file(tx: &Connection, id: i64, name_row: i64) -> Result<()> {
 }
 
 /// A file let go of `content`: if it was the last one, the content is nobody's, and is out of every search from now.
+/// What a content owes: the stretches that have no vector and are meant to have one, with their text as written. `None`
+/// when it owes nothing, or nobody points at it.
+fn load_owed(conn: &Connection, content: i64) -> Result<Option<Owed>> {
+    let head: Option<(Option<String>, String)> = conn
+        .prepare_cached(
+            "SELECT c.title, c.variant FROM contents c
+             WHERE c.id = ?1 AND NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)",
+        )?
+        .query_row([content], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((title, variant)) = head else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id, s.ordinal, coalesce(f.original, f.body)
+         FROM owed o JOIN stretches s ON s.content = o.content AND s.ordinal = o.ordinal
+                     JOIN fts f ON f.rowid = s.id
+         WHERE o.content = ?1 AND s.vec_row IS NULL ORDER BY s.ordinal",
+    )?;
+    let stretches: Vec<OwedStretch> = stmt
+        .query_map([content], |r| {
+            Ok(OwedStretch {
+                id: r.get(0)?,
+                ordinal: r.get(1)?,
+                text: r.get(2)?,
+            })
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    if stretches.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Owed {
+        content,
+        title,
+        variant,
+        stretches,
+    }))
+}
+
 fn note_unlinked(tx: &Connection, content: Option<i64>) -> Result<()> {
     if let Some(content) = content {
         tx.execute(
@@ -1371,6 +1665,10 @@ fn open_existing(dir: &Path, db_path: &Path, config: &Config, lock: &Lock) -> Re
         version = 2;
     }
     debug_assert_eq!(version, schema::SCHEMA_VERSION);
+    // An index written before vectors could come later owes nothing: it gets an empty table of what is owed.
+    schema::ensure_owed(&conn)?;
+    // Debts an older engine left behind (it purged their content without knowing them) are not debts.
+    schema::drop_stale_owed(&conn)?;
     let position = db::read_position(&conn)?;
     let (generation, rows) = (position.generation, position.rows);
     let path = vecfile::path_of(dir, generation);
@@ -1646,17 +1944,24 @@ fn purge_in(
         if wanted {
             continue;
         }
-        report.rows_freed += tx.execute(
-            "INSERT INTO dead_rows(row) SELECT vec_row FROM stretches WHERE content = ?1 AND vec_row IS NOT NULL",
-            [id],
-        )?;
-        tx.execute(
-            "DELETE FROM fts WHERE rowid IN (SELECT id FROM stretches WHERE content = ?1)",
-            [id],
-        )?;
-        report.stretches += tx.execute("DELETE FROM stretches WHERE content = ?1", [id])?;
-        tx.execute("DELETE FROM contents WHERE id = ?1", [id])?;
-        report.contents += 1;
+        delete_content_rows(tx, id, &mut report)?;
     }
     Ok(report)
+}
+
+/// Deletes one content that no file points at: its words, stretches and debts, with its vector rows left dead.
+fn delete_content_rows(tx: &Connection, id: i64, report: &mut PurgeReport) -> Result<()> {
+    report.rows_freed += tx.execute(
+        "INSERT INTO dead_rows(row) SELECT vec_row FROM stretches WHERE content = ?1 AND vec_row IS NOT NULL",
+        [id],
+    )?;
+    tx.execute(
+        "DELETE FROM fts WHERE rowid IN (SELECT id FROM stretches WHERE content = ?1)",
+        [id],
+    )?;
+    report.stretches += tx.execute("DELETE FROM stretches WHERE content = ?1", [id])?;
+    tx.execute("DELETE FROM owed WHERE content = ?1", [id])?;
+    tx.execute("DELETE FROM contents WHERE id = ?1", [id])?;
+    report.contents += 1;
+    Ok(())
 }

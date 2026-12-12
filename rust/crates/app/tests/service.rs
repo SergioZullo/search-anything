@@ -134,6 +134,39 @@ fn a_model_that_is_not_there_is_said_not_loaded_for() {
 }
 
 #[test]
+fn without_a_model_the_files_are_still_found_by_their_words_and_the_service_says_it_waits_for_the_model()
+ {
+    let bench = Bench::new();
+    bench.write("a.py", &python(1));
+    bench.write("b.py", &python(2));
+    let mut source = FakeSource::new();
+    source.available = false;
+    let log = source.log.clone();
+    let (mut service, sink, _tx, _shared) = open(&bench, source);
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    let dump = bench.dump();
+    assert!(
+        dump.contains("a.py code done") && dump.contains("b.py code done"),
+        "{dump}"
+    );
+    assert_eq!(log.opened.load(Ordering::SeqCst), 0);
+    let waiting = &sink.named("waiting")[0];
+    assert_eq!(waiting["for"], "model");
+    assert_eq!(waiting["pending"], 0);
+    assert_eq!(waiting["code_meaning_waiting"], 2);
+    // The model comes: the vectors are made and the index is the one a full run makes.
+    let (mut service, _, _tx, _shared) = open(&bench, FakeSource::new());
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    let reference = full_index(&[
+        ("a.py".to_owned(), python(1)),
+        ("b.py".to_owned(), python(2)),
+    ]);
+    assert_eq!(bench.dump(), reference.dump());
+}
+
+#[test]
 fn the_exit_codes_are_the_documented_ones() {
     assert_eq!(
         [

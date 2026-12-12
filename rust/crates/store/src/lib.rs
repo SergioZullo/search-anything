@@ -13,6 +13,13 @@
 //! copy and only that copy. The words of a stretch are in the index once, however many files share them; a hit on a
 //! stretch lists every path of its content (`Snapshot::files_of_content`).
 //!
+//! ## Words first, vectors later
+//!
+//! A stretch can be written without its vector and listed in `owed` (a row per stretch, by content). Its words are
+//! searchable at once; `Writer::owed_contents` hands the encoder what it owes and `Writer::commit_vectors` pays it, a
+//! content at a time, all or nothing. A stretch with no vector and no row in `owed` has none by design. An index with
+//! no `owed` table (made before this) owes nothing: the table is made, empty, when a writer opens it.
+//!
 //! ## What the stretches' text is stored as
 //!
 //! Only in the keyword index, as the Swift engine does: `body` is the text normalised for matching, `original` the text
@@ -35,7 +42,8 @@ pub use scan::{Hit, Nearest, RowMask, ScoreStats, VectorMap};
 pub use schema::{BM25_WEIGHTS, SCHEMA_VERSION, TOKENIZER, kind_rank};
 pub use types::{
     Batch, CommitReport, ContentKey, Counts, FileInfo, FileOutcome, FileSeen, KeywordHit,
-    NewContent, NewStretch, Outcome, Seen, State, Stretch, Target,
+    NewContent, NewStretch, NewVectors, Outcome, Owed, OwedStretch, Seen, State, Stretch, Target,
+    VectorsReport,
 };
 pub use vecfile::{DIM, HEADER_BYTES, ROW_BYTES};
 pub use writer::{

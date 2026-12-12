@@ -86,6 +86,11 @@ core by `ps` over 10 minutes (117 samples).
 
 ## 4. Performance
 
+- [x] Words before meaning (2026-12-12): every file is first found by its name and words, and vectors follow in a second stage. On a 439-file tree, all files found by their words in 2.0 s instead of 357.5 s, at the same memory; meaning done at the same time as before. Audited twice; the waiting count and the owed list measured on 300,000 owed stretches (92 ms → 1 ms per list)
+- [ ] Results not read yet are marked "Not read yet"
+- [ ] A file that is searched for is read next
+- [ ] Names show while the listing is still running
+- [ ] Getting the most from Apple chips, measured in this order: share of time the encoder is busy, tokens/s against batch size (vectors must stay the same), graphics load and power (`sudo powermetrics`), search time, Qwen summing up several methods at once
 - [ ] Shorter vectors (256) and 4-bit weights, judged on the C# eval
 - [ ] Defaults for Quiet and Balanced from measured graphics load (needs `sudo powermetrics`)
 - [ ] Two weeks of use: memory over time, work done per day

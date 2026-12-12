@@ -88,14 +88,20 @@ pub struct ContentKey {
     pub variant: String,
 }
 
-/// A run of whole lines. `text` is as written; the vector is the encoder's 768 numbers, or none for text that is for
-/// keyword search only. A vector of zeros, or with a number that isn't finite, is refused.
+/// A run of whole lines. `text` is as written; the vector is the encoder's 768 numbers, or none. A vector of zeros, or
+/// with a number that isn't finite, is refused.
+///
+/// A stretch with no vector is one of two things, and `owed` tells them apart: text that is for keyword search only, by
+/// design (`owed: false`, it never gets one), or text whose vector is still to be made (`owed: true`: its words are
+/// written now and the index lists it as owing a vector, to be paid by `Writer::commit_vectors`). A stretch can't be
+/// both: `owed` with a vector is refused.
 #[derive(Clone, Debug)]
 pub struct NewStretch {
     pub first_line: u32,
     pub last_line: u32,
     pub text: String,
     pub vector: Option<Vec<f32>>,
+    pub owed: bool,
 }
 
 /// A content read for the first time.
@@ -139,6 +145,8 @@ pub struct CommitReport {
     pub contents_known: usize,
     pub stretches_added: usize,
     pub vectors_added: usize,
+    /// Stretches written without a vector that the index now lists as owing one.
+    pub stretches_owed: usize,
     /// Files in the batch that are no longer in the index (removed while they were being read).
     pub files_missing: usize,
     /// Files whose size or date is not what the reader saw (see `Writer::commit_expecting`): left pending.
@@ -195,6 +203,8 @@ pub struct Counts {
     /// Rows the vector file holds in all.
     pub rows: u64,
     pub pending: u64,
+    /// Contents with at least one stretch whose vector is still to be made (not counting those no file points at).
+    pub owed: u64,
 }
 
 impl Counts {
@@ -205,4 +215,40 @@ impl Counts {
             .map(|(_, _, n)| n)
             .sum()
     }
+}
+
+/// A stretch whose vector is owed, with the text the encoder is to be given: the stretch as it was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedStretch {
+    pub id: i64,
+    pub ordinal: u32,
+    /// As written: the same bytes the stretch was cut as.
+    pub text: String,
+}
+
+/// A content with vectors owed: every stretch of it that has none yet and is meant to have one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub content: i64,
+    /// What the encoder is told this is (`contents.title`).
+    pub title: Option<String>,
+    pub variant: String,
+    /// In order. All of the content's owed stretches, never some of them.
+    pub stretches: Vec<OwedStretch>,
+}
+
+/// The vectors that pay one content's debt: one for every stretch it owes, by stretch id. All or nothing.
+#[derive(Clone, Debug)]
+pub struct NewVectors {
+    pub content: i64,
+    pub vectors: Vec<(i64, Vec<f32>)>,
+}
+
+/// What `Writer::commit_vectors` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorsReport {
+    pub contents_paid: usize,
+    pub vectors_added: usize,
+    /// Contents that owed nothing any more when the commit came (purged, or paid before): not written.
+    pub contents_gone: usize,
 }

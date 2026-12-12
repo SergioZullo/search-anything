@@ -59,6 +59,13 @@ const DEADBAND: f64 = 0.20;
 /// How much of the newest speed measurement is kept in the running average.
 const SPEED_WEIGHT: f64 = 0.3;
 
+/// What a question is about: a batch for the encoder, or files to read and cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Batch,
+    Words,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Start {
     Fresh,
@@ -69,6 +76,7 @@ pub struct Governor {
     limits: Limits,
     start: Start,
     files_finished: u32,
+    words_finished: u32,
     /// Set after a batch that left the process over its limit.
     over_limit: bool,
     stopped: bool,
@@ -129,6 +137,7 @@ impl Governor {
             limits: limits.clamped(perf_cores).limits,
             start,
             files_finished: 0,
+            words_finished: 0,
             over_limit: false,
             stopped: false,
             gpu_ready_at: Duration::ZERO,
@@ -160,11 +169,33 @@ impl Governor {
         self.files_finished = self.files_finished.saturating_add(1);
     }
 
+    /// Files whose words were committed: counted for the restart-loop rule, but only where the memory limit is met while
+    /// reading words (`before_words`). A restart can't cure the limit if it is met with the encoder loaded and no
+    /// vector committed, however many files' words were, so the encoder's gates count `file_finished` alone.
+    pub fn words_committed(&mut self, files: usize) {
+        self.words_finished = self
+            .words_finished
+            .saturating_add(u32::try_from(files).unwrap_or(u32::MAX));
+    }
+
     /// May a batch run now? Asked before every batch; nothing else decides. Gates come in this order, the first that
     /// applies is the answer: memory limit, hours, memory pressure, heat, Low Power Mode, battery, the graphics
     /// share, then the pressure rest. `Work::Fresh` passes hours, Low Power Mode and battery (see `Work`).
     pub fn before_batch(&mut self, readings: &Readings, now: Duration, work: Work) -> Decision {
-        let decision = self.decide(readings, now, work);
+        self.before(readings, now, work, Asked::Batch)
+    }
+
+    /// May files be read and cut now? For the stage of indexing that makes words searchable and needs no model, so it
+    /// takes no share of the graphics chip: the gates are the same (memory limit, hours, memory pressure, heat, Low Power
+    /// Mode, battery; `Work::Fresh` passes the soft ones while the hour's budget lasts, a budget that only batches spend)
+    /// and the answer is `Go` with the thread limit, never a rest. Nothing is reported back: there is no `after_batch` for
+    /// it, and it leaves the debt and the batch size of the encoder's batches as they are.
+    pub fn before_words(&mut self, readings: &Readings, now: Duration, work: Work) -> Decision {
+        self.before(readings, now, work, Asked::Words)
+    }
+
+    fn before(&mut self, readings: &Readings, now: Duration, work: Work, asked: Asked) -> Decision {
+        let decision = self.decide(readings, now, work, asked);
         if matches!(decision, Decision::Wait { .. }) {
             // Waiting for hours, heat or power is not rest taken in place of a debt: no credit comes from it, and
             // credit from before it is let go.
@@ -174,16 +205,21 @@ impl Governor {
         decision
     }
 
-    fn decide(&mut self, readings: &Readings, now: Duration, work: Work) -> Decision {
+    fn decide(&mut self, readings: &Readings, now: Duration, work: Work, asked: Asked) -> Decision {
         self.missing = Missing::default();
-        if let Some(bypassed) = self.go_open.take() {
+        // A batch that was allowed and never reported is charged when the next batch is asked for, not when words are.
+        if asked == Asked::Batch
+            && let Some(bypassed) = self.go_open.take()
+        {
             // The caller never said how the last batch went: it is charged the time a batch is aimed at.
             self.unfinished = self.unfinished.saturating_add(1);
             let target = Duration::from_secs_f64(self.target_seconds());
             self.bypassed = bypassed;
             self.charge(target, readings, now);
         }
-        self.bypassed = false;
+        if asked == Asked::Batch {
+            self.bypassed = false;
+        }
         if self.stopped {
             return Decision::Stop {
                 why: Why::RestartLoop,
@@ -206,7 +242,11 @@ impl Governor {
             }
         }
         if self.over_limit {
-            if self.start == Start::AfterRestart && self.files_finished < MIN_FILES_BEFORE_RESTART {
+            let progress = match asked {
+                Asked::Words => self.files_finished.saturating_add(self.words_finished),
+                Asked::Batch => self.files_finished,
+            };
+            if self.start == Start::AfterRestart && progress < MIN_FILES_BEFORE_RESTART {
                 self.stopped = true;
                 return Decision::Stop {
                     why: Why::RestartLoop,
@@ -238,7 +278,8 @@ impl Governor {
                     return closed;
                 }
                 if soft.is_some() && self.fresh_used(now) < FRESH_BUDGET {
-                    self.bypassed = true;
+                    // Only a batch is charged to the budget: reading words costs no graphics time.
+                    self.bypassed = asked == Asked::Batch;
                     soft = None;
                 }
                 if let Some(closed) = soft {
@@ -249,6 +290,13 @@ impl Governor {
 
         if self.limits.quiet_when_person_active && readings.idle.is_none() {
             self.missing.add(Reading::Idle);
+        }
+
+        if asked == Asked::Words {
+            return Decision::Go {
+                max_tokens_in_batch: self.batch_tokens,
+                threads: self.limits.threads,
+            };
         }
 
         // A clock that went back must not leave a debt far in its future: no more is owed than `MAX_DEBT` from now.

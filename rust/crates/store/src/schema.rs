@@ -26,6 +26,39 @@ pub fn kind_rank(kind: &str) -> i64 {
     }
 }
 
+/// Stretches that were written without their vector and are waiting for it: a row per stretch, kept by content so that
+/// copies, which share a content, share its debt. A stretch with no vector and no row here has none by design (text with
+/// too few words). Made empty in an index that has none (everything in it was written with its vectors), so there is no
+/// version step: a reader that finds no such table sees nothing owed.
+pub const OWED_TABLE: &str = "CREATE TABLE IF NOT EXISTS owed(
+            content INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            PRIMARY KEY(content, ordinal)
+        ) WITHOUT ROWID;
+        -- An engine that does not know the table still deletes contents: the trigger takes their debts with them, so
+        -- a row never outlives its content (and never meets a content that is later given the same id).
+        CREATE TRIGGER IF NOT EXISTS owed_with_content AFTER DELETE ON contents
+        BEGIN
+            DELETE FROM owed WHERE content = old.id;
+        END;";
+
+/// Makes the table of what is owed if the index has none (an index written before vectors could come later).
+pub fn ensure_owed(conn: &Connection) -> Result<()> {
+    conn.execute_batch(OWED_TABLE)?;
+    Ok(())
+}
+
+/// Deletes the debts that no stretch backs: a content that is gone, or a stretch that has its vector or does not
+/// exist. Rows an engine without the trigger left behind end up here. Returns how many were deleted.
+pub fn drop_stale_owed(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM owed WHERE NOT EXISTS (
+             SELECT 1 FROM stretches s
+             WHERE s.content = owed.content AND s.ordinal = owed.ordinal AND s.vec_row IS NULL)",
+        [],
+    )?)
+}
+
 pub fn create(conn: &Connection, fingerprint: &str, generation: u64) -> Result<()> {
     conn.execute_batch(&format!(
         "
@@ -85,6 +118,8 @@ pub fn create(conn: &Connection, fingerprint: &str, generation: u64) -> Result<(
         -- Contents no file points at. Their rows are out of every scan, and their words out of every keyword hit, from the
         -- moment the last file leaves; commits delete a few at a time, `purge_unreferenced` the rest.
         CREATE TABLE orphans(content INTEGER PRIMARY KEY) WITHOUT ROWID;
+
+        {OWED_TABLE}
 
         -- Rows of the vector file whose stretch is gone, until a compaction takes them out.
         CREATE TABLE dead_rows(row INTEGER PRIMARY KEY) WITHOUT ROWID;

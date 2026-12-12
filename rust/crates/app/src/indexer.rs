@@ -1,22 +1,32 @@
-//! Indexing: the files waiting in the index are read, their content told apart by hash, cut, encoded and committed.
+//! Indexing in two stages. The files waiting in the index are read, told apart by hash and cut, and their words are
+//! committed: the files are found by what they say. Then the stretches that still owe a vector are encoded, and the
+//! vectors are committed.
 //!
 //! ```text
+//!  1. WORDS (no model)
 //!  pending files ─► reader thread ─► (2 ready) ─► this thread: known? ─ yes ─► link the file. Done.
 //!                   open, check,                                │ no
 //!                   read, BLAKE3                                ▼
-//!                                              cut ─► stretches waiting for the encoder
-//!                                                          │   the governor is asked before EVERY batch
-//!                                                          ▼
-//!                                         commit: contents, stretches, vectors and links, one transaction
+//!                                              cut ─► commit: contents, stretches (no vector yet), their words
+//!                                                           and links, one transaction; the stretches that are
+//!                                                           meant to have a vector are listed as owed
+//!  2. MEANING (`meaning.rs`)
+//!  owed stretches, read back from the index ─► encoder (the governor is asked before EVERY batch)
+//!                                                  ─► commit: the vectors of whole contents, one transaction
 //! ```
 //!
-//! Files are taken in the order the index lists them (`Writer::pending`), so of two copies the same one is always read
-//! first and gives the title. A commit is made at least every `commit_stretches` stretches or `commit_every`, and a
-//! file's stretches are in one commit or in none: a process killed at any moment leaves an index that the next one
-//! carries on from, and that ends up the same as if nothing had happened.
+//! Breadth first: the words stage runs over every pending file before the meaning stage starts, and a file that
+//! turns up while the meaning stage is at work goes through the words stage first. A fresh file (a person just changed
+//! it) goes through both stages ahead of the rest.
 //!
-//! The encoder is opened late: the first time the governor says Go to a stretch that needs it. A run in which every file
-//! is known, empty or left out never loads the model.
+//! Files are taken in the order the index lists them (`Writer::pending`), so of two copies the same one is always read
+//! first and gives the title. A commit of either stage is made at least every `commit_stretches` stretches or
+//! `commit_every`; a file's words are in one commit or in none, and a content's vectors are in one commit or in none: a
+//! process killed at any moment leaves an index that the next one carries on from, and that ends up the same as if
+//! nothing had happened.
+//!
+//! The encoder is opened late: the first time the governor says Go to a stretch that needs it, in the meaning stage. A
+//! run in which every file is known, empty or left out, or in which only the words stage runs, never loads the model.
 
 use crate::emit::{Sink, event};
 use crate::encoder::{Encoder, EncoderSource};
@@ -24,11 +34,12 @@ use crate::error::{Error, Result};
 use crate::host::Host;
 use crate::identity::Side;
 use crate::index_view::IndexView;
+use crate::meaning::Meaning;
 use crate::read::{self, Read};
 use crate::stretch::{self, Piece, Prepared};
 use crawl::Plan;
 use engine::kinds::FileKind;
-use governor::{BatchCost, Decision, Governor, Waited, Why, Work};
+use governor::{Decision, Governor, Waited, Why, Work};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -46,6 +57,14 @@ const IN_FLIGHT: usize = 7;
 const READY: usize = 2;
 /// Files looked up in the index at a time.
 const PAGE: usize = 256;
+/// Files read and cut between two questions to the governor: the words stage's batch. Small enough that a "not now" is
+/// heard within a fraction of a second at the speed files are read.
+const WORDS_BATCH_FILES: usize = 64;
+/// Files one commit of words takes at most (`store::MAX_BATCH_FILES` is 10,000: this keeps a commit short, so that what
+/// has been read is searchable soon after).
+const MAX_GROUP_FILES: usize = 1000;
+/// Contents whose meaning is wanted first (they came from a fresh file) that are remembered at once.
+pub const MAX_MEANING_FRESH: usize = 10_000;
 /// How many times a file that keeps changing while it is read is tried.
 const TRIES: u32 = 3;
 /// Biggest text file read. Past it: left out and said so. (The crawl has no limit for text; a file this big is data.)
@@ -76,9 +95,12 @@ pub struct Settings {
     pub restarted: bool,
     /// How a file is read. `read::read_file`, except in a test that needs a file to change under the reader.
     pub reader: fn(&std::path::Path, u64) -> Read,
-    /// Called with the writer just before each commit. Nothing, except in a test that needs the index to change between
-    /// the look at what is known and the commit.
+    /// Called with the writer just before each commit of words. Nothing, except in a test that needs the index to change
+    /// between the look at what is known and the commit.
     pub before_commit: fn(&mut Writer),
+    /// The same just before each commit of vectors: a test that needs the index to change between the encoder's batches
+    /// and the commit.
+    pub before_vectors: fn(&mut Writer),
 }
 
 impl Settings {
@@ -99,6 +121,7 @@ impl Settings {
             restarted: false,
             reader: read::read_file,
             before_commit: |_| {},
+            before_vectors: |_| {},
         }
     }
 }
@@ -150,48 +173,30 @@ pub struct RunStats {
     pub busy: Duration,
     /// Whether the model was loaded at all.
     pub model_loaded: bool,
-    /// Commits made.
+    /// Commits made, of words and of vectors.
     pub commits: usize,
+    /// Contents whose vectors were committed (the meaning stage's finished files).
+    pub paid: usize,
 }
 
 struct PieceState {
     first: u32,
     last: u32,
     text: String,
-    prompt: Option<String>,
-    vector: Option<Vec<f32>>,
+    /// The stretch is meant to have a vector, which the meaning stage makes.
+    owed: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum SlotState {
-    /// Stretches still to encode, or to commit.
-    Waiting,
-    /// In the index now.
-    Committed,
-    /// Could not be made; its files fail with this.
-    Failed(String),
-}
-
+/// A content read in this group, to be committed with its words.
 struct Slot {
     key: ContentKey,
     title: String,
     pieces: Vec<PieceState>,
-    /// Pieces that still need a vector.
-    remaining: usize,
-    started: bool,
-    state: SlotState,
-    fresh: bool,
-}
-
-impl Slot {
-    fn complete(&self) -> bool {
-        self.state == SlotState::Waiting && self.remaining == 0
-    }
 }
 
 enum What {
     /// The file reads as this content.
-    Link { key: ContentKey, known: bool },
+    Link { key: ContentKey },
     /// The file has no content.
     Mark { state: State, detail: String },
 }
@@ -207,13 +212,14 @@ struct Entry {
     stamp: Option<(u64, i64)>,
 }
 
+/// What has been read and not yet committed: one commit's worth, at most `Settings::commit_stretches` stretches,
+/// `MAX_GROUP_FILES` files and `Settings::commit_every` old.
 #[derive(Default)]
-struct Group {
+pub(crate) struct Group {
     slots: Vec<Slot>,
     keys: HashMap<ContentKey, usize>,
     entries: Vec<Entry>,
-    queue: VecDeque<(usize, usize)>,
-    /// Stretches that wait for the encoder, or were encoded since the last commit.
+    /// Stretches in the slots.
     stretches: usize,
     since: Option<Duration>,
 }
@@ -222,6 +228,14 @@ impl Group {
     fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.slots.is_empty()
     }
+}
+
+/// Contents whose meaning goes first because a person just changed the file they came from. At most
+/// `MAX_MEANING_FRESH`.
+#[derive(Default)]
+pub(crate) struct MeaningFresh {
+    pub(crate) list: VecDeque<i64>,
+    pub(crate) set: HashSet<i64>,
 }
 
 /// A file taken back from the reader.
@@ -244,6 +258,7 @@ pub struct SideState {
     fresh_set: HashSet<String>,
     parked: HashSet<String>,
     pass: (usize, usize),
+    meaning_fresh: MeaningFresh,
 }
 
 /// The indexer. `S` makes the encoder when it is first needed, `H` is the computer.
@@ -274,6 +289,7 @@ pub struct Indexer<S: EncoderSource, H: Host> {
     /// Paths to read first (just changed), in order.
     pub fresh: Vec<String>,
     fresh_set: HashSet<String>,
+    pub(crate) meaning_fresh: MeaningFresh,
     /// Every file is fresh (`index`: the person asked for all of it, so no list of paths is kept).
     pub all_fresh: bool,
     parked: HashSet<String>,
@@ -282,7 +298,10 @@ pub struct Indexer<S: EncoderSource, H: Host> {
     /// Files done and files in the pass, across runs (a sync between runs must not start a bar over).
     pub pass: (usize, usize),
     waited_with_model: Duration,
-    last_commit: Duration,
+    pub(crate) last_commit: Duration,
+    /// The last exact count of contents waiting for their vectors: when it was taken, what it was, and how many contents
+    /// had been paid by then (`meaning.rs`). The count reads every debt, so it is not taken after every payment.
+    pub(crate) waiting_seen: Option<(Duration, u64, u64)>,
     held_said: Option<Why>,
     /// Files handed out in this run and not finished.
     handed: HashSet<String>,
@@ -292,7 +311,6 @@ pub struct Indexer<S: EncoderSource, H: Host> {
     tries: HashMap<String, u32>,
     /// Paths the store left pending at the last commit: to be read again.
     again: Vec<String>,
-    ended: Option<RunEnd>,
 }
 
 /// Whether a side has a fresh file that can be read now: one the index still lists as waiting and that was not given up
@@ -325,6 +343,18 @@ fn runnable_fresh(
         fresh.retain(|p| set.contains(p));
     }
     Ok(runnable)
+}
+
+/// Whether the contents whose meaning goes first still owe it: the ones that don't are dropped from the front of the list.
+fn meaning_fresh_pending(writer: &Writer, fresh: &mut MeaningFresh) -> Result<bool> {
+    while let Some(&id) = fresh.list.front() {
+        if writer.owes(id)? {
+            return Ok(true);
+        }
+        fresh.list.pop_front();
+        fresh.set.remove(&id);
+    }
+    Ok(false)
 }
 
 fn kind_of(name: &str) -> Option<FileKind> {
@@ -370,18 +400,19 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             shared,
             fresh: Vec::new(),
             fresh_set: HashSet::new(),
+            meaning_fresh: MeaningFresh::default(),
             all_fresh: false,
             parked: HashSet::new(),
             stats: RunStats::default(),
             pass: (0, 0),
             waited_with_model: Duration::ZERO,
             last_commit: Duration::ZERO,
+            waiting_seen: None,
             held_said: None,
             handed: HashSet::new(),
             stamp_now: None,
             tries: HashMap::new(),
             again: Vec::new(),
-            ended: None,
         }
     }
 
@@ -400,6 +431,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         std::mem::swap(&mut self.fresh_set, &mut other.fresh_set);
         std::mem::swap(&mut self.parked, &mut other.parked);
         std::mem::swap(&mut self.pass, &mut other.pass);
+        std::mem::swap(&mut self.meaning_fresh, &mut other.meaning_fresh);
         std::mem::swap(&mut self.side, &mut other.side);
     }
 
@@ -414,6 +446,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             fresh_set: HashSet::new(),
             parked: HashSet::new(),
             pass: (0, 0),
+            meaning_fresh: MeaningFresh::default(),
         });
     }
 
@@ -445,7 +478,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
 
     /// Whether this side has files a person just changed that can be read now: waiting, and not given up on in this
     /// sync. Paths that left (deleted, finished) are forgotten on the way.
-    pub fn has_fresh(&mut self) -> Result<bool> {
+    pub fn has_fresh_words(&mut self) -> Result<bool> {
         runnable_fresh(
             &self.writer,
             &mut self.fresh,
@@ -454,28 +487,41 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         )
     }
 
-    /// Whether the other side has such files. Only those count: a path that will never be read (deleted or moved
-    /// before its turn, or given up on) must not make a run give way to a side that has nothing to run.
+    /// Whether this side has fresh work of either stage: such a file waiting to be read, or a content from one that
+    /// still owes its vectors.
+    pub fn has_fresh(&mut self) -> Result<bool> {
+        Ok(
+            self.has_fresh_words()?
+                || meaning_fresh_pending(&self.writer, &mut self.meaning_fresh)?,
+        )
+    }
+
+    /// Whether the other side has such work. Only fresh files that can run count: a path that will never be read (deleted
+    /// or moved before its turn, or given up on) must not make a run give way to a side that has nothing to run.
     pub fn other_has_fresh(&mut self) -> Result<bool> {
         match self.spare.as_mut() {
-            Some(other) => runnable_fresh(
-                &other.writer,
-                &mut other.fresh,
-                &mut other.fresh_set,
-                &other.parked,
-            ),
+            Some(other) => {
+                Ok(runnable_fresh(
+                    &other.writer,
+                    &mut other.fresh,
+                    &mut other.fresh_set,
+                    &other.parked,
+                )? || meaning_fresh_pending(&other.writer, &mut other.meaning_fresh)?)
+            }
             None => Ok(false),
         }
     }
 
-    /// Whether the other side has any file waiting to be read, fresh or not (not the ones given up on in this sync).
+    /// Whether the other side has anything waiting: a file to be read, fresh or not (not the ones given up on in this
+    /// sync), or a content that owes its vectors.
     pub fn other_has_work(&self) -> Result<bool> {
         match self.spare.as_ref() {
             Some(other) => {
                 let page = other
                     .writer
                     .pending(other.parked.len().saturating_add(1), None)?;
-                Ok(page.iter().any(|f| !other.parked.contains(&f.path)))
+                Ok(page.iter().any(|f| !other.parked.contains(&f.path))
+                    || other.writer.has_owed()?)
             }
             None => Ok(false),
         }
@@ -524,7 +570,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
     }
 
-    fn say(&self, name: &str, fields: Value) {
+    pub(crate) fn say(&self, name: &str, fields: Value) {
         self.sink.emit(&event(name, fields));
     }
 
@@ -540,23 +586,83 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
     }
 
-    /// Whether any file other than the ones given up on this run is waiting.
-    pub fn has_work(&self) -> Result<bool> {
+    /// Whether any file other than the ones given up on this run is waiting to be read.
+    pub fn has_pending(&self) -> Result<bool> {
         let page = self
             .writer
             .pending(self.parked.len().saturating_add(1), None)?;
         Ok(page.iter().any(|f| !self.parked.contains(&f.path)))
     }
 
-    /// Reads, cuts, encodes and commits every file that waits, until none is left or something says to stop.
+    /// Whether anything waits in this index: a file to be read (other than the ones given up on this run), or a content
+    /// whose vectors are still to be made. A folder is done when this is false.
+    pub fn has_work(&self) -> Result<bool> {
+        Ok(self.has_pending()? || self.writer.has_owed()?)
+    }
+
+    /// Whether the words stage has something it may do now: files waiting, all of them with backfill on, only the fresh
+    /// ones without it.
+    pub(crate) fn words_runnable(&mut self) -> Result<bool> {
+        if self.shared.backfill.load(Ordering::SeqCst) {
+            self.has_pending()
+        } else {
+            self.has_fresh_words()
+        }
+    }
+
+    /// Reads and cuts every file that waits and commits their words, then encodes what is owed and commits the vectors,
+    /// until nothing is left or something says to stop. A file that turns up meanwhile is read before more is encoded.
     pub fn run(&mut self) -> Result<RunEnd> {
         self.handed.clear();
         self.fresh.retain(|p| self.fresh_set.contains(p));
         self.tries.clear();
         self.again.clear();
-        self.ended = None;
+        // The meaning stage gave way to files that turned up: if the words stage then gets nowhere with them (nothing
+        // finished, nothing committed), the run ends rather than go back and forth.
+        let mut came_back_for_words = false;
+        let end = loop {
+            let before = (
+                self.stats.commits,
+                self.stats.states.values().sum::<usize>(),
+            );
+            let words = self.words_stage()?;
+            let after = (
+                self.stats.commits,
+                self.stats.states.values().sum::<usize>(),
+            );
+            if !matches!(words, RunEnd::Done | RunEnd::BackfillOff)
+                || !self.source.available()
+                || (came_back_for_words && before == after)
+            {
+                break words;
+            }
+            let backfill = self.shared.backfill.load(Ordering::SeqCst);
+            match self.meaning_stage(!backfill)? {
+                Meaning::MoreWords => came_back_for_words = true,
+                Meaning::Done => {
+                    let backlog_left = !self.shared.backfill.load(Ordering::SeqCst)
+                        && (self.has_pending()? || self.writer.has_owed()?);
+                    break if backlog_left {
+                        RunEnd::BackfillOff
+                    } else {
+                        RunEnd::Done
+                    };
+                }
+                Meaning::End(end) => break end,
+            }
+        };
+        // A run that ends because the queue is empty, or because only backlog is left, has read every fresh file
+        // that was pending.
+        if matches!(end, RunEnd::Done | RunEnd::BackfillOff) {
+            self.forget_fresh();
+        }
+        Ok(end)
+    }
+
+    /// The words stage: every file that waits is read, cut and committed, until none is left or something says to stop.
+    fn words_stage(&mut self) -> Result<RunEnd> {
         let reader = self.settings.reader;
-        let end = std::thread::scope(|scope| -> Result<RunEnd> {
+        std::thread::scope(|scope| -> Result<RunEnd> {
             let (job_tx, job_rx) = mpsc::sync_channel::<(FileInfo, u64)>(IN_FLIGHT);
             let (back_tx, back_rx) = mpsc::sync_channel::<Back>(READY);
             scope.spawn(move || {
@@ -571,13 +677,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 }
             });
             self.drive(job_tx, back_rx)
-        });
-        // A run that ends because the queue is empty, or because only backlog is left, has read every fresh file
-        // that was pending.
-        if matches!(end, Ok(RunEnd::Done | RunEnd::BackfillOff)) {
-            self.forget_fresh();
-        }
-        end
+        })
     }
 
     fn drive(
@@ -591,11 +691,14 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         let mut in_flight = 0usize;
         let mut exhausted = false;
         let mut fresh_next = 0usize;
+        // Files that may still be handed to the reader before the governor is asked again.
+        let mut budget = 0usize;
+        let mut budget_work = Work::Backlog;
         let began = self.host.now();
         self.last_commit = began;
         loop {
             if self.shared.stop.is_stopped() {
-                self.commit(&mut group)?;
+                self.commit_words(&mut group)?;
                 return Ok(RunEnd::Stopped);
             }
             // A sync waits for a moment between two commits, and for the run to have had a little time.
@@ -641,15 +744,44 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 && in_flight == 0
                 && ahead.front().is_some_and(|f| !self.is_fresh(&f.path))
             {
-                self.flush(&mut group)?;
-                return Ok(self.ended.take().unwrap_or(RunEnd::BackfillOff));
+                self.commit_words(&mut group)?;
+                return Ok(RunEnd::BackfillOff);
             }
             while in_flight < IN_FLIGHT {
+                let Some(next) = ahead.front() else { break };
+                let work = if self.is_fresh(&next.path) {
+                    Work::Fresh
+                } else {
+                    Work::Backlog
+                };
+                // A leave given for a fresh file doesn't cover the backlog behind it: the gates it passed may be shut
+                // to the backlog.
+                if budget == 0 || (work == Work::Backlog && budget_work == Work::Fresh) {
+                    // The governor's leave for the next files to be read and cut. What has been read is committed
+                    // first if it has to wait for the answer.
+                    match self.ask_stage(work, Stage::Words, Some(&mut group))? {
+                        Asked::Go { .. } => {
+                            budget = WORDS_BATCH_FILES;
+                            budget_work = work;
+                        }
+                        Asked::Restart(_) => {
+                            self.commit_words(&mut group)?;
+                            return Ok(RunEnd::Restart);
+                        }
+                        Asked::End(end) => {
+                            self.commit_words(&mut group)?;
+                            return Ok(end);
+                        }
+                    }
+                }
                 let Some(info) = ahead.pop_front() else { break };
                 let kind = kind_of(&info.kind).unwrap_or(FileKind::Doc);
                 let limit = self.limit_for(kind, &info.path);
                 match job_tx.try_send((info, limit)) {
-                    Ok(()) => in_flight += 1,
+                    Ok(()) => {
+                        in_flight += 1;
+                        budget -= 1;
+                    }
                     Err(TrySendError::Full((info, _))) => {
                         ahead.push_front(info);
                         break;
@@ -660,9 +792,9 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 }
             }
             if in_flight == 0 && ahead.is_empty() && retry.is_empty() && exhausted {
-                self.flush(&mut group)?;
-                if self.again.is_empty() || self.ended.is_some() {
-                    return Ok(self.ended.take().unwrap_or(RunEnd::Done));
+                self.commit_words(&mut group)?;
+                if self.again.is_empty() {
+                    return Ok(RunEnd::Done);
                 }
                 continue;
             }
@@ -700,11 +832,12 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             let late = group
                 .since
                 .is_some_and(|s| self.host.now().saturating_sub(s) >= self.settings.commit_every);
-            if !group.is_empty() && (group.stretches >= self.settings.commit_stretches || late) {
-                self.flush(&mut group)?;
-                if let Some(end) = self.ended.take() {
-                    return Ok(end);
-                }
+            if !group.is_empty()
+                && (group.stretches >= self.settings.commit_stretches
+                    || group.entries.len() >= MAX_GROUP_FILES
+                    || late)
+            {
+                self.commit_words(&mut group)?;
             }
         }
     }
@@ -777,27 +910,8 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     hash,
                     variant: stretch::variant(kind, &info.path),
                 };
-                if let Some(&slot) = group.keys.get(&key) {
+                if group.keys.contains_key(&key) {
                     // The same bytes as a file already taken in this group: one content for both.
-                    self.stats.duplicates += 1;
-                    match group.slots[slot].state.clone() {
-                        SlotState::Failed(why) => {
-                            self.add_mark(group, info, fresh, State::Failed, why)
-                        }
-                        state => self.add_link(
-                            group,
-                            info,
-                            kind,
-                            fresh,
-                            key,
-                            state == SlotState::Committed,
-                            "a copy of a file just read".into(),
-                            None,
-                        ),
-                    }
-                    return Ok(());
-                }
-                if self.writer.known(&key)?.is_some() {
                     self.stats.duplicates += 1;
                     self.add_link(
                         group,
@@ -805,10 +919,14 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                         kind,
                         fresh,
                         key,
-                        true,
-                        "already read".into(),
+                        "a copy of a file just read".into(),
                         None,
                     );
+                    return Ok(());
+                }
+                if self.writer.known(&key)?.is_some() {
+                    self.stats.duplicates += 1;
+                    self.add_link(group, info, kind, fresh, key, "already read".into(), None);
                     return Ok(());
                 }
                 let prepared = stretch::prepare(
@@ -834,28 +952,20 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                         note,
                         detail,
                     } => {
-                        let index = group.slots.len();
-                        let wanted: Vec<usize> = pieces
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| p.prompt.is_some())
-                            .map(|(i, _)| i)
-                            .collect();
-                        group.stretches += pieces.len();
-                        for &p in &wanted {
-                            group.queue.push_back((index, p));
+                        // One commit takes at most `MAX_BATCH_STRETCHES` stretches: what is waiting goes first if this
+                        // content would not fit beside it.
+                        if group.stretches + pieces.len() > store::MAX_BATCH_STRETCHES {
+                            self.commit_words(group)?;
                         }
+                        let index = group.slots.len();
+                        group.stretches += pieces.len();
                         group.slots.push(Slot {
                             key: key.clone(),
                             title,
-                            remaining: wanted.len(),
                             pieces: pieces.into_iter().map(piece_state).collect(),
-                            started: false,
-                            state: SlotState::Waiting,
-                            fresh,
                         });
                         group.keys.insert(key.clone(), index);
-                        self.add_link(group, info, kind, fresh, key, false, note, detail);
+                        self.add_link(group, info, kind, fresh, key, note, detail);
                     }
                 }
             }
@@ -871,7 +981,6 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         kind: FileKind,
         fresh: bool,
         key: ContentKey,
-        known: bool,
         note: String,
         detail: Option<String>,
     ) {
@@ -879,7 +988,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             path: info.path,
             kind,
             fresh,
-            what: What::Link { key, known },
+            what: What::Link { key },
             note,
             detail,
             stamp: self.stamp_now.take(),
@@ -910,10 +1019,18 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         group.since.get_or_insert(self.host.now());
     }
 
-    // ----- encoding ------------------------------------------------------------------------------------------------
+    // ----- asking the governor ---------------------------------------------------------------------------------------
 
-    /// What the governor said, with waiting done: Go, or the reason the run ends.
-    pub(crate) fn ask(&mut self, work: Work) -> Result<Asked> {
+    /// What the governor said, with waiting done: Go, or the reason the run ends. `Stage::Words` is the leave to read and
+    /// cut files (no share of the graphics chip is taken); if it has to wait and `group` holds what was read, that is
+    /// committed first, since its words don't need the leave to be found. `Stage::Meaning` is the leave for one batch
+    /// for the encoder.
+    pub(crate) fn ask_stage(
+        &mut self,
+        work: Work,
+        stage: Stage,
+        mut group: Option<&mut Group>,
+    ) -> Result<Asked> {
         loop {
             if self.shared.stop.is_stopped() {
                 return Ok(Asked::End(RunEnd::Stopped));
@@ -921,7 +1038,11 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             let readings = self
                 .host
                 .readings(self.settings.limits.quiet_when_person_active);
-            let decision = self.governor.before_batch(&readings, self.host.now(), work);
+            let now = self.host.now();
+            let decision = match stage {
+                Stage::Words => self.governor.before_words(&readings, now, work),
+                Stage::Meaning => self.governor.before_batch(&readings, now, work),
+            };
             match decision {
                 Decision::Go {
                     max_tokens_in_batch,
@@ -940,11 +1061,17 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     }
                 }
                 Decision::Wait { recheck, why } => {
+                    if let Some(group) = group.as_deref_mut() {
+                        self.commit_words(group)?;
+                    }
                     if self.held_said != Some(why) {
                         self.held_said = Some(why);
                         self.say(
                             "held",
-                            json!({"why": why.to_string(), "model": self.encoder.is_some()}),
+                            json!({
+                                "why": why.to_string(), "model": self.encoder.is_some(),
+                                "stage": stage.name(),
+                            }),
                         );
                     }
                     // With the model loaded, a wait that has lasted as long as allowed ends the process: a fresh one
@@ -1050,176 +1177,24 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         Ok(())
     }
 
-    /// One batch: stretches from the front of the queue, packed up to `max_tokens` (a longer one alone, and at most the
-    /// encoder's number of texts), run once.
-    fn encode_step(&mut self, group: &mut Group, max_tokens: u32, threads: u32) -> Result<()> {
-        self.ensure_encoder(threads)?;
-        let Some(encoder) = self.encoder.as_mut() else {
-            return Err(Error::Encoder("the encoder isn't loaded".into()));
-        };
-        let cap = encoder.max_texts().max(1);
-        let mut picked: Vec<(usize, usize)> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
-        let mut sum = 0usize;
-        while let Some(&(c, p)) = group.queue.front() {
-            if group.slots[c].state != SlotState::Waiting {
-                group.queue.pop_front();
-                continue;
-            }
-            let Some(prompt) = group.slots[c].pieces[p].prompt.clone() else {
-                group.queue.pop_front();
-                continue;
-            };
-            let n = match encoder.token_count(&prompt) {
-                Ok(n) => n,
-                Err(e) => {
-                    group.queue.pop_front();
-                    fail_slot(
-                        group,
-                        c,
-                        format!("the encoder refused a stretch: {}", e.message),
-                    );
-                    continue;
-                }
-            };
-            if !picked.is_empty() && (picked.len() >= cap || sum + n > max_tokens as usize) {
-                break;
-            }
-            group.queue.pop_front();
-            picked.push((c, p));
-            texts.push(prompt);
-            sum += n;
-            if n > max_tokens as usize {
-                break;
-            }
-        }
-        if picked.is_empty() {
+    // ----- committing words ---------------------------------------------------------------------------------------
+
+    /// Everything read so far goes to the index in one transaction: the contents with their stretches (no vectors; the
+    /// ones meant to have one are listed as owed), their words, and where each file ends up.
+    fn commit_words(&mut self, group: &mut Group) -> Result<()> {
+        if group.is_empty() {
             return Ok(());
         }
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let began = self.host.now();
-        match encoder.embed(&refs) {
-            Ok(done) => {
-                if done.vectors.len() != picked.len() {
-                    return Err(Error::Encoder(format!(
-                        "{} vectors came back for {} texts",
-                        done.vectors.len(),
-                        picked.len()
-                    )));
-                }
-                for ((c, p), vector) in picked.iter().zip(done.vectors) {
-                    let slot = &mut group.slots[*c];
-                    slot.pieces[*p].vector = Some(vector);
-                    slot.remaining = slot.remaining.saturating_sub(1);
-                    slot.started = true;
-                }
-                self.stats.batches += 1;
-                self.stats.encoded += picked.len();
-                self.stats.tokens += done.tokens;
-                self.stats.busy += done.process_time;
-                let now = self.host.now();
-                let readings = self
-                    .host
-                    .readings(self.settings.limits.quiet_when_person_active);
-                self.governor.after_batch(
-                    BatchCost {
-                        wall: now.saturating_sub(began),
-                        process_time: done.process_time,
-                        tokens: u32::try_from(done.tokens).unwrap_or(u32::MAX),
-                    },
-                    &readings,
-                    now,
-                );
-                Ok(())
-            }
-            Err(failure) => match failure.text.and_then(|i| picked.get(i).copied()) {
-                Some((c, _)) => {
-                    // One stretch was refused (a vector of zeros, say): its file fails with the reason, and the other
-                    // stretches of the batch go back to the front of the queue.
-                    for item in picked.into_iter().rev() {
-                        if item.0 != c {
-                            group.queue.push_front(item);
-                        }
-                    }
-                    fail_slot(
-                        group,
-                        c,
-                        format!("the encoder refused a stretch: {}", failure.message),
-                    );
-                    Ok(())
-                }
-                None => Err(Error::Encoder(failure.message)),
-            },
-        }
-    }
-
-    /// Encodes everything that waits in `group`, asking the governor before every batch. `Some(end)`: the run has to
-    /// end before the queue is empty.
-    fn encode_all(&mut self, group: &mut Group) -> Result<Option<RunEnd>> {
-        while !group.queue.is_empty() {
-            let work = match group.queue.front() {
-                Some(&(c, _)) if group.slots[c].fresh => Work::Fresh,
-                _ => Work::Backlog,
-            };
-            match self.ask(work)? {
-                Asked::Go { tokens, threads } => {
-                    self.encode_step(group, tokens, threads)?;
-                    let now = self.host.now();
-                    if now.saturating_sub(self.last_commit) >= self.settings.commit_every {
-                        self.commit(group)?;
-                    }
-                }
-                Asked::Restart(finish) => {
-                    self.finish_open(group, finish)?;
-                    return Ok(Some(RunEnd::Restart));
-                }
-                Asked::End(end) => return Ok(Some(end)),
-            }
-        }
-        Ok(None)
-    }
-
-    /// The stretches of the files the encoder has started on, in batches of at most `tokens`, no resting.
-    fn finish_open(&mut self, group: &mut Group, tokens: u32) -> Result<()> {
-        let open: HashSet<usize> = group
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.started && s.remaining > 0 && s.state == SlotState::Waiting)
-            .map(|(i, _)| i)
-            .collect();
-        if open.is_empty() {
-            return Ok(());
-        }
-        let (mine, rest): (VecDeque<_>, VecDeque<_>) =
-            group.queue.drain(..).partition(|(c, _)| open.contains(c));
-        group.queue = mine;
-        let threads = self.settings.limits.threads;
-        while !group.queue.is_empty() {
-            self.encode_step(group, tokens.max(governor::MIN_BATCH_TOKENS), threads)?;
-        }
-        group.queue = rest;
-        Ok(())
-    }
-
-    // ----- committing ----------------------------------------------------------------------------------------------
-
-    /// Whatever is whole in `group` goes to the index in one transaction; what isn't stays.
-    fn commit(&mut self, group: &mut Group) -> Result<()> {
         let mut batch = Batch::default();
-        let mut went: Vec<usize> = Vec::new();
-        for (index, slot) in group.slots.iter_mut().enumerate() {
-            if !slot.complete() {
-                continue;
-            }
-            went.push(index);
+        for slot in &mut group.slots {
             let stretches = std::mem::take(&mut slot.pieces)
                 .into_iter()
                 .map(|p| NewStretch {
                     first_line: p.first,
                     last_line: p.last,
                     text: p.text,
-                    vector: p.vector,
+                    vector: None,
+                    owed: p.owed,
                 })
                 .collect();
             batch.contents.push(NewContent {
@@ -1228,116 +1203,100 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 stretches,
             });
         }
-        let mut ready = vec![false; group.entries.len()];
-        for (i, entry) in group.entries.iter().enumerate() {
-            ready[i] = match &entry.what {
-                What::Mark { .. } | What::Link { known: true, .. } => true,
-                What::Link { key, .. } => group.keys.get(key).is_some_and(|&s| {
-                    group.slots[s].state != SlotState::Waiting || group.slots[s].complete()
-                }),
-            };
-            if !ready[i] {
-                continue;
-            }
+        for entry in &group.entries {
             let outcome = match &entry.what {
                 What::Mark { state, detail } => Outcome::Mark {
                     state: *state,
                     detail: Some(detail.clone()),
                 },
-                What::Link { key, .. } => {
-                    let failed = group
-                        .keys
-                        .get(key)
-                        .and_then(|&s| match &group.slots[s].state {
-                            SlotState::Failed(why) => Some(why.clone()),
-                            _ => None,
-                        });
-                    match failed {
-                        Some(why) => Outcome::Mark {
-                            state: State::Failed,
-                            detail: Some(why),
-                        },
-                        None => Outcome::Content(key.clone()),
-                    }
-                }
+                What::Link { key } => Outcome::Content(key.clone()),
             };
             batch.files.push(FileOutcome {
                 path: entry.path.clone(),
                 outcome,
             });
         }
-        if batch.files.is_empty() && batch.contents.is_empty() {
-            self.last_commit = self.host.now();
-            return Ok(());
-        }
         let read: HashMap<String, (u64, i64)> = group
             .entries
             .iter()
-            .zip(&ready)
-            .filter(|(_, ready)| **ready)
-            .filter_map(|(entry, _)| entry.stamp.map(|stamp| (entry.path.clone(), stamp)))
+            .filter_map(|entry| entry.stamp.map(|stamp| (entry.path.clone(), stamp)))
             .collect();
         let report = self.commit_batch(&batch, &read)?;
         self.stats.commits += 1;
         self.last_commit = self.host.now();
-        for index in went {
-            group.slots[index].state = SlotState::Committed;
-            group.slots[index].remaining = 0;
-        }
         let left_pending = report.files_changed + report.files_content_gone > 0;
         let entries = std::mem::take(&mut group.entries);
-        for (entry, ready) in entries.into_iter().zip(ready) {
-            if ready {
-                // The store left a file pending when it changed after it was read or its content went (purged): it is
-                // read again, a few times, instead of being called done.
-                if left_pending
-                    && matches!(self.writer.file(&entry.path)?, Some(f) if f.state == State::Pending)
-                {
-                    self.handed.remove(&entry.path);
-                    self.again.push(entry.path);
-                    // The record of the file is out of date: a sync updates it.
-                    self.shared.sync.store(true, Ordering::SeqCst);
-                    continue;
-                }
-                self.finished(&group.slots, &group.keys, entry);
-            } else {
-                group.entries.push(entry);
+        let fresh_links: Vec<ContentKey> = entries
+            .iter()
+            .filter(|e| e.fresh && !self.all_fresh)
+            .filter_map(|e| match &e.what {
+                What::Link { key } => Some(key.clone()),
+                What::Mark { .. } => None,
+            })
+            .collect();
+        *group = Group::default();
+        let mut words_done = 0usize;
+        for entry in entries {
+            // The store left a file pending when it changed after it was read or its content went (purged): it is
+            // read again, a few times, instead of being called done.
+            if left_pending
+                && matches!(self.writer.file(&entry.path)?, Some(f) if f.state == State::Pending)
+            {
+                self.handed.remove(&entry.path);
+                self.again.push(entry.path);
+                // The record of the file is out of date: a sync updates it.
+                self.shared.sync.store(true, Ordering::SeqCst);
+                continue;
             }
+            self.finished(entry);
+            words_done += 1;
         }
-        if group.entries.is_empty() && group.queue.is_empty() {
-            *group = Group::default();
-        } else {
-            group.since = Some(self.host.now());
-            // Links made from now on to a committed content are known ones.
-            for entry in &mut group.entries {
-                if let What::Link { key, known } = &mut entry.what
-                    && group
-                        .keys
-                        .get(key)
-                        .is_some_and(|&s| group.slots[s].state == SlotState::Committed)
-                {
-                    *known = true;
-                }
+        // Words that were committed are progress for a restarted process that meets the memory limit while it reads.
+        self.governor.words_committed(words_done);
+        // The meaning of what a person just changed is made before the rest's.
+        for key in fresh_links {
+            if let Some(id) = self.writer.known(&key)?
+                && self.meaning_fresh.list.len() < MAX_MEANING_FRESH
+                && self.writer.owes(id)?
+                && self.meaning_fresh.set.insert(id)
+            {
+                self.meaning_fresh.list.push_back(id);
             }
         }
         Ok(())
     }
 
-    /// Writes a batch. A full disk pauses the run with an event, and tries again until there is room (or a stop).
+    /// Writes a batch of words. A full disk pauses the run with an event, and tries again until there is room (or a stop).
     fn commit_batch(
         &mut self,
         batch: &Batch,
         read: &HashMap<String, (u64, i64)>,
     ) -> Result<store::CommitReport> {
-        let mut said = false;
         (self.settings.before_commit)(&mut self.writer);
+        self.when_there_is_room(|writer| writer.commit_expecting(batch, read))
+    }
+
+    /// Writes the vectors of whole contents, with the same patience for a full disk.
+    pub(crate) fn write_vectors(
+        &mut self,
+        vectors: &[store::NewVectors],
+    ) -> Result<store::VectorsReport> {
+        self.when_there_is_room(|writer| writer.commit_vectors(vectors))
+    }
+
+    /// Runs a write, and if the disk is full says so and tries again every few seconds until there is room (or a stop).
+    fn when_there_is_room<T>(
+        &mut self,
+        mut write: impl FnMut(&mut Writer) -> store::Result<T>,
+    ) -> Result<T> {
+        let mut said = false;
         loop {
-            match self.writer.commit_expecting(batch, read) {
-                Ok(report) => {
+            match write(&mut self.writer) {
+                Ok(done) => {
                     if said {
                         self.say("resumed", json!({"why": "There is room on the disk again"}));
                     }
-                    return Ok(report);
+                    return Ok(done);
                 }
                 Err(store::Error::DiskFull) => {
                     if !said {
@@ -1360,16 +1319,14 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
     }
 
-    fn finished(&mut self, slots: &[Slot], keys: &HashMap<ContentKey, usize>, entry: Entry) {
+    fn finished(&mut self, entry: Entry) {
         let (state, note) = match &entry.what {
             What::Mark { state, detail } => (*state, detail.clone()),
-            What::Link { key, .. } => match keys.get(key).map(|&s| &slots[s].state) {
-                Some(SlotState::Failed(why)) => (State::Failed, why.clone()),
-                _ => (State::Done, entry.note.clone()),
-            },
+            What::Link { .. } => (State::Done, entry.note.clone()),
         };
-        // The governor counts finished files to tell a restart that makes progress from one that doesn't.
-        self.governor.file_finished();
+        // The governor's count for the encoder's gates, which tells a restart that makes progress from one that doesn't,
+        // is of contents whose vectors were committed (`meaning.rs`); words committed count only where the limit is met
+        // while reading (`commit_words`).
         let state_name = state.as_str();
         *self.stats.states.entry(state_name.to_owned()).or_default() += 1;
         self.pass.0 += 1;
@@ -1389,17 +1346,23 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             }),
         );
     }
+}
 
-    /// Everything in the group to the index: encode what waits, then commit. If the run has to end first, what is
-    /// whole is committed, the rest is read again by the next run, and the reason is in `self.ended`.
-    fn flush(&mut self, group: &mut Group) -> Result<()> {
-        if group.is_empty() {
-            return Ok(());
+/// What a question to the governor is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Files to be read and cut.
+    Words,
+    /// A batch for the encoder.
+    Meaning,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Words => "words",
+            Stage::Meaning => "meaning",
         }
-        if let Some(end) = self.encode_all(group)? {
-            self.ended = Some(end);
-        }
-        self.commit(group)
     }
 }
 
@@ -1420,17 +1383,8 @@ fn piece_state(p: Piece) -> PieceState {
         first: p.first,
         last: p.last,
         text: p.text,
-        prompt: p.prompt,
-        vector: None,
+        owed: p.prompt.is_some(),
     }
-}
-
-fn fail_slot(group: &mut Group, index: usize, why: String) {
-    let slot = &mut group.slots[index];
-    slot.state = SlotState::Failed(why);
-    slot.remaining = 0;
-    slot.pieces = Vec::new();
-    group.queue.retain(|&(c, _)| c != index);
 }
 
 #[cfg(test)]

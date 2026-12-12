@@ -184,6 +184,7 @@ fn a_component_that_is_infinite_as_float16_is_refused_before_anything_is_written
             key: key(1),
             title: None,
             stretches: vec![store::NewStretch {
+                owed: false,
                 first_line: 1,
                 last_line: 1,
                 text: "big".into(),

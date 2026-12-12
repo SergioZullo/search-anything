@@ -109,6 +109,7 @@ fn write(dir: &Path, total: usize, per_commit: usize) {
                 title: Some(path.clone()),
                 stretches: (0..count)
                     .map(|i| NewStretch {
+                        owed: false,
                         first_line: (i * 30 + 1) as u32,
                         last_line: (i * 30 + 30) as u32,
                         text: text(&mut rng),
@@ -291,6 +292,7 @@ fn sync(dir: &Path) {
                     title: None,
                     stretches: (0..batch_size)
                         .map(|_| NewStretch {
+                            owed: false,
                             first_line: 1,
                             last_line: 30,
                             text: text(&mut rng),

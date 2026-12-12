@@ -13,6 +13,7 @@ pub mod identity;
 pub mod index_view;
 pub mod indexer;
 pub mod lines;
+pub mod meaning;
 pub mod oneshot;
 pub mod purpose;
 pub mod read;

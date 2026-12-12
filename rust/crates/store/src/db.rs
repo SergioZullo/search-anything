@@ -140,6 +140,7 @@ pub fn counts(conn: &Connection) -> Result<Counts> {
         conn.query_row("SELECT COUNT(*) FROM dead_rows", [], |r| r.get::<_, i64>(0))? as u64;
     c.orphans = conn.query_row("SELECT COUNT(*) FROM orphans", [], |r| r.get::<_, i64>(0))? as u64;
     c.rows = read_position(conn)?.rows;
+    c.owed = owed_contents(conn)?;
     // Rows a scan sees: not dead, and not those of contents nobody points at. Every row is one or the other, so this
     // costs a count over the (small) table of orphans.
     let orphan_rows = conn.query_row(
@@ -152,6 +153,41 @@ pub fn counts(conn: &Connection) -> Result<Counts> {
         .saturating_sub(c.dead_rows)
         .saturating_sub(orphan_rows);
     Ok(c)
+}
+
+/// Whether the index has the table of what is owed (one written before vectors could come later has not).
+pub fn has_owed_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owed')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The contents that owe a vector: a row of `owed` counts only when it names a stretch that exists and has no vector,
+/// and the content is one some file points at. (Rows an older engine left behind name neither, and owe nothing.)
+pub const OWING_CONTENTS: &str = "SELECT DISTINCT o.content AS content FROM owed o
+         CROSS JOIN stretches s ON s.content = o.content AND s.ordinal = o.ordinal AND s.vec_row IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = o.content)";
+
+/// What a debt is, as the rows to look at: a row of `owed` that names a stretch with no vector, in a content some file
+/// points at. `owed` is walked first (CROSS JOIN fixes the order): it is the small table when most debts are paid.
+/// For the questions that need one row (`SELECT 1 FROM owed o ...`), not a count of contents.
+pub const OWING_ROWS: &str = "owed o
+         CROSS JOIN stretches s ON s.content = o.content AND s.ordinal = o.ordinal AND s.vec_row IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = o.content)";
+
+/// Contents that owe a vector and that some file still points at.
+pub fn owed_contents(conn: &Connection) -> Result<u64> {
+    if !has_owed_table(conn)? {
+        return Ok(0);
+    }
+    let n: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM ({OWING_CONTENTS})"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(n).unwrap_or(0))
 }
 
 /// Every path of a content, in path order.

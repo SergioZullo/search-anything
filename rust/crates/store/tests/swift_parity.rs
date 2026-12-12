@@ -123,6 +123,7 @@ fn import(swift: &Connection, dir: &Path, home: &str) -> Imported {
         let mut list = Vec::new();
         while let Some(r) = rows.next().unwrap() {
             list.push(NewStretch {
+                owed: false,
                 first_line: r.get::<_, Option<f64>>(0).unwrap().unwrap_or(0.0) as u32,
                 last_line: r.get::<_, Option<f64>>(1).unwrap().unwrap_or(0.0) as u32,
                 text: r.get(2).unwrap(),
@@ -333,6 +334,7 @@ fn the_vector_scan_ranks_like_the_swift_engine() {
             key: key.clone(),
             title: None,
             stretches: vec![NewStretch {
+                owed: false,
                 first_line: 0,
                 last_line: 0,
                 text: r.get(2).unwrap(),

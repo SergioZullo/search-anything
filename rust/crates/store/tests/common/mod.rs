@@ -85,6 +85,7 @@ pub fn content(n: u64, stretches: usize) -> NewContent {
             .map(|i| {
                 let text = text_of(n, i);
                 NewStretch {
+                    owed: false,
                     first_line: (i * 10 + 1) as u32,
                     last_line: (i * 10 + 10) as u32,
                     vector: if i + 1 == stretches && stretches > 1 {
