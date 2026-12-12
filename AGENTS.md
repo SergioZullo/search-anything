@@ -1,6 +1,6 @@
 # Working in this repo
 
-A desktop app that finds files and code by meaning, on this computer only. It is a fork of DigUp being rewritten in
+RayDex is a desktop app that finds files and code by meaning, on this computer only. It is a fork of DigUp being rewritten in
 Rust. Read [ARCHITECTURE.md](ARCHITECTURE.md) for how it fits together, [docs/ROADMAP.md](docs/ROADMAP.md) for what is
 next and [rust/DECISIONS.md](rust/DECISIONS.md) for what has been settled and why.
 

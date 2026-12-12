@@ -1,4 +1,4 @@
-// What a search result says, for the panel and the window of Search Anything's Windows and Linux shell: its place ("p. 3",
+// What a search result says, for the panel and the window of RayDex's Windows and Linux shell: its place ("p. 3",
 // "0:06"), why it matched, its details line, where it is, and the pictures the helper renders for it. The Mac app's
 // Results.swift and Previews.swift are the reference for the words.
 "use strict";
@@ -264,16 +264,16 @@ function renderOf(hit) {
 }
 
 const ICONS = {
-  chevron: '<svg class="chevron" viewBox="0 0 16 16" width="12" height="12"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  play: '<svg viewBox="0 0 20 20"><path d="M5 3 L17 10 L5 17 Z"/></svg>',
-  pause: '<svg viewBox="0 0 20 20"><path d="M5 3 H8.5 V17 H5 Z M11.5 3 H15 V17 H11.5 Z"/></svg>',
-  found: '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15 L20.5 20.5 M10 7 V13 M7 10 H13"/></svg>',
-  words: '<svg viewBox="0 0 24 24"><path d="M4 18 L9 5 L14 18 M5.8 13.5 H12.2 M15.5 11.5 C16.4 10.3 19.8 10 20 12.5 V18 M20 14.5 C17 14 15 15 15.4 16.8 C15.9 18.6 19.2 18.2 20 16"/></svg>',
-  doc: '<svg viewBox="0 0 24 24"><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 15 H16 M9 18 H13"/></svg>',
-  pdf: '<svg viewBox="0 0 24 24"><path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 13 H16 M9 16 H14"/></svg>',
+  chevron: '<svg class="chevron" width="12" height="12" viewBox="0 0 24 24"><path d="M9 5.5 L15.5 12 L9 18.5"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M7.5 5.5 L18 12 L7.5 18.5 Z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M8.5 5.5 V18.5 M15.5 5.5 V18.5"/></svg>',
+  found: '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.25"/><path d="M15.25 15.25 L20 20 M10.5 8 V13 M8 10.5 H13"/></svg>',
+  words: '<svg viewBox="0 0 24 24"><path d="M3.5 18 L8.5 5.5 L13.5 18 M5.4 13.5 H11.6 M15.5 11.5 C16.4 10.3 19.8 10 20 12.5 V18 M20 14.5 C17 14 15 15 15.4 16.8 C15.9 18.6 19.2 18.2 20 16"/></svg>',
+  doc: '<svg viewBox="0 0 24 24"><path d="M7 3.5 H14 L18.5 8 V20.5 H7 Z M14 3.5 V8 H18.5 M9.75 12 H15.75 M9.75 15 H15.75 M9.75 18 H13"/></svg>',
+  pdf: '<svg viewBox="0 0 24 24"><path d="M7 3.5 H14 L18.5 8 V20.5 H7 Z M14 3.5 V8 H18.5 M9.75 13 H15.75 M9.75 16 H14"/></svg>',
   code: '<svg viewBox="0 0 24 24"><path d="M9 7 L4 12 L9 17 M15 7 L20 12 L15 17"/></svg>',
-  audio: '<svg viewBox="0 0 24 24"><path d="M3 12 H5 M7 8 V16 M10 5 V19 M13 9 V15 M16 6 V18 M19 10 V14 M21 12 H22"/></svg>',
-  video: '<svg viewBox="0 0 24 24"><path d="M4 6 H15 V18 H4 Z M15 10 L20 7 V17 L15 14"/></svg>',
-  image: '<svg viewBox="0 0 24 24"><path d="M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"/></svg>',
-  screenshot: '<svg viewBox="0 0 24 24"><path d="M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M9 12 A3 3 0 1 0 15 12 A3 3 0 1 0 9 12"/></svg>',
+  audio: '<svg viewBox="0 0 24 24"><path d="M3 12 H4.5 M7 8.5 V15.5 M10 5.5 V18.5 M13 9 V15 M16 6.5 V17.5 M19 10 V14 M21.5 12 H21"/></svg>',
+  video: '<svg viewBox="0 0 24 24"><rect x="3.5" y="6.5" width="11.5" height="11" rx="2"/><path d="M15 10 L20.5 7 V17 L15 14"/></svg>',
+  image: '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M3.5 16 L9 11 L13 15 L16 12 L20.5 16.5"/><circle cx="15.5" cy="9" r="1.25"/></svg>',
+  screenshot: '<svg viewBox="0 0 24 24"><path d="M4 8.5 V5.5 A1.5 1.5 0 0 1 5.5 4 H8.5 M15.5 4 H18.5 A1.5 1.5 0 0 1 20 5.5 V8.5 M20 15.5 V18.5 A1.5 1.5 0 0 1 18.5 20 H15.5 M8.5 20 H5.5 A1.5 1.5 0 0 1 4 18.5 V15.5"/><circle cx="12" cy="12" r="3"/></svg>',
 };

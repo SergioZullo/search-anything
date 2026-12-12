@@ -1,4 +1,4 @@
-//! Where Search Anything keeps its data, and which model files it uses. The app has a data folder of its own on every
+//! Where RayDex keeps its data, and which model files it uses. The app has a data folder of its own on every
 //! system. DigUp's (a different app, with a real index in it) is never written to: its Models folder may be read, when it
 //! holds the whole model and ours doesn't, so that the 865 MB aren't fetched twice.
 
@@ -54,9 +54,9 @@ fn data_folder_named(os: Os, env: &Env, name: &str, linux_name: &str) -> Option<
     }
 }
 
-/// Search Anything's data folder.
+/// RayDex's data folder.
 pub fn data_folder(os: Os, env: &Env) -> Option<PathBuf> {
-    data_folder_named(os, env, "Search Anything", "search-anything")
+    data_folder_named(os, env, "RayDex", "raydex")
 }
 
 /// DigUp's data folder (only its Models may be looked at).
@@ -115,22 +115,22 @@ mod tests {
 
     #[test]
     fn a_mac_keeps_its_data_in_application_support_and_hides_the_index_from_spotlight() {
-        assert_eq!(data_folder(Os::Mac, &env()), Some("/home/me/Library/Application Support/Search Anything".into()));
+        assert_eq!(data_folder(Os::Mac, &env()), Some("/home/me/Library/Application Support/RayDex".into()));
         assert_eq!(default_index(Os::Mac, &env()),
-                   Some("/home/me/Library/Application Support/Search Anything/index.noindex".into()));
+                   Some("/home/me/Library/Application Support/RayDex/index.noindex".into()));
     }
 
     #[test]
     fn windows_keeps_its_data_below_local_app_data() {
         let index = default_index(Os::Windows, &env()).unwrap();
-        assert_eq!(index, Path::new(r"C:\Users\me\AppData\Local").join("Search Anything").join("index"));
+        assert_eq!(index, Path::new(r"C:\Users\me\AppData\Local").join("RayDex").join("index"));
     }
 
     #[test]
     fn linux_follows_xdg_data_home_and_falls_back_to_the_home_folders_local_share() {
-        assert_eq!(default_index(Os::Linux, &env()), Some("/home/me/.local/share/search-anything/index".into()));
+        assert_eq!(default_index(Os::Linux, &env()), Some("/home/me/.local/share/raydex/index".into()));
         let with = Env { xdg_data_home: Some("/data".into()), ..env() };
-        assert_eq!(default_index(Os::Linux, &with), Some("/data/search-anything/index".into()));
+        assert_eq!(default_index(Os::Linux, &with), Some("/data/raydex/index".into()));
     }
 
     #[test]

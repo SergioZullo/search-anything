@@ -1,14 +1,14 @@
-//! The tray icon: DigUp's logo (Resources/AppIcon/tray.svg and its tray*.png, as the Mac app's menubar shows it). While
-//! the model downloads or files index, the tiles are dimmed and get their color back in a sweep from the top, clockwise,
-//! as far as it has come; while indexing is paused, two bars take the D's place. An update waiting puts a red dot at the
-//! top right, as on the Mac.
+//! The tray icon: RayDex's mark, three rows and a ray of light (icons/tray.png, drawn from the design system's
+//! assets/Logos/tray.svg). While the model downloads or files index, the rows are dimmed and get their color back in a
+//! sweep from the top, clockwise, as far as it has come; while indexing is paused, two bars take the ray's place. An
+//! update waiting puts a red dot at the top right, as on the Mac.
 
 use std::f64::consts::TAU;
 use tauri::image::Image;
 
-const LOGO: &[u8] = include_bytes!("../../../Resources/AppIcon/tray.png");
-const DIMMED: &[u8] = include_bytes!("../../../Resources/AppIcon/tray-dim.png");
-const PAUSED: &[u8] = include_bytes!("../../../Resources/AppIcon/tray-paused.png");
+const LOGO: &[u8] = include_bytes!("../icons/tray.png");
+const DIMMED: &[u8] = include_bytes!("../icons/tray-dim.png");
+const PAUSED: &[u8] = include_bytes!("../icons/tray-paused.png");
 
 /// What the icon shows: progress (0…1) or none, whether indexing is paused, and whether an update waits.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,12 +87,19 @@ mod tests {
         assert_ne!(idle, none);
         assert_ne!(none, paused);
         assert_eq!(pixels(Look::new(Some(1.0), false)), idle);   // all the way round: the logo
-        // Half way: the right half is the logo's, the left half still dimmed.
+        // Half way: two pixels where the ray crosses a row, picked from tray.png (lit) and tray-dim.png (dimmed) on a 64
+        // px grid. The first is swept by half a turn (an angle of 0.11 of a turn from the top): it shows the logo's
+        // orange. The second is past the sweep (0.62 of a turn): it stays dimmed. Both differ between the logo and the
+        // dimmed picture, so a sweep that does nothing fails.
         let half = pixels(Look::new(Some(0.5), false));
         let width = image(Look::new(None, false)).width() as usize;
+        assert_eq!(width, 64, "the pixels below are chosen on a 64 px tray picture");
         let at = |rgba: &[u8], x: usize, y: usize| rgba[(y * width + x) * 4..(y * width + x) * 4 + 4].to_vec();
-        assert_eq!(at(&half, width * 3 / 4, width / 4), at(&idle, width * 3 / 4, width / 4));
-        assert_eq!(at(&half, width / 4, width * 3 / 4), at(&none, width / 4, width * 3 / 4));
+        let (swept, unswept) = ((45, 16), (17, 47));
+        assert_ne!(at(&idle, swept.0, swept.1), at(&none, swept.0, swept.1));
+        assert_ne!(at(&idle, unswept.0, unswept.1), at(&none, unswept.0, unswept.1));
+        assert_eq!(at(&half, swept.0, swept.1), at(&idle, swept.0, swept.1));
+        assert_eq!(at(&half, unswept.0, unswept.1), at(&none, unswept.0, unswept.1));
         assert_eq!(Look::new(Some(0.5), false), Look::new(Some(0.51), false));
         // An update waiting: a red dot at the top right, the rest as it was.
         let dotted = pixels(Look::new(None, false).with_update(true));

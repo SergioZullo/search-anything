@@ -1,42 +1,26 @@
 /* The search panel. Sizes and wording follow the Mac app's panel (Sources/DigUpApp/SearchPanelView.swift); the colors
-   are DigUp's (moss and amber) over the system's light or dark. */
+   are RayDex's (lens and ray) over the system's light or dark. */
 
 :root {
-  --amber: #f2a22a;
-  --ember: #d97b1a;
-  --moss: #356652;
-  --surface: #fbfbfb;
-  --text: #1d1d1f;
-  --secondary: #6e6e73;
-  --tertiary: #a1a1a6;
-  --line: rgba(0, 0, 0, 0.09);
-  --selected: rgba(10, 132, 255, 0.2);
-  --chip: rgba(0, 0, 0, 0.06);
-  --mark: rgba(242, 162, 42, 0.28);
-  --link: #0a6fd8;
+  --surface: var(--card);
+  --text: var(--ink);
+  --secondary: var(--ink-muted);
+  --tertiary: var(--ink-muted);
+  --selected: var(--lens-wash);
+  --chip: var(--well);
+  --mark: var(--ray-glow);
+  --link: var(--lens);
   --list-width: 330px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell,
-    "Noto Sans", sans-serif;
+  font-family: var(--font-sans);
   font-size: 13px;
   color: var(--text);
 }
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --surface: #1f1f21;
-    --text: #f2f2f7;
-    --secondary: #a1a1a6;
-    --tertiary: #6e6e73;
-    --line: rgba(255, 255, 255, 0.1);
-    --selected: rgba(10, 132, 255, 0.32);
-    --chip: rgba(255, 255, 255, 0.09);
-    --mark: rgba(242, 162, 42, 0.35);
-    --link: #4aa3ff;
-    --ember: #f2a22a;
-  }
+button:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
-
 * { box-sizing: border-box; }
+svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 [hidden] { display: none !important; }
 
 html, body {
@@ -55,7 +39,7 @@ html, body {
   flex-direction: column;
   height: 100vh;
   background: var(--surface);
-  border-radius: 18px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--line);
   overflow: hidden;
 }
@@ -68,7 +52,7 @@ html, body {
   left: calc(50% - 390px);
   width: 780px;
   height: 56px;
-  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.3), 0 3px 12px rgba(0, 0, 0, 0.16);
+  box-shadow: var(--shadow-panel);
 }
 
 /* The field */
@@ -87,9 +71,10 @@ html, body {
   height: 24px;
   flex: none;
   fill: none;
-  stroke: var(--ember);
-  stroke-width: 2.6;
+  stroke: var(--ink-muted);
+  stroke-width: 1.75;
   stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 #query {
@@ -105,7 +90,7 @@ html, body {
 
 #query::placeholder { color: var(--tertiary); }
 
-/* Indexing (or the model's download) while results may be incomplete: amber, so it's seen. */
+/* Indexing (or the model's download) while results may be incomplete: in the brand's light, so it's seen. */
 .activity {
   display: flex;
   align-items: center;
@@ -113,17 +98,17 @@ html, body {
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--ember);
+  color: var(--ray-ink);
   padding: 4px 10px;
-  border-radius: 99px;
-  background: rgba(242, 162, 42, 0.14);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--ray) 14%, transparent);
   white-space: nowrap;
 }
 
 .activity svg { width: 12px; height: 12px; transform: rotate(-90deg); }
 .activity circle { fill: none; stroke-width: 2.4; }
-.activity .track { stroke: rgba(242, 162, 42, 0.3); }
-.activity .done { stroke: var(--ember); stroke-linecap: round; }
+.activity .track { stroke: color-mix(in srgb, var(--ray) 30%, transparent); }
+.activity .done { stroke: var(--ray); stroke-linecap: round; }
 
 /* Results and preview */
 
@@ -143,11 +128,10 @@ html, body {
 }
 
 .group-title {
-  font-size: 10px;
+  font-size: 12px;
+  line-height: 16px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--secondary);
+  color: var(--ink-muted);
   padding: 10px 10px 4px;
 }
 
@@ -156,17 +140,17 @@ html, body {
   align-items: center;
   gap: 10px;
   padding: 5px 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   min-height: 46px;
 }
 
-.row.selected { background: var(--selected); }
+.row.selected { background: var(--selected); box-shadow: inset 2px 0 0 var(--lens); }
 
 .thumb {
   width: 36px;
   height: 36px;
   flex: none;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   object-fit: cover;
   background: var(--chip);
 }
@@ -177,7 +161,7 @@ html, body {
   color: var(--secondary);
 }
 
-.thumb.icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.thumb.icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; }
 
 .row-text { min-width: 0; flex: 1; }
 
@@ -208,7 +192,7 @@ html, body {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   padding: 1px 6px;
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
   background: var(--chip);
   color: var(--secondary);
 }
@@ -227,12 +211,12 @@ html, body {
   height: 26px;
   padding: 0 10px;
   margin-top: 6px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   color: var(--secondary);
   font-size: 12px;
 }
 
-.weaker.selected { background: var(--selected); }
+.weaker.selected { background: var(--selected); box-shadow: inset 2px 0 0 var(--lens); }
 .weaker .chevron { transition: transform 0.12s; }
 .weaker.open .chevron { transform: rotate(90deg); }
 
@@ -257,7 +241,7 @@ html, body {
 .picture img, .picture video {
   max-width: 100%;
   max-height: 100%;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
 }
 
@@ -284,7 +268,7 @@ html, body {
   pointer-events: none;
 }
 
-.play svg { width: 22px; height: 22px; fill: white; margin-left: 4px; }
+.play svg { width: 22px; height: 22px; fill: none; stroke: #ffffff; stroke-width: 1.75; stroke-linejoin: round; margin-left: 4px; }
 
 .at {
   position: absolute;
@@ -295,7 +279,7 @@ html, body {
   font-variant-numeric: tabular-nums;
   color: white;
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: rgba(0, 0, 0, 0.45);
   pointer-events: none;
 }
@@ -313,7 +297,7 @@ html, body {
   -webkit-user-select: text;
 }
 
-.passage.code { font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; font-size: 11.5px; }
+.passage.code { font-family: var(--font-mono); font-size: 11.5px; }
 .passage mark { background: var(--mark); color: var(--text); border-radius: 2px; }
 
 .audio-picture {
@@ -325,7 +309,7 @@ html, body {
   color: var(--secondary);
 }
 
-.audio-picture svg { width: 54px; height: 54px; fill: none; stroke: var(--moss); stroke-width: 1.4; }
+.audio-picture svg { width: 54px; height: 54px; fill: none; stroke: var(--ray-ink); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .audio-picture audio { width: 90%; }
 
 .facts { flex: none; margin-top: 14px; }
@@ -341,7 +325,7 @@ html, body {
   margin-top: 10px;
 }
 
-.reason svg { width: 16px; height: 16px; fill: none; stroke: var(--ember); stroke-width: 2; stroke-linecap: round; flex: none; }
+.reason svg { width: 16px; height: 16px; fill: none; stroke: var(--ray-ink); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .reason-text { margin: 4px 0 0 24px; font-size: 12px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
@@ -352,7 +336,7 @@ html, body {
   color: var(--text);
   background: var(--chip);
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   padding: 5px 12px;
 }
 
@@ -391,9 +375,9 @@ html, body {
 
 /* The big preview (Space): the selected result over the whole panel, which grows to its tallest. */
 .big { position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column; border-radius: inherit;
-       overflow: hidden; background: var(--surface, #fbfbfb); }
+       overflow: hidden; background: var(--surface); }
 .big[hidden] { display: none; }
-.big .head { flex: none; display: flex; align-items: baseline; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line, rgba(0,0,0,0.1)); }
+.big .head { flex: none; display: flex; align-items: baseline; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .big .head .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .big .head .place { flex: none; font-size: 12px; opacity: 0.7; }
 .big .view { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 10px; overflow: auto; }

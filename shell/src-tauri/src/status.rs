@@ -60,7 +60,7 @@ pub struct Status {
     pub pending: u64,
     /// Long files with pages or chunks still to read.
     pub unfinished: u64,
-    /// Chosen folders that aren't there now (an unplugged drive), and ones Search Anything can't read: skipped, files kept.
+    /// Chosen folders that aren't there now (an unplugged drive), and ones RayDex can't read: skipped, files kept.
     pub missing: Vec<String>,
     /// What the last sync left out under each chosen folder, by reason (the helper's `left_out`), for Settings.
     pub left_out: Value,

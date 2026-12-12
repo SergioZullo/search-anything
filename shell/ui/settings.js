@@ -1,4 +1,4 @@
-// Search Anything's Settings window, its tabs after the Mac app's (Sources/DigUpApp/SettingsWindow.swift). General: opening at
+// RayDex's Settings window, its tabs after the Mac app's (Sources/DigUpApp/SettingsWindow.swift). General: opening at
 // login, centering the search panel where the desktop places windows itself (it costs memory, so it's a choice), where
 // the shortcut lives, and updates. Folders: how indexing goes (with Pause), each folder searched and how far along it is, the
 // folders and file types skipped, the set hours, and Computer use (speed, memory, threads, when indexing waits). Filters: the
@@ -14,9 +14,9 @@ const isWindows = /Win/.test(navigator.platform);
 const $ = (id) => document.getElementById(id);
 
 const notes = {
-  gnome: "Search Anything added it to GNOME's keyboard shortcuts. To change it: Settings → Keyboard → View and Customize " +
+  gnome: "RayDex added it to GNOME's keyboard shortcuts. To change it: Settings → Keyboard → View and Customize " +
     "Shortcuts → Custom Shortcuts.",
-  kde: "Search Anything added it to KDE's shortcuts. To change it: System Settings → Shortcuts → Search Anything.",
+  kde: "RayDex added it to KDE's shortcuts. To change it: System Settings → Shortcuts → RayDex.",
   by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in its " +
     "keyboard settings that runs:",
 };
@@ -70,15 +70,15 @@ function renderUpdates() {
   $("updates").hidden = !here;
   if (!here) return;
   $("update-checks").checked = info.updateChecks;
-  $("update-info").textContent = "Once a day Search Anything asks GitHub for its newest version; nothing about your files is sent. "
+  $("update-info").textContent = "Once a day RayDex asks GitHub for its newest version; nothing about your files is sent. "
     + (info.installsUpdates ? "Updates install with one click."
       : "A new version is downloaded from its release page and installed as this one was.");
   const update = info.state && info.state.update;
   const version = $("update-version");
   version.classList.toggle("available", Boolean(update));
-  version.textContent = !update ? `Search Anything ${info.version}`
-    : update.state === "downloading" ? `Downloading Search Anything ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
-    : update.state === "installing" ? `Installing Search Anything ${update.version}…` : `Search Anything ${update.version} is available`;
+  version.textContent = !update ? `RayDex ${info.version}`
+    : update.state === "downloading" ? `Downloading RayDex ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
+    : update.state === "installing" ? `Installing RayDex ${update.version}…` : `RayDex ${update.version} is available`;
 }
 
 $("licenses").onclick = () => invoke("open_licenses").catch(fail);
@@ -121,7 +121,7 @@ for (const choice of document.querySelectorAll('input[name="tray-click"]')) {
   });
 }
 
-// MARK: The shortcut (where Search Anything grabs it itself: Windows, X11; shortcut.js)
+// MARK: The shortcut (where RayDex grabs it itself: Windows, X11; shortcut.js)
 
 let recording = false;
 
@@ -179,7 +179,7 @@ function renderFolders() {
   const rows = $("folder-rows");
   rows.replaceChildren();
   if (!info.folders?.length) {
-    rows.append(element("div", "empty", "Nothing is searched yet. Choose Add Folders… to pick the folders Search Anything should search."));
+    rows.append(element("div", "empty", "Nothing is searched yet. Choose Add Folders… to pick the folders RayDex should search."));
   }
   for (const folder of info.folders || []) {
     const summary = (summaries || []).find((item) => samePath(item.path, folder)) || null;
@@ -230,7 +230,7 @@ function folderRow(folder, summary, code = false) {
   if (refused && access.get(folder)?.pane) {
     // The system's own list of who may read what: the person allows it there.
     const allow = element("button", "allow", "Open Privacy Settings");
-    allow.title = "Allow Search Anything to read this folder in System Settings";
+    allow.title = "Allow RayDex to read this folder in System Settings";
     allow.onclick = () => invoke("open_privacy_settings", { folder }).catch(fail);
     side.append(allow);
   }
@@ -587,7 +587,7 @@ function renderStorage() {
   $("model-shared").hidden = storage.modelsBorrowed !== true;
   $("index-size").textContent = bytes(storage.indexBytes || 0) + (storage.codeBytes ? ` (code ${bytes(storage.codeBytes)})` : "");
   pathButton($("index-path"), storage.index);
-  $("version").textContent = `Search Anything ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
+  $("version").textContent = `RayDex ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
   $("licenses").hidden = !info.licenses;
 }
 

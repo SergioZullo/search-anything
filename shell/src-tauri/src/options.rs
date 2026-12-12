@@ -217,15 +217,15 @@ mod tests {
     #[test]
     fn with_no_arguments_a_mac_uses_its_own_index() {
         let options = parse(Os::Mac, &[]).unwrap();
-        assert_eq!(options.index, PathBuf::from("/home/me/Library/Application Support/Search Anything/index.noindex"));
+        assert_eq!(options.index, PathBuf::from("/home/me/Library/Application Support/RayDex/index.noindex"));
         assert!(!options.index_given);
     }
 
     #[test]
     fn with_no_arguments_windows_and_linux_use_their_own_index() {
         assert_eq!(parse(Os::Windows, &[]).unwrap().index,
-                   Path::new(r"C:\Users\me\AppData\Local").join("Search Anything").join("index"));
-        assert_eq!(parse(Os::Linux, &[]).unwrap().index, PathBuf::from("/home/me/.local/share/search-anything/index"));
+                   Path::new(r"C:\Users\me\AppData\Local").join("RayDex").join("index"));
+        assert_eq!(parse(Os::Linux, &[]).unwrap().index, PathBuf::from("/home/me/.local/share/raydex/index"));
     }
 
     #[test]
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn the_models_folder_is_ours_when_digups_is_not_there() {
         let options = parse(Os::Linux, &[]).unwrap();
-        assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/search-anything/Models"));
+        assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/raydex/Models"));
     }
 
     #[test]

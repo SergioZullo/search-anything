@@ -38,8 +38,7 @@ a tool you summon and dismiss, like Spotlight or Raycast, not an app you sit in.
 
 ## What is asked
 
-1. **A name.** "Search Anything" is plain and hard to own. Ideas wanted: short, easy to say, works as a menu bar app's
-   name, no clash with a well-known Mac app. A few directions with two or three names each, and why.
+1. **A name.** RayDex is the name now (it replaced "Search Anything"), so nothing is asked here.
 2. **An app icon** in the macOS style (the rounded square, depth and light of current Mac icons), from 16 px to
    1024 px, light and dark.
 3. **A menu bar glyph**: a monochrome template image, 16–18 pt, readable at that size, with a state for "indexing"

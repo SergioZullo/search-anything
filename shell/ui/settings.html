@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Search Anything Settings</title>
+  <title>RayDex Settings</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="setup.css">
   <link rel="stylesheet" href="settings.css">
 </head>
@@ -19,14 +20,14 @@
       <label class="option" id="login-option" hidden>
         <input type="checkbox" id="login">
         <span class="text">
-          <span class="name">Open Search Anything at login</span>
-          <span class="info">Search Anything lives in the tray and keeps your folders indexed.</span>
+          <span class="name">Open RayDex at login</span>
+          <span class="info">RayDex lives in the tray and keeps your folders indexed.</span>
         </span>
       </label>
 
       <div class="option" id="tray-click-option" hidden>
         <span class="text">
-          <span class="name">Clicking Search Anything's tray icon</span>
+          <span class="name">Clicking RayDex's tray icon</span>
           <label class="choice"><input type="radio" name="tray-click" value="window"> Opens the window</label>
           <label class="choice"><input type="radio" name="tray-click" value="panel"> Shows the search panel</label>
           <span class="info">Right-click it for the menu.</span>
@@ -38,7 +39,7 @@
         <span class="text">
           <span class="name">Center the search panel</span>
           <span class="info">This desktop decides where new windows open, so the panel opens where it puts them.
-            Centered, it opens where it does on a Mac, but Search Anything then keeps a transparent window over the whole screen:
+            Centered, it opens where it does on a Mac, but RayDex then keeps a transparent window over the whole screen:
             about 50 MB more memory on a 1080p screen (up to 200 MB on a 4K one), and more processor time while you type
             on computers without graphics acceleration.</span>
         </span>
@@ -48,7 +49,7 @@
         <input type="checkbox" id="processor">
         <span class="text">
           <span class="name">Run the model on the processor</span>
-          <span class="info">Search Anything uses the graphics card where it measured faster. If searches find nothing or the wrong
+          <span class="info">RayDex uses the graphics card where it measured faster. If searches find nothing or the wrong
             files on this computer, turn this on: the model then runs on the processor, more slowly, from the next
             indexing on.</span>
         </span>
@@ -102,7 +103,7 @@
 
       <h3>Skip these file types</h3>
       <input class="field" id="types" type="text" placeholder="e.g. heic, txt" spellcheck="false" autocomplete="off">
-      <p class="note">Search Anything reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
+      <p class="note">RayDex reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
         certificates and password files are never read, nor are hidden folders.</p>
 
       <div class="group" id="computer-use">
@@ -230,7 +231,7 @@
     </section>
 
     <section class="tab" id="code" role="tabpanel" hidden>
-      <p class="intro">Search Anything can find code by what it does. Type “code:” in the search panel and say what the code does,
+      <p class="intro">RayDex can find code by what it does. Type “code:” in the search panel and say what the code does,
         or pick Code in the window. Results open in your editor at the line.</p>
       <div class="card status-card" id="code-status" hidden>
         <div class="status-text">
@@ -245,7 +246,7 @@
 
       <h3>Open code in</h3>
       <select class="field" id="code-editor"></select>
-      <p class="note">Search Anything reads what git keeps in these folders: source, configuration, a repository's docs and
+      <p class="note">RayDex reads what git keeps in these folders: source, configuration, a repository's docs and
         notebooks. It leaves out what git ignores, dependencies and build output, data files, keys and password files.
         Code gets an index of its own and shows up only when you search for code.</p>
 
@@ -266,7 +267,7 @@
         <div class="fact"><span>Status</span><span id="model-status"></span></div>
         <div class="fact"><span>Location</span><button class="path-button" id="model-path"></button></div>
       </div>
-      <p class="note" id="model-shared" hidden>This model is shared with DigUp: Search Anything reads DigUp's copy and doesn't
+      <p class="note" id="model-shared" hidden>This model is shared with DigUp: RayDex reads DigUp's copy and doesn't
         download another.</p>
       <h3>Index</h3>
       <div class="card facts">
@@ -274,7 +275,7 @@
         <div class="fact"><span>Location</span><button class="path-button" id="index-path"></button></div>
       </div>
       <h3>Privacy</h3>
-      <p class="privacy-text">Search Anything reads the folders you choose and keeps what it learns in its index, on this
+      <p class="privacy-text">RayDex reads the folders you choose and keeps what it learns in its index, on this
         computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
         about your files.</p>
       <p class="note"><span id="version"></span> <button class="link inline" id="licenses" hidden>Licenses</button></p>

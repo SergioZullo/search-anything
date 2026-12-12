@@ -99,7 +99,7 @@ impl std::fmt::Display for PreviewError {
         match self {
             PreviewError::NotAbsolute => write!(formatter, "not an absolute path"),
             PreviewError::Unreadable(why) => write!(formatter, "can't read it: {why}"),
-            PreviewError::Outside => write!(formatter, "not in a folder Search Anything searches"),
+            PreviewError::Outside => write!(formatter, "not in a folder RayDex searches"),
             PreviewError::NotRegular => write!(formatter, "not a regular file"),
             PreviewError::Dataless => write!(formatter, "its content is in the cloud and isn't downloaded"),
             PreviewError::NotText => write!(formatter, "not text"),

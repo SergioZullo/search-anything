@@ -29,11 +29,11 @@ function accessOf(summary, probe) {
   return "readable";
 }
 
-const REFUSED_TEXT = "Search Anything isn't allowed to read this folder";
+const REFUSED_TEXT = "RayDex isn't allowed to read this folder";
 
 /// The reasons the crawl left files out (never queued), in the engines' words, and what each says to a person.
 const LEFT_OUT_REASONS = {
-  "other type": "of types Search Anything doesn't read",
+  "other type": "of types RayDex doesn't read",
   "app or bundle": "inside apps or bundles",
   "Photos library": "in a Photos library",
   "link or special file": "links or special files",

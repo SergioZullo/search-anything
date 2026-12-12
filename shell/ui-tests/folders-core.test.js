@@ -57,7 +57,7 @@ test("a folder with a summary and no trouble is readable; no summary at all is t
 test("files left out by type are counted as left out, with their reasons", () => {
   const leftOut = { "other type": 297, "app or bundle": 4 };
   assert.equal(core.leftOutLabel(leftOut), "301 left out");
-  assert.deepEqual(core.reasonLines(leftOut, {}), ["297 of types Search Anything doesn't read", "4 inside apps or bundles"]);
+  assert.deepEqual(core.reasonLines(leftOut, {}), ["297 of types RayDex doesn't read", "4 inside apps or bundles"]);
 });
 
 test("folders not opened are not added to the files left out", () => {

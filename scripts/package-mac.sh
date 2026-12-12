@@ -1,12 +1,12 @@
 #!/bin/bash
-# Builds "Search Anything.app" for the Mac to try: the Tauri shell (shell/) as the app's program, with the Swift engine
+# Builds "RayDex.app" for the Mac to try: the Tauri shell (shell/) as the app's program, with the Swift engine
 # (`digup`) and the Rust engine (`search-anything-engine`) in Contents/MacOS/helper, where the shell looks for them
 # (shell/src-tauri/src/options.rs). Both engines are signed first, then the app. The identity is DEVELOPER_ID, else
 # SIGN_ID, else the first line of .sign-id (one line, gitignored), else ad hoc. A local identity keeps macOS's privacy
 # grants (folders, Full Disk Access) across rebuilds: an ad hoc signature's requirement is its cdhash, and every build
 # changes that, so macOS asks again. It builds and checks; it never installs, copies to /Applications, opens the app or
 # adds a login item.
-#   scripts/package-mac.sh           → build.noindex/Search Anything.app   (build.noindex/ is ignored by git)
+#   scripts/package-mac.sh           → build.noindex/RayDex.app   (build.noindex/ is ignored by git)
 #   DEVELOPER_ID="Developer ID Application: …" scripts/package-mac.sh     signed with that identity instead
 #   JOBS=2 (default)                 compile jobs for cargo and swift
 # Needs Swift, Rust and the patched llama.cpp (scripts/build-llama.sh builds it once, into Vendor/).

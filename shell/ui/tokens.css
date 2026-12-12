@@ -1,0 +1,83 @@
+/* RayDex brand tokens: from the RayDex design system (tokens.json). */
+
+:root {
+  /* Surfaces */
+  --paper: #f7f6f2;
+  --card: #ffffff;
+  --well: #edece6;
+  --line: #deddd5;
+  --line-strong: #7c828b;
+
+  /* Text */
+  --ink: #151a21;
+  --ink-muted: #59626f;
+
+  /* The brand's light: fills. Text in the brand's hue is --ray-ink. */
+  --ray: #f5a623;
+  --ray-ink: #8a5300;
+  --on-ray: #1a1204;
+  --ray-glow: #f5a62347;
+
+  /* What you act on */
+  --lens: #0b6e78;
+  --on-lens: #ffffff;
+  --lens-wash: #0b6e781f;
+  --focus: var(--lens);
+
+  /* The mark's dark and its unlit rows */
+  --night: #0f1319;
+  --slate: #3a4250;
+
+  --danger: #b3261e;
+
+  /* Spacing: a 4px step */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Corners */
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Shadow: the floating search panel only */
+  --shadow-panel: 0 18px 48px rgba(15, 19, 25, 0.18), 0 0 0 1px rgba(15, 19, 25, 0.06);
+
+  /* Type */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell,
+    "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #11151b;
+    --card: #1a1f27;
+    --well: #232934;
+    --line: #2e3540;
+    --line-strong: #6c7583;
+
+    --ink: #eceff3;
+    --ink-muted: #9ba4b0;
+
+    --ray: #ffb938;
+    --ray-ink: #ffc65c;
+    --on-ray: #1a1204;
+    --ray-glow: #ffb93838;
+
+    --lens: #5ccfc4;
+    --on-lens: #06201e;
+    --lens-wash: #5ccfc42e;
+
+    --night: #262d39;
+    --slate: #4e596b;
+
+    --danger: #ff8a80;
+
+    --shadow-panel: 0 18px 48px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  }
+}

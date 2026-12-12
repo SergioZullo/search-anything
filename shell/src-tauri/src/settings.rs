@@ -1,4 +1,4 @@
-//! What the person chose: the folders Search Anything searches, what it skips in them, the hotkey, the app each file type
+//! What the person chose: the folders RayDex searches, what it skips in them, the hotkey, the app each file type
 //! opens in, and whether setup is done. A JSON file in the app's config folder (the identifier's: %APPDATA%\ on Windows,
 //! ~/.config/ on Linux, ~/Library/Application Support/ on a Mac). Launch arguments (`--roots`, `--hotkey`) stand in for it
 //! in dev runs.

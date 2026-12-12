@@ -1,4 +1,4 @@
-// Search Anything's window on Windows and Linux (tried out on the Mac first), for the searches the panel is too small for: kind
+// RayDex's window on Windows and Linux (tried out on the Mac first), for the searches the panel is too small for: kind
 // filters with what the query found of each kind, the results as a grid of pictures (code as a list), the selected
 // one in a preview pane with why it matched, and a status bar with indexing. Before a search it shows the home:
 // examples to try, what's indexed, the shortcut. The Mac app's search window (Sources/DigUpApp/SearchWindow.swift) is
@@ -25,7 +25,7 @@ const KIND_ORDER = ["screenshot", "image", "pdf", "doc", "audio", "video", "code
 const COUNTED = { screenshot: ["screenshot", "screenshots"], image: ["image", "images"], pdf: ["PDF", "PDFs"],
                   doc: ["document", "documents"], audio: ["audio file", "audio files"], video: ["video", "videos"],
                   code: ["code file", "code files"] };
-const SEARCH_ICON = '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15 L20.5 20.5"/></svg>';
+const SEARCH_ICON = '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.25"/><path d="M15.25 15.25 L20 20"/></svg>';
 
 const $ = (id) => document.getElementById(id);
 const $query = $("query"), $content = $("content"), $side = $("side"), $kinds = $("kinds"), $menu = $("menu");
@@ -449,10 +449,10 @@ function home() {
     example.onclick = () => setQuery(text);
     examples.append(example);
   }
-  box.append(brandMark(), element("h1", "", "Describe it. Dig it up."),
+  box.append(brandMark(), element("h1", "", "Find any file by what it's about, on this computer only."),
              element("p", "", "Type what you remember in the search field above: what's in it, what it looks or sounds "
                      + "like, or words from it."),
-             element("div", "try", "TRY"), examples, about());
+             element("div", "try", "Try"), examples, about());
   box.onmousedown = (event) => { if (!event.target.closest("button")) event.preventDefault(); };
   box.onclick = (event) => { if (!event.target.closest("button")) $query.focus(); };
   return box;
@@ -481,7 +481,7 @@ function about() {
     const line = element("div", "line");
     const caps = element("span", "keycaps");
     for (const key of keysOf(state.info.hotkey)) caps.append(element("span", "keycap", key));
-    line.append(caps, element("span", "", "opens Search Anything from any app"));
+    line.append(caps, element("span", "", "opens RayDex from any app"));
     box.append(line);
   }
   return box;
@@ -519,7 +519,7 @@ function chooseFolders() {
   const button = element("button", "button primary", "Choose Folders…");
   button.onclick = () => invoke("choose_folders").catch(failed);
   return centered(brandMark(), element("h2", "", "Choose folders to search"),
-                  element("p", "", "Search Anything only looks where you tell it to."), button);
+                  element("p", "", "RayDex only looks where you tell it to."), button);
 }
 
 function nothingFound() {
@@ -540,7 +540,7 @@ function codeHintOrOff() {
     choose.onclick = () => invoke("choose_code_folders").catch(failed);
     actions.append(choose);
     return centered(icon, element("h3", "", "Code search is off"),
-                    element("p", "", "Search Anything can find code by what it does, in folders you choose for it. Code gets an "
+                    element("p", "", "RayDex can find code by what it does, in folders you choose for it. Code gets an "
                             + "index of its own and never shows up in other searches."), actions);
   }
   return centered(icon, element("h3", "", "Search your code"),
@@ -899,7 +899,7 @@ function renderStatus() {
       + `cy="6" r="4.6" stroke-dasharray="${(length * Math.max(0.02, app.progress)).toFixed(2)} ${length.toFixed(2)}"/></svg>`;
   }
   let count = "";
-  if (state.error) count = `Search Anything's helper: ${state.error}`;
+  if (state.error) count = `RayDex's helper: ${state.error}`;
   else if (state.hasResults && state.query.trim()) {
     const strong = state.ranked.length, weaker = state.weaker.length;
     count = app.caveat || (!state.meaning ? "Words only: meaning search isn't available"
@@ -915,10 +915,10 @@ function renderUpdate(update) {
   button.hidden = !update;
   if (!update) return;
   const text = update.state === "downloading"
-    ? `Downloading Search Anything ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
-    : update.state === "installing" ? `Installing Search Anything ${update.version}…` : `Search Anything ${update.version} is available`;
+    ? `Downloading RayDex ${update.version}…` + (update.percent != null ? ` ${update.percent}%` : "")
+    : update.state === "installing" ? `Installing RayDex ${update.version}…` : `RayDex ${update.version} is available`;
   button.innerHTML = '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="6" fill="currentColor"/>'
-    + '<path d="M6 3v5M3.8 6l2.2 2.2L8.2 6" fill="none" stroke="white" stroke-width="1.4" stroke-linecap="round" '
+    + '<path d="M6 3v5M3.8 6l2.2 2.2L8.2 6" fill="none" style="stroke: var(--paper)" stroke-width="1.4" stroke-linecap="round" '
     + 'stroke-linejoin="round"/></svg>';
   button.append(text);
   button.disabled = update.state !== "available";
@@ -969,11 +969,11 @@ function showMainMenu() {
     ["Settings…", () => invoke("open_settings").catch(failed), `${MOD},`],
     // No update line in a build without an update feed (updatesHere, from updates.rs).
     ...(state.app.updatesHere === false ? [] : [state.app.update
-      ? [`Update to Search Anything ${state.app.update.version}…`, () => invoke("offer_update").catch(failed), null,
+      ? [`Update to RayDex ${state.app.update.version}…`, () => invoke("offer_update").catch(failed), null,
          state.app.update.state === "available"]
       : ["Check for Updates…", () => invoke("check_for_updates").catch(failed)]]),
     null,
-    ["Quit Search Anything", () => invoke("quit_app").catch(failed)],
+    ["Quit RayDex", () => invoke("quit_app").catch(failed)],
   ]);
 }
 

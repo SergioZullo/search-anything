@@ -54,7 +54,7 @@ pub fn method() -> Method {
 /// A well-known bus name's elements may hold "-" (a name never starts with a digit or has a "." at an end); the object
 /// path may not, so the plugin turns each "-" into "_" there (`single_instance_path`).
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-const IDENTIFIER: &str = "com.sergiozullo.search-anything";
+const IDENTIFIER: &str = "com.sergiozullo.raydex";
 
 /// The D-Bus name the single-instance plugin takes (no version on it: its `semver` feature is off).
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -139,7 +139,7 @@ pub mod gnome {
         if new {
             set("binding", &to_gnome(accelerator)?)?;
         }
-        set("name", "Search Anything")?;
+        set("name", "RayDex")?;
         set("command", command)?;
         if new {
             // Listed last, so GNOME never reads half an entry.
@@ -226,7 +226,7 @@ pub mod kde {
 
     const SERVICE: &str = "org.kde.kglobalaccel";
     /// The component, the action, and their names as System Settings shows them (sent as a slice: `as` on D-Bus).
-    const ACTION: [&str; 4] = ["com.sergiozullo.search-anything", "toggle-panel", "Search Anything", "Show or Hide the Search Panel"];
+    const ACTION: [&str; 4] = ["com.sergiozullo.raydex", "toggle-panel", "RayDex", "Show or Hide the Search Panel"];
     // KGlobalAccel's flags (kglobalacceld.h), and Qt's modifiers in a key code.
     const SET_PRESENT: u32 = 2;
     const IS_DEFAULT: u32 = 8;
@@ -368,13 +368,13 @@ mod tests {
     fn the_single_instance_names_follow_the_configured_identifier() {
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(config["identifier"], IDENTIFIER);
-        assert_eq!(single_instance_name(), "com.sergiozullo.search-anything.SingleInstance");
+        assert_eq!(single_instance_name(), "com.sergiozullo.raydex.SingleInstance");
     }
 
     #[test]
     fn the_object_path_holds_only_what_d_bus_allows() {
         let path = single_instance_path();
-        assert_eq!(path, "/com/sergiozullo/search_anything/SingleInstance");
+        assert_eq!(path, "/com/sergiozullo/raydex/SingleInstance");
         assert!(path.split('/').skip(1).all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')));
     }
 

@@ -1,4 +1,4 @@
-// Search Anything's setup window: what to search and the shortcut, with the model downloading in the background from the moment
+// RayDex's setup window: what to search and the shortcut, with the model downloading in the background from the moment
 // it opens (the shell starts that), as the Mac app's onboarding does. The folders list starts empty: the person adds each
 // folder with the picker, and nothing is searched until a folder is added. A folder is looked at (what it holds, and how long its first pass
 // takes: `digup estimate`; the times once the helper has timed this computer with the model) only once it is checked, never
@@ -16,7 +16,7 @@ const isWindows = /Win/.test(navigator.platform);
 // A first launch that is given code folders (`codeOffered`, dev runs only) also asks about code search, after the folders.
 let PAGES = ["welcome", "folders", "shortcut", "ready"];
 const SHORT_LIST = 6;   // subfolders shown before "Show N more"
-const CHEVRON = '<svg viewBox="0 0 16 16"><path d="M6 3.5 L10.5 8 L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHEVRON = '<svg viewBox="0 0 24 24"><path d="M9 5.5 L15.5 12 L9 18.5"/></svg>';
 
 const $ = (id) => document.getElementById(id);
 let page = 0;
@@ -233,7 +233,7 @@ function folderBox(row) {
     text.append(element("div", "counts problem", why?.state === "refused" ? REFUSED_TEXT : "Can't read it"));
   }
   else if (part && Object.values(part.files).some((count) => count > 0)) text.append(element("div", "counts", countsText(part.files)));
-  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing Search Anything searches in it") : native(row)));
+  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing RayDex searches in it") : native(row)));
   header.append(disclosure, check, text);
   if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
   else if (answer?.readable === false && access.get(key(row))?.pane) {
@@ -325,7 +325,7 @@ function countsText(files) {
     part(files.doc, "document", "documents"),
     part(files.audio, "recording", "recordings"),
     part(files.video, "video", "videos"),
-  ].filter(Boolean).join(" · ") || "Nothing Search Anything searches in it";
+  ].filter(Boolean).join(" · ") || "Nothing RayDex searches in it";
 }
 
 /// "360 KB", "12 MB": an index's size, roughly.
@@ -445,7 +445,7 @@ function renderFooter() {
     // Later (Choose Folders…) the folders searched already aren't read again: no first pass to tell.
     else if (!firstTime) summary = "";
     else if (calibrated) summary = `First pass: about ${roughDuration(selectionPart().seconds)}`;
-    else summary = "Times show once Search Anything has timed this computer";
+    else summary = "Times show once RayDex has timed this computer";
   }
   if (PAGES[page] === "code") {
     const chosen = [...codeChosen].map((folder) => codeEstimates.get(key(folder))).filter(Boolean);
@@ -540,7 +540,7 @@ function renderProgress() {
     fraction = model.total ? model.bytes / model.total : 0;
     const rate = downloadRate();
     time = `${Math.floor(fraction * 100)}%` + (rate > 0 && model.total ? ` · about ${roughDuration((model.total - model.bytes) / rate)} left` : "");
-    note = "865 MB, once. Search Anything starts reading your files when it's in; until then, search finds files by name.";
+    note = "865 MB, once. RayDex starts reading your files when it's in; until then, search finds files by name.";
     if (model.problem) note = `${model.problem}; trying again.`;
   } else if (model.state === "waiting") {
     label = "Waiting for the network to download the model";
@@ -551,14 +551,14 @@ function renderProgress() {
   } else if (state.measuring) {
     label = "Checking this computer's speed";
     busy = true;
-    note = "Search Anything times its model on this computer once, to tell how long indexing takes here.";
+    note = "RayDex times its model on this computer once, to tell how long indexing takes here.";
   } else if (state.activity === "indexing" && state.indexing) {
     const { done: count, total } = state.indexing;
     label = "Reading your files";
     fraction = total ? count / total : 0;
     const seconds = timeLeft();
     time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
-    note = "You can search right away: results fill in as Search Anything reads your files, newest first.";
+    note = "You can search right away: results fill in as RayDex reads your files, newest first.";
   } else if (state.activity === "finishing" && progress.rest) {
     const { done: count, total, files } = progress.rest;
     label = `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`;
@@ -682,9 +682,9 @@ function showKeys(hotkey) {
 /// desktops).
 function showShortcut(shortcut) {
   const notes = {
-    gnome: "Search Anything adds it to GNOME's keyboard shortcuts. To change it later: Settings → Keyboard → View and Customize " +
+    gnome: "RayDex adds it to GNOME's keyboard shortcuts. To change it later: Settings → Keyboard → View and Customize " +
       "Shortcuts → Custom Shortcuts.",
-    kde: "Search Anything adds it to KDE's shortcuts. To change it later: System Settings → Shortcuts → Search Anything.",
+    kde: "RayDex adds it to KDE's shortcuts. To change it later: System Settings → Shortcuts → RayDex.",
     by_hand: "This desktop doesn't let apps set their own shortcuts. To open the panel with one, add a shortcut in " +
       "its keyboard settings that runs:",
   };
@@ -696,7 +696,7 @@ function showShortcut(shortcut) {
   $("change-shortcut").hidden = shortcut?.method !== "grab";
 }
 
-// Where Search Anything grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
+// Where RayDex grabs the shortcut itself (Windows, X11), it can be changed here (shortcut.js).
 $("change-shortcut").addEventListener("click", () => {
   $("change-shortcut").hidden = true;
   $("recording").hidden = false;
@@ -722,7 +722,7 @@ async function start() {
   if (codeMode) {
     $("folders").querySelector("h2").textContent = "Which code should be searched?";
     $("folders-subtitle").textContent = "Pick the folders with your code, and open one to leave out some of its "
-      + "repositories. Search Anything reads what git keeps (not dependencies or build output) into an index of its own, so "
+      + "repositories. RayDex reads what git keeps (not dependencies or build output) into an index of its own, so "
       + "code shows up only when you search for code.";
   }
   progress.state = info.state || {};

@@ -1,37 +1,23 @@
 /* The setup window: DigUp's first launch, and Choose Folders… later. The Mac app's onboarding
-   (Sources/DigUpApp/Onboarding.swift) is the reference; moss and amber are DigUp's colors. */
+   (Sources/DigUpApp/Onboarding.swift) is the reference; lens and ray are RayDex's colors. */
 
 :root {
-  --amber: #f2a22a;
-  --ember: #d97b1a;
-  --moss: #356652;
-  --leaf: #4f8058;
-  --surface: #fbfbfb;
-  --card: #ffffff;
-  --text: #1d1d1f;
-  --secondary: #6e6e73;
-  --tertiary: #a1a1a6;
-  --line: rgba(0, 0, 0, 0.09);
-  --accent: #0a84ff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell,
-    "Noto Sans", sans-serif;
+  --surface: var(--paper);
+  --text: var(--ink);
+  --secondary: var(--ink-muted);
+  --tertiary: var(--ink-muted);
+  --accent: var(--lens);
+  font-family: var(--font-sans);
   font-size: 13px;
   color: var(--text);
   background: var(--surface);
 }
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --surface: #1f1f21;
-    --card: #2a2a2d;
-    --text: #f2f2f7;
-    --secondary: #a1a1a6;
-    --tertiary: #6e6e73;
-    --line: rgba(255, 255, 255, 0.1);
-  }
+button:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
-
 * { box-sizing: border-box; }
+svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 [hidden] { display: none !important; }
 
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--surface); }
@@ -42,11 +28,11 @@ main { flex: 1; min-height: 0; overflow-y: auto; padding: 34px 48px 12px; }
 
 .hero { display: flex; flex-direction: column; align-items: center; text-align: center; }
 
-.icon { width: 96px; height: 96px; filter: drop-shadow(0 6px 14px rgba(53, 102, 82, 0.35)); }
+.icon { width: 96px; height: 96px; filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--night) 35%, transparent)); }
 
 h1 { font-size: 30px; margin: 10px 0 0; }
 h2 { font-size: 24px; margin: 0 0 6px; }
-h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--secondary); margin: 28px 0 10px; }
+h3 { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--ink-muted); margin: 28px 0 10px; }
 
 .tagline { font-size: 16px; color: var(--secondary); margin: 2px 0 0; }
 .subtitle { font-size: 13px; color: var(--secondary); margin: 0 0 18px; line-height: 1.45; }
@@ -59,11 +45,12 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 .features span:not(.tile) { font-size: 12px; color: var(--secondary); }
 
 .tile {
-  width: 34px; height: 34px; flex: none; border-radius: 9px;
-  background: linear-gradient(145deg, var(--leaf), var(--moss));
+  width: 34px; height: 34px; flex: none; border-radius: var(--radius-md);
+  background: var(--lens);
+  color: var(--on-lens);
   display: grid; place-items: center;
 }
-.tile svg { width: 18px; height: 18px; fill: none; stroke: white; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tile svg { width: 18px; height: 18px; }
 
 .privacy { max-width: 470px; margin: 26px auto 0; font-size: 12px; color: var(--secondary); line-height: 1.45; }
 
@@ -71,7 +58,7 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 
 /* A folder: its checkbox (mixed when only some of it is searched), what's in it, how long its first pass takes, and its
    subfolders one level down when opened. */
-.folder-box { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.folder-box { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-md); }
 .folder-box.off { background: transparent; }
 .folder { display: flex; align-items: center; gap: 10px; padding: 9px 12px 9px 6px; }
 .disclosure {
@@ -81,12 +68,12 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 .disclosure svg { width: 10px; height: 10px; transition: transform 0.12s; }
 .disclosure.open svg { transform: rotate(90deg); }
 .disclosure[disabled] { visibility: hidden; }
-.folder input, .subfolder input { width: 16px; height: 16px; accent-color: var(--moss); flex: none; margin: 0; }
+.folder input, .subfolder input { width: 16px; height: 16px; accent-color: var(--lens); flex: none; margin: 0; }
 .folder .text { min-width: 0; flex: 1; }
 .folder .name { font-size: 13px; font-weight: 600; }
 .folder .path, .folder .counts { font-size: 11px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.folder .counts.problem { color: var(--ember); }
-.folder .allow { flex: none; font: inherit; font-size: 11px; padding: 3px 9px; border-radius: 6px; }
+.folder .counts.problem { color: var(--danger); }
+.folder .allow { flex: none; font: inherit; font-size: 11px; padding: 3px 9px; border-radius: var(--radius-md); }
 .time { flex: none; text-align: right; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .time small { display: block; font-size: 10px; font-weight: 400; color: var(--tertiary); }
 .off .time, .subfolder.off .time, .time.quiet { color: var(--tertiary); }
@@ -96,43 +83,43 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 .subfolder .counts { font-size: 11px; color: var(--secondary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subfolder.off .name, .subfolder.off .counts { opacity: 0.6; }
 .subfolder .time { font-size: 11px; color: var(--secondary); }
-.more { font: inherit; font-size: 11px; color: var(--ember); background: none; border: 0; padding: 4px 0 2px 58px; }
+.more { font: inherit; font-size: 11px; color: var(--lens); background: none; border: 0; padding: 4px 0 2px 58px; }
 
 /* Setup's last step: the model's download, then indexing, as it goes. */
 .progress-card {
   max-width: 470px; margin: 26px auto 0; padding: 16px 18px;
-  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-md);
 }
 .progress-line { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13px; }
 .progress-what { font-weight: 600; }
 .progress-left { color: var(--secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bar { position: relative; height: 6px; margin-top: 10px; border-radius: 3px; background: var(--line); overflow: hidden; }
-.bar .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 3px; background: var(--moss); transition: width 0.3s; }
+.bar .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 3px; background: var(--ray); transition: width 0.3s; }
 .bar.busy .fill { width: 30%; animation: busy 1.3s ease-in-out infinite; }
 .bar.done .fill { width: 100%; }
 @keyframes busy { from { left: -30%; } to { left: 100%; } }
 .progress-note { font-size: 12px; color: var(--secondary); line-height: 1.45; margin: 10px 0 0; }
 
 button {
-  font: inherit; font-size: 13px; color: var(--text); background: var(--card); border: 1px solid var(--line);
-  border-radius: 7px; padding: 6px 16px;
+  font: inherit; font-size: 13px; color: var(--text); background: var(--card); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md); padding: 6px 16px;
 }
-button.primary { background: var(--moss); color: white; border-color: transparent; }
+button.primary { background: var(--lens); color: var(--on-lens); border-color: transparent; }
 button.primary:disabled { opacity: 0.45; }
-button.link { background: none; border: 0; color: var(--ember); padding: 10px 2px 0; }
+button.link { background: none; border: 0; color: var(--lens); padding: 10px 2px 0; }
 
 .note { font-size: 11px; color: var(--secondary); margin-top: 18px; }
 
 .keys { display: flex; gap: 6px; margin: 8px 0 4px; }
 .key {
   min-width: 44px; padding: 8px 12px; text-align: center; font-size: 16px; font-weight: 500;
-  background: var(--card); border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 9px;
+  background: var(--card); border: 1px solid var(--line-strong); border-bottom-width: 3px; border-radius: var(--radius-md);
 }
 
 .shortcut-note { font-size: 12px; color: var(--secondary); line-height: 1.45; margin: 12px 0 0; max-width: 560px; }
 .command {
   display: block; margin-top: 8px; padding: 8px 10px; font-size: 12px; user-select: text; -webkit-user-select: text;
-  background: var(--card); border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; cursor: text;
+  background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius-md); overflow-wrap: anywhere; cursor: text;
 }
 
 .panel-keys { display: grid; grid-template-columns: 80px 1fr; gap: 8px 12px; margin: 0; }

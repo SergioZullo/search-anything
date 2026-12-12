@@ -4,7 +4,7 @@
 //! person turned it off (Settings → General), DigUp reads its update feed (`plugins.updater.endpoints` in
 //! tauri.conf.json: updates/<os>-<arch>.json in DigUp's repository, one file per platform so a release for one
 //! system alone moves only that system's feed; a release adds it last). An update it finds waits
-//! quietly, as on the Mac: "Update to DigUp X…" in the tray menu, a dot on the tray icon, a line in the window's status
+//! quietly, as on the Mac: "Update to RayDex X…" in the tray menu, a dot on the tray icon, a line in the window's status
 //! bar. Choosing it shows what's new; then DigUp downloads it, checks its signature against the public key in
 //! tauri.conf.json, installs it and starts again. The Windows installer and the AppImage update themselves; a .deb needs
 //! admin rights to be replaced, so there the update's release page opens instead.
@@ -75,11 +75,11 @@ impl Updates {
         let percent = *self.percent.lock().unwrap();
         Some(match phase {
             Phase::Downloading => match percent {
-                Some(percent) => (format!("Downloading Search Anything {version}… {percent}%"), false),
-                None => (format!("Downloading Search Anything {version}…"), false),
+                Some(percent) => (format!("Downloading RayDex {version}… {percent}%"), false),
+                None => (format!("Downloading RayDex {version}…"), false),
             },
-            Phase::Installing => (format!("Installing Search Anything {version}…"), false),
-            _ => (format!("Update to Search Anything {version}…"), true),
+            Phase::Installing => (format!("Installing RayDex {version}…"), false),
+            _ => (format!("Update to RayDex {version}…"), true),
         })
     }
 }
@@ -139,7 +139,7 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    log(&shell, &format!("Search Anything {} started", app.package_info().version));
+    log(&shell, &format!("RayDex {} started", app.package_info().version));
     let debug = shell.options.debug_update_check;
     if !debug && (cfg!(debug_assertions) || shell.dev_run()) {
         return;
@@ -218,19 +218,19 @@ pub async fn check(app: &AppHandle, asked: bool) {
             *shell.updates.found.lock().unwrap() = None;
             changed(app);
             if asked {
-                tell(app, "You're up to date", &format!("Search Anything {} is the newest version.", app.package_info().version));
+                tell(app, "You're up to date", &format!("RayDex {} is the newest version.", app.package_info().version));
             }
         }
         Err(error) => {
             log(&shell, &format!("couldn't check: {error}"));
             if asked {
-                tell(app, "Check for Updates", &format!("Search Anything couldn't check for updates: {error}"));
+                tell(app, "Check for Updates", &format!("RayDex couldn't check for updates: {error}"));
             }
         }
     }
 }
 
-/// "Update to DigUp X…": what's new, then Install and Restart (or, for a .deb, the release page to download it from).
+/// "Update to RayDex X…": what's new, then Install and Restart (or, for a .deb, the release page to download it from).
 pub fn offer(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let Some(update) = shell.updates.found.lock().unwrap().clone() else { return };
@@ -238,7 +238,7 @@ pub fn offer(app: &AppHandle) {
         return;   // already on its way
     }
     let installs = installs_itself();
-    let mut text = format!("Search Anything {} is available. You have {}.", update.version, app.package_info().version);
+    let mut text = format!("RayDex {} is available. You have {}.", update.version, app.package_info().version);
     if let Some(notes) = update.body.as_deref().map(str::trim).filter(|notes| !notes.is_empty()) {
         text.push_str("\n\n");
         text.push_str(notes);
@@ -251,7 +251,7 @@ pub fn offer(app: &AppHandle) {
     app.clone()
         .dialog()
         .message(text)
-        .title("Search Anything Update")
+        .title("RayDex Update")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
         .show(move |yes| {
@@ -328,7 +328,7 @@ fn failed(app: &AppHandle, problem: &str) {
     *shell.updates.percent.lock().unwrap() = None;
     changed(app);
     if !shell.options.debug_update_install {
-        tell(app, "Search Anything Update", &format!("The update didn't go through: {problem}"));
+        tell(app, "RayDex Update", &format!("The update didn't go through: {problem}"));
     }
 }
 
