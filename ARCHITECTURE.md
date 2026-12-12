@@ -113,7 +113,7 @@ One part, the **governor**, is asked before every batch. Nothing else decides wh
 |---|---|
 | Memory, indexing | 400 MB by default, can be changed. Checked after every batch; over it, the file is finished, the process ends and a fresh one goes on |
 | Memory, search idle | the process ends 2 minutes after the last search. Dropping the encoder isn't enough: about 110 MB stays with the process (measured 2026-12-11) |
-| Memory, search in use | the encoder (about 190 MB); vectors are a mapped file the system can drop |
+| Memory, search in use | the encoder (about 190 MB; opened for queries at a context of 512 tokens and 1 text, as in Swift, where the indexer's is 2048 and 16); vectors are a mapped file the system can drop |
 | Processor | 2 threads by default. The indexer is started capped at QoS utility (`taskpolicy -c utility`), which also covers the threads llama.cpp makes; the thread that encodes stays at utility, only the one that reads files goes to background (DECISIONS 10) |
 | Graphics | the share of time it may work: Quiet 25%, Balanced 50%, Full 100%. After a batch that took *t*, it rests. Only the meaning stage uses the chip: reading and cutting files takes no share and is asked of the governor every 64 files |
 | When | not on Low Power Mode, not when the Mac is hot, on battery only if allowed and above 20%, within chosen hours |

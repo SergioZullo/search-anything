@@ -66,7 +66,7 @@ fn run() -> Result<i32> {
                     .unwrap_or(Duration::from_secs(120)),
             };
             let device = args.value("--device") == Some("cpu");
-            let source = app::encoder::LlamaSource::new(args.models()?, device);
+            let source = app::encoder::LlamaSource::for_queries(args.models()?, device);
             // Utility, not background: a person waits for the answer (measured 2026-12-11: background made later
             // questions about five times slower, utility as fast as no lowering at all).
             if let Err(e) = governor::lower_priority(governor::Scope::ThreadUtility) {

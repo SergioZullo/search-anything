@@ -70,14 +70,31 @@ pub trait EncoderSource {
 pub struct LlamaSource {
     models: PathBuf,
     processor_only: bool,
+    /// Context tokens and texts per batch; the encoder's own defaults (2048 and 16, for documents) when `None`.
+    shape: Option<(u32, u32)>,
 }
 
+/// What a query encoder holds: Swift's `LlamaEmbedder` reserves less for queries and cuts them at 512 tokens ("queries
+/// are short"). It embeds one text at a time, so one sequence.
+pub const QUERY_CONTEXT_TOKENS: u32 = 512;
+
 impl LlamaSource {
-    /// A source for the model in `models`. `processor_only` keeps the graphics chip out of it.
+    /// A source for the model in `models`, sized for documents. `processor_only` keeps the graphics chip out of it.
     pub fn new(models: PathBuf, processor_only: bool) -> LlamaSource {
         LlamaSource {
             models,
             processor_only,
+            shape: None,
+        }
+    }
+
+    /// A source for the search service and the one-shot search: one query at a time, cut at
+    /// [`QUERY_CONTEXT_TOKENS`] tokens as the Swift engine cuts them. The smaller context saves no measurable memory for
+    /// one query (about 180 MB peak either way, 2026-12-12, M1 Max): it is here for parity.
+    pub fn for_queries(models: PathBuf, processor_only: bool) -> LlamaSource {
+        LlamaSource {
+            shape: Some((QUERY_CONTEXT_TOKENS, 1)),
+            ..LlamaSource::new(models, processor_only)
         }
     }
 
@@ -105,7 +122,7 @@ impl EncoderSource for LlamaSource {
         if !file.is_file() {
             return Err(Error::ModelMissing(file));
         }
-        let options = llama::Options {
+        let mut options = llama::Options {
             device: if self.processor_only {
                 llama::Device::Processor
             } else {
@@ -113,6 +130,10 @@ impl EncoderSource for LlamaSource {
             },
             ..llama::Options::default()
         };
+        if let Some((context_tokens, max_sequences)) = self.shape {
+            options.context_tokens = context_tokens;
+            options.max_sequences = max_sequences;
+        }
         let max_texts = options.max_sequences as usize;
         let inner = llama::TextEncoder::open(&file, &options)?;
         Ok(LlamaEncoder { inner, max_texts })

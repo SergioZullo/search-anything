@@ -90,7 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let processor = take("--device").is_some_and(|d| d == "processor");
     let args = Args::parse(&raw)?;
     let index = args.index()?;
-    let mut source = LlamaSource::new(args.models()?, processor);
+    let mut source = LlamaSource::for_queries(args.models()?, processor);
     let t = Instant::now();
     let mut encoder = source.open()?;
     let load_s = t.elapsed().as_secs_f64();

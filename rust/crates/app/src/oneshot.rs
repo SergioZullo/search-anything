@@ -30,6 +30,13 @@ fn source(args: &Args) -> Result<LlamaSource> {
     Ok(LlamaSource::new(args.models()?, device))
 }
 
+/// The source for one query (see [`LlamaSource::for_queries`]).
+fn query_source(args: &Args) -> Result<LlamaSource> {
+    let device = args.value("--device") == Some("cpu")
+        || std::env::var("DIGUP_DEVICE").is_ok_and(|d| d == "cpu");
+    Ok(LlamaSource::for_queries(args.models()?, device))
+}
+
 /// `index`: one sync and all the indexing it asks for, in the words of `digup index`.
 pub fn index(args: &Args) -> Result<i32> {
     let options = Options::from_args(args)?;
@@ -177,7 +184,7 @@ pub fn search(args: &Args) -> Result<i32> {
     }
     let vectors = searcher.vector_count()?;
     if vectors > 0 && args.value("--no-meaning").is_none() && !args.flag("--no-meaning") {
-        let mut src = source(args)?;
+        let mut src = query_source(args)?;
         let mut encoder = src.open()?;
         let prompt = if code {
             prompts::code_query(&text)

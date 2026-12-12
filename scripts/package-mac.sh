@@ -7,6 +7,7 @@
 # changes that, so macOS asks again. It builds and checks; it never installs, copies to /Applications, opens the app or
 # adds a login item.
 #   scripts/package-mac.sh           → build.noindex/RayDex.app   (build.noindex/ is ignored by git)
+#   scripts/dmg-mac.sh               then makes a disk image of the built app (build.noindex/RayDex-<version>.dmg)
 #   DEVELOPER_ID="Developer ID Application: …" scripts/package-mac.sh     signed with that identity instead
 #   JOBS=2 (default)                 compile jobs for cargo and swift
 # Needs Swift, Rust and the patched llama.cpp (scripts/build-llama.sh builds it once, into Vendor/).

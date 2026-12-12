@@ -287,3 +287,67 @@ fn embed_tokens_names_the_sequence_it_refuses() -> Test {
     }
     Ok(())
 }
+
+/// The encoder as the search service opens it: one query at a time, 512 tokens.
+fn query_options() -> Options {
+    Options {
+        context_tokens: 512,
+        max_sequences: 1,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_query_of_512_tokens_or_fewer_has_the_same_vector_at_512_and_at_2048() -> Test {
+    let Some(model) = common::model_path() else {
+        return Ok(());
+    };
+    let _one = common::serial();
+    let mut documents = open(&model, Options::default())?;
+    let mut queries = open(&model, query_options())?;
+    let long_but_fits = format!("task: search result | query: {}", "invoice ".repeat(400));
+    let owned = [
+        "task: search result | query: rent".to_owned(),
+        "task: search result | query: größe der Rechnung für 日本語のテキスト 🦀".to_owned(),
+        "task: code retrieval | query: retry a failed call with backoff".to_owned(),
+        long_but_fits,
+    ];
+    for text in &owned {
+        let n = documents.token_count(text)?;
+        assert!(n <= 512, "the test text must fit: {n} tokens");
+        let a = documents.embed(&[text.as_str()])?;
+        let b = queries.embed(&[text.as_str()])?;
+        assert_eq!(a[0].as_slice(), b[0].as_slice(), "{text}");
+    }
+    // The longest of them is near the limit, so the test would notice a context that is a little too small.
+    assert!(documents.token_count(&owned[3])? > 400);
+    Ok(())
+}
+
+#[test]
+fn a_query_over_512_tokens_is_cut_to_512_with_the_end_token() -> Test {
+    let Some(model) = common::model_path() else {
+        return Ok(());
+    };
+    let _one = common::serial();
+    let documents = open(&model, Options::default())?;
+    let mut queries = open(&model, query_options())?;
+    let long = format!("task: search result | query: {}", "word ".repeat(4000));
+    let cut = queries.tokens(&long)?;
+    let uncut = documents.tokens(&long)?;
+    let end = *documents
+        .tokens("")?
+        .last()
+        .ok_or("an empty text has no tokens")?;
+    assert_eq!(cut.len(), 512);
+    assert_eq!(cut[..511], uncut[..511]);
+    assert_eq!(cut[511], end);
+    // And it embeds: the cut text is accepted by the 512 context, and gives the vector of its own 512 tokens.
+    let by_text = queries.embed(&[long.as_str()])?;
+    let by_tokens = queries
+        .embed_tokens(&[cut.as_slice()])
+        .next()
+        .ok_or("no batch")??;
+    assert_eq!(by_text[0].as_slice(), by_tokens.vectors[0].as_slice());
+    Ok(())
+}
