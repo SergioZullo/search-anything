@@ -217,3 +217,73 @@ fn the_picture_and_sound_file_is_not_a_text_model() -> Test {
     assert!(result.is_err());
     Ok(())
 }
+
+/// Texts for the token tests: short, non-ASCII, empty, and one far longer than the context, which gets cut.
+fn token_test_texts() -> Vec<String> {
+    vec![
+        "title: invoices | text: the rent is due on the first".to_owned(),
+        "title: größe | text: Überprüfung der Rechnung für 日本語のテキスト and emoji 🦀"
+            .to_owned(),
+        String::new(),
+        "word ".repeat(6_000),
+        "title: last | text: a short one after the long one".to_owned(),
+    ]
+}
+
+#[test]
+fn tokens_given_to_embed_tokens_are_what_embed_would_tokenise() -> Test {
+    let Some(model) = common::model_path() else {
+        return Ok(());
+    };
+    let _one = common::serial();
+    let mut encoder = open(&model, Options::default())?;
+    let owned = token_test_texts();
+    let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let tokens: Vec<Vec<i32>> = texts
+        .iter()
+        .map(|t| encoder.tokens(t))
+        .collect::<Result<_, _>>()?;
+    // The long text is cut to exactly the context size, as `token_count` says.
+    assert_eq!(tokens[3].len(), encoder.max_tokens());
+    for (text, t) in texts.iter().zip(&tokens) {
+        assert_eq!(encoder.token_count(text)?, t.len());
+    }
+    let slices: Vec<&[i32]> = tokens.iter().map(Vec::as_slice).collect();
+    let by_text: Vec<_> = encoder.embed_batches(&texts).collect::<Result<_, _>>()?;
+    let by_tokens: Vec<_> = encoder.embed_tokens(&slices).collect::<Result<_, _>>()?;
+    assert_eq!(by_text.len(), by_tokens.len());
+    for (a, b) in by_text.iter().zip(&by_tokens) {
+        assert_eq!((a.range.clone(), a.tokens), (b.range.clone(), b.tokens));
+        assert_eq!(a.vectors.len(), b.vectors.len());
+        for (x, y) in a.vectors.iter().zip(&b.vectors) {
+            assert_eq!(x.as_slice(), y.as_slice(), "vectors must be identical");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn embed_tokens_names_the_sequence_it_refuses() -> Test {
+    let Some(model) = common::model_path() else {
+        return Ok(());
+    };
+    let _one = common::serial();
+    let mut encoder = open(&model, Options::default())?;
+    let good = encoder.tokens("title: a | text: b")?;
+    let empty: Vec<i32> = Vec::new();
+    let unknown = vec![i32::MAX];
+    let too_long = vec![good[0]; encoder.max_tokens() + 1];
+    for (bad, what) in [
+        (&empty, "empty"),
+        (&unknown, "unknown"),
+        (&too_long, "long"),
+    ] {
+        let slices: Vec<&[i32]> = vec![good.as_slice(), good.as_slice(), bad.as_slice()];
+        let failure = encoder
+            .embed_tokens(&slices)
+            .find_map(Result::err)
+            .ok_or_else(|| format!("{what}: no error"))?;
+        assert_eq!(failure.text_index(), Some(2), "{what}");
+    }
+    Ok(())
+}

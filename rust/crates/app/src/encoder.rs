@@ -28,12 +28,28 @@ pub struct EncodeFailure {
     pub message: String,
 }
 
+/// A text and its tokens, made once by [`Encoder::tokenize`], on their way into a batch.
+#[derive(Debug, Clone, Copy)]
+pub struct Prepared<'a> {
+    /// The text the tokens were made from (for what is only told about the text, and for fakes).
+    pub text: &'a str,
+    /// What [`Encoder::tokenize`] gave for `text`.
+    pub tokens: &'a [i32],
+}
+
 /// A loaded model.
 pub trait Encoder {
-    /// Tokens the text takes in a batch (cut to the context size).
-    fn token_count(&self, text: &str) -> std::result::Result<usize, EncodeFailure>;
+    /// The tokens the text takes in a batch (cut to the context size): their number is what packing counts, and the
+    /// list itself goes to [`Encoder::embed_tokens`], so a text is tokenised once.
+    fn tokenize(&self, text: &str) -> std::result::Result<Vec<i32>, EncodeFailure>;
     /// The vectors of `texts`, which the caller has packed to be one batch.
     fn embed(&mut self, texts: &[&str]) -> std::result::Result<Embedded, EncodeFailure>;
+    /// The vectors of texts that were tokenised by [`Encoder::tokenize`], packed by the caller to be one batch. The
+    /// same vectors `embed` gives for their texts.
+    fn embed_tokens(
+        &mut self,
+        batch: &[Prepared<'_>],
+    ) -> std::result::Result<Embedded, EncodeFailure>;
     /// Processor threads for the batches that follow.
     fn set_threads(&mut self, threads: u32) -> Result<()>;
     /// Most texts one batch holds.
@@ -110,43 +126,58 @@ fn failure(e: llama::Error) -> EncodeFailure {
     }
 }
 
+/// The one batch that a caller packed, as `Embedded`.
+fn only_batch(
+    mut batches: llama::Batches<'_>,
+    texts: usize,
+) -> std::result::Result<Embedded, EncodeFailure> {
+    // The caller packed exactly one batch: one step of the iterator is all of it.
+    let first = match batches.next() {
+        Some(Ok(batch)) => batch,
+        Some(Err(e)) => return Err(failure(e)),
+        None => {
+            return Err(EncodeFailure {
+                text: None,
+                message: "no batch came back".into(),
+            });
+        }
+    };
+    if first.range != (0..texts) {
+        return Err(EncodeFailure {
+            text: None,
+            message: format!(
+                "the encoder took {} of {} texts as one batch",
+                first.range.len(),
+                texts
+            ),
+        });
+    }
+    Ok(Embedded {
+        vectors: first
+            .vectors
+            .iter()
+            .map(|v| v.as_slice().to_vec())
+            .collect(),
+        tokens: first.tokens,
+        process_time: first.process_time,
+    })
+}
+
 impl Encoder for LlamaEncoder {
-    fn token_count(&self, text: &str) -> std::result::Result<usize, EncodeFailure> {
-        self.inner.token_count(text).map_err(failure)
+    fn tokenize(&self, text: &str) -> std::result::Result<Vec<i32>, EncodeFailure> {
+        self.inner.tokens(text).map_err(failure)
     }
 
     fn embed(&mut self, texts: &[&str]) -> std::result::Result<Embedded, EncodeFailure> {
-        // The caller packed exactly one batch: one step of the iterator is all of it.
-        let mut batches = self.inner.embed_batches(texts);
-        let first = match batches.next() {
-            Some(Ok(batch)) => batch,
-            Some(Err(e)) => return Err(failure(e)),
-            None => {
-                return Err(EncodeFailure {
-                    text: None,
-                    message: "no batch came back".into(),
-                });
-            }
-        };
-        if first.range != (0..texts.len()) {
-            return Err(EncodeFailure {
-                text: None,
-                message: format!(
-                    "the encoder took {} of {} texts as one batch",
-                    first.range.len(),
-                    texts.len()
-                ),
-            });
-        }
-        Ok(Embedded {
-            vectors: first
-                .vectors
-                .iter()
-                .map(|v| v.as_slice().to_vec())
-                .collect(),
-            tokens: first.tokens,
-            process_time: first.process_time,
-        })
+        only_batch(self.inner.embed_batches(texts), texts.len())
+    }
+
+    fn embed_tokens(
+        &mut self,
+        batch: &[Prepared<'_>],
+    ) -> std::result::Result<Embedded, EncodeFailure> {
+        let sequences: Vec<&[i32]> = batch.iter().map(|p| p.tokens).collect();
+        only_batch(self.inner.embed_tokens(&sequences), batch.len())
     }
 
     fn set_threads(&mut self, threads: u32) -> Result<()> {

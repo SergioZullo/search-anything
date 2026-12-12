@@ -34,7 +34,7 @@
 //!   is set aside by `summaries` itself under its lock.
 
 use crate::emit::event;
-use crate::encoder::{Encoder, EncoderSource};
+use crate::encoder::{Encoder, EncoderSource, Prepared};
 use crate::error::{Error, Result};
 use crate::host::Host;
 use crate::indexer::{Indexer, RunEnd};
@@ -1241,32 +1241,38 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             return Err(Error::Encoder("the encoder isn't loaded".into()));
         };
         let cap = encoder.max_texts().max(1);
-        let mut picked: Vec<(i64, String)> = Vec::new();
-        let mut tokens = 0usize;
+        // Each row's prompt with its tokens, made once: the count packs the batch and the tokens go to the encoder. At
+        // most `cap` of them, 2,048 tokens each, and they are dropped when the batch is.
+        let mut picked: Vec<(i64, String, Vec<i32>)> = Vec::new();
+        let mut sum = 0usize;
         for row in waiting {
             if picked.len() >= cap {
                 break;
             }
             let prompt = engine::query::prompts::document(Some(&row.title), &row.text);
-            let n = match encoder.token_count(&prompt) {
-                Ok(n) => n,
+            let tokens = match encoder.tokenize(&prompt) {
+                Ok(tokens) => tokens,
                 Err(_) => {
                     skip.ids.insert(row.id);
                     continue;
                 }
             };
-            if !picked.is_empty() && tokens + n > EMBED_BATCH_TOKENS {
+            let n = tokens.len();
+            if !picked.is_empty() && sum + n > EMBED_BATCH_TOKENS {
                 break;
             }
-            tokens += n;
-            picked.push((row.id, prompt));
+            sum += n;
+            picked.push((row.id, prompt, tokens));
         }
         if picked.is_empty() {
             // Every one left in this page was refused by the tokenizer: they were skipped, ask again.
             return Ok(Embedding::Went);
         }
-        let texts: Vec<&str> = picked.iter().map(|(_, t)| t.as_str()).collect();
-        let embedded = match encoder.embed(&texts) {
+        let batch: Vec<Prepared<'_>> = picked
+            .iter()
+            .map(|(_, text, tokens)| Prepared { text, tokens })
+            .collect();
+        let embedded = match encoder.embed_tokens(&batch) {
             Ok(e) => e,
             Err(failure) => {
                 // A text the model could not do is left without a vector and not asked again in this pass; a failure of
@@ -1279,7 +1285,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     ));
                 }
                 match failure.text.and_then(|i| picked.get(i)) {
-                    Some((id, _)) => {
+                    Some((id, _, _)) => {
                         skip.ids.insert(*id);
                         return Ok(Embedding::Went);
                     }
@@ -1288,7 +1294,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             }
         };
         let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
-        for ((id, _), vector) in picked.iter().zip(&embedded.vectors) {
+        for ((id, _, _), vector) in picked.iter().zip(&embedded.vectors) {
             // A vector that is the wrong size, not a number or all zeros would match nothing, silently: it is not stored.
             let usable = vector.len() == llama::DIM
                 && vector.iter().all(|x| x.is_finite())

@@ -10,6 +10,7 @@
 
 mod access;
 mod clipboard;
+mod coalesce;
 mod editors;
 mod engines;
 mod helper;
@@ -151,6 +152,8 @@ struct Shell {
     tray_host: Ordered<Option<(bool, std::time::Instant)>>,
     /// When the search service last reloaded the index (while indexing, at most every few seconds).
     reloaded: Ordered<Instant>,
+    /// When the tray and the pages were last refreshed for an indexed file, and whether one is owed (coalesce.rs).
+    change_gate: Ordered<coalesce::Gate>,
     /// When the index helper's watchdog ended it lately (on a file whose reading ran away).
     watchdog_stops: Ordered<Vec<Instant>>,
     /// The window's size inside its frame, as its page last reported it (GTK's own counts its title bar and shadow).
@@ -187,18 +190,15 @@ impl Shell {
         code_folders_of(&self.options, &self.settings)
     }
 
-    /// Changes the settings and writes them. The lock on the settings is held for the change only: the file is written from a
-    /// copy, after it is let go, so that a slow disk doesn't hold up everything that reads a setting. Saves wait for each
-    /// other, so that the file always ends as the last change left it.
+    /// Like `update_settings`; the closure also says whether it changed anything, and if not nothing is written.
+    fn update_settings_if_changed<R>(&self, change: impl FnOnce(&mut Settings) -> Result<(R, bool), String>) -> Result<R, String> {
+        update_settings_if_changed_in(&self.save_lock, &self.settings, &self.settings_path, change)
+    }
+
+    /// Changes the settings and writes them: the one way the settings are saved (a test reads the sources for any other).
+    /// See `update_settings_in`.
     fn update_settings<R>(&self, change: impl FnOnce(&mut Settings) -> Result<R, String>) -> Result<R, String> {
-        let _saving = self.save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (done, copy) = {
-            let mut settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let done = change(&mut settings)?;
-            (done, settings.clone())
-        };
-        copy.save(&self.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-        Ok(done)
+        update_settings_in(&self.save_lock, &self.settings, &self.settings_path, change)
     }
 
     fn is_set_up(&self) -> bool {
@@ -371,6 +371,34 @@ fn search_folders(shell: &Shell) -> Folders {
         ignore: engines::ignore_lines(&settings),
         purpose: purpose_on(&settings, &shell.code_folders()),
     }
+}
+
+/// Changes the settings and writes them. The lock on the settings is held for the change only: the file is written from a
+/// copy, after it is let go, so that a slow disk doesn't hold up everything that reads a setting. Saves wait for each
+/// other (`save_lock`, which `Settings::save`'s one temporary file needs), so that the file always ends as the last change
+/// left it. If the change fails nothing is written.
+fn update_settings_in<R>(
+    save_lock: &Ordered<()>, settings: &Ordered<Settings>, path: &Path, change: impl FnOnce(&mut Settings) -> Result<R, String>,
+) -> Result<R, String> {
+    update_settings_if_changed_in(save_lock, settings, path, |settings| Ok((change(settings)?, true)))
+}
+
+/// `update_settings_in` for a change that may turn out to be none: the closure also says whether it changed anything, and
+/// when it didn't the file is not written (still under `save_lock`, so it can't overtake a save in progress).
+fn update_settings_if_changed_in<R>(
+    save_lock: &Ordered<()>, settings: &Ordered<Settings>, path: &Path,
+    change: impl FnOnce(&mut Settings) -> Result<(R, bool), String>,
+) -> Result<R, String> {
+    let _saving = save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (done, copy) = {
+        let mut settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (done, changed) = change(&mut settings)?;
+        (done, changed.then(|| settings.clone()))
+    };
+    if let Some(copy) = copy {
+        copy.save(path).map_err(|error| format!("can't save the settings: {error}"))?;
+    }
+    Ok(done)
 }
 
 /// Code search's folders: the launch arguments' in dev runs, else the settings'.
@@ -1225,6 +1253,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         tray_look: Ordered::new(locks::LEAF, "tray_look", None),
         tray_host: Ordered::new(locks::LEAF, "tray_host", None),
         reloaded: Ordered::new(locks::LEAF, "reloaded", Instant::now()),
+        change_gate: Ordered::new(locks::LEAF, "change_gate", coalesce::Gate::default()),
         watchdog_stops: Ordered::new(locks::LEAF, "watchdog_stops", Default::default()),
         window_inner: Ordered::new(locks::LEAF, "window_inner", None),
         window_search: Ordered::new(locks::LEAF, "window_search", None),
@@ -1832,18 +1861,20 @@ fn remember_place(window: &tauri::WebviewWindow) {
         })
     };
     let position = if maximized || shell.wayland { None } else { window.outer_position().ok() };
-    let mut settings = shell.settings.lock().unwrap();
-    let mut place = settings.window.clone().unwrap_or_default();
-    place.maximized = maximized;
-    // A maximized window keeps the size and place it comes back to.
-    if let Some((width, height)) = size {
-        (place.width, place.height) = (width, height);
-    }
-    if let Some(position) = position {
-        (place.x, place.y) = (Some(position.x), Some(position.y));
-    }
-    settings.window = Some(place);
-    let _ = settings.save(&shell.settings_path);
+    // A window's place that can't be written is not worth an error: the next move writes it again.
+    let _ = shell.update_settings(|settings| {
+        let mut place = settings.window.clone().unwrap_or_default();
+        place.maximized = maximized;
+        // A maximized window keeps the size and place it comes back to.
+        if let Some((width, height)) = size {
+            (place.width, place.height) = (width, height);
+        }
+        if let Some(position) = position {
+            (place.x, place.y) = (Some(position.x), Some(position.y));
+        }
+        settings.window = Some(place);
+        Ok(())
+    });
 }
 
 /// The window's size: 1040 × 700, or less on a small screen (a laptop's 1366 × 768 at 125% has 1093 × 614 to show
@@ -2044,9 +2075,10 @@ fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> R
         if shortcuts.is_registered(old.as_str()) {
             let _ = shortcuts.unregister(old.as_str());
         }
-        let mut settings = shell.settings.lock().unwrap();
-        settings.hotkey = hotkey;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.hotkey = hotkey;
+            Ok(())
+        })?;
     }
     Ok(shell.hotkey_text())
 }
@@ -2055,11 +2087,12 @@ fn set_hotkey(app: AppHandle, shell: State<'_, Arc<Shell>>, hotkey: String) -> R
 #[tauri::command]
 fn remove_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        let inside = |path: &str| Path::new(path).starts_with(&folder);
-        settings.folders.retain(|path| path != &folder);
-        settings.skipped.retain(|path| !inside(path));
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            let inside = |path: &str| Path::new(path).starts_with(&folder);
+            settings.folders.retain(|path| path != &folder);
+            settings.skipped.retain(|path| !inside(path));
+            Ok(())
+        })?;
     }
     shell.prune.store(true, Ordering::SeqCst);
     apply_folders(&app);
@@ -2096,15 +2129,16 @@ async fn set_code_folders(app: AppHandle, shell: State<'_, Arc<Shell>>, folders:
         return turn_off_code(app, shell).await;
     }
     {
-        let mut settings = shell.settings.lock().unwrap();
-        if settings.code_folders.iter().any(|folder| !folders.contains(folder)) {
-            shell.prune.store(true, Ordering::SeqCst);
-        }
-        settings.code_folders = folders;
-        settings.forget_enhance_of_removed_folders();
-        settings.code_skipped = skipped;
-        settings.delete_code_index = false;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            if settings.code_folders.iter().any(|folder| !folders.contains(folder)) {
+                shell.prune.store(true, Ordering::SeqCst);
+            }
+            settings.code_folders = folders;
+            settings.forget_enhance_of_removed_folders();
+            settings.code_skipped = skipped;
+            settings.delete_code_index = false;
+            Ok(())
+        })?;
     }
     // A folder that had descriptions on may be gone: no folder wanting them ends the download.
     discard_unwanted_purpose_download(&shell);
@@ -2122,12 +2156,10 @@ fn choose_code_folders(app: AppHandle) {
 /// Settings → Code: stops searching the code in a folder (its files leave the code index).
 #[tauri::command]
 async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: String) -> Result<(), String> {
-    let off = {
-        let mut settings = shell.settings.lock().unwrap();
+    let off = shell.update_settings(|settings| {
         settings.remove_code_folder(&folder);
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
-        settings.code_folders.is_empty()
-    };
+        Ok(settings.code_folders.is_empty())
+    })?;
     if off {
         return turn_off_code(app, shell).await;
     }
@@ -2142,12 +2174,13 @@ async fn remove_code_folder(app: AppHandle, shell: State<'_, Arc<Shell>>, folder
 #[tauri::command]
 async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.code_folders.clear();
-        settings.code_skipped.clear();
-        settings.code_enhance.clear();
-        settings.delete_code_index = true;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.code_folders.clear();
+            settings.code_skipped.clear();
+            settings.code_enhance.clear();
+            settings.delete_code_index = true;
+            Ok(())
+        })?;
     }
     let shell = shell.inner().clone();
     discard_unwanted_purpose_download(&shell);
@@ -2167,9 +2200,10 @@ async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(
 /// Settings → General: what a click on the tray icon does ("window" or "panel").
 #[tauri::command]
 fn set_tray_click(shell: State<'_, Arc<Shell>>, click: String) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.tray_click = if click == "panel" { click } else { String::new() };
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+    shell.update_settings(|settings| {
+        settings.tray_click = if click == "panel" { click } else { String::new() };
+        Ok(())
+    })
 }
 
 /// Check for Updates… (the tray, the window's ⋯, Settings): the answer is shown, and an update found is offered.
@@ -2187,17 +2221,19 @@ fn offer_update(app: AppHandle) {
 /// Settings → General: "Check for updates automatically".
 #[tauri::command]
 fn set_update_checks(shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.update_checks_off = !on;
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+    shell.update_settings(|settings| {
+        settings.update_checks_off = !on;
+        Ok(())
+    })
 }
 
 /// Settings → Code: the editor code results open in (an editor's id, or "default" for the file's default app).
 #[tauri::command]
 fn set_code_editor(shell: State<'_, Arc<Shell>>, editor: String) -> Result<(), String> {
-    let mut settings = shell.settings.lock().unwrap();
-    settings.code_editor = editor;
-    settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))
+    shell.update_settings(|settings| {
+        settings.code_editor = editor;
+        Ok(())
+    })
 }
 
 /// Settings → Code: "Understand classes and methods" for one code folder. The engine is given the new choice at once.
@@ -2370,9 +2406,10 @@ fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
 #[tauri::command]
 fn set_skipped(app: AppHandle, shell: State<'_, Arc<Shell>>, skipped: Vec<String>) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.skipped = skipped;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.skipped = skipped;
+            Ok(())
+        })?;
     }
     apply_folders(&app);
     Ok(())
@@ -2387,13 +2424,15 @@ fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -
         .filter(|kind| !kind.is_empty())
         .collect();
     list.dedup();
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    let changed = shell.update_settings_if_changed(|settings| {
         if settings.skip_types == list {
-            return Ok(list);
+            return Ok((false, false));
         }
         settings.skip_types = list.clone();
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        Ok((true, true))
+    })?;
+    if !changed {
+        return Ok(list);
     }
     apply_folders(&app);
     Ok(list)
@@ -2403,10 +2442,11 @@ fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -
 #[tauri::command]
 fn set_index_hours(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool, start: u32, end: u32) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.index_hours_on = on;
-        settings.index_hours = hours::Hours { start: start % 1440, end: end % 1440 };
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.index_hours_on = on;
+            settings.index_hours = hours::Hours { start: start % 1440, end: end % 1440 };
+            Ok(())
+        })?;
     }
     held_now(&app);
     Ok(())
@@ -2467,9 +2507,10 @@ fn with_exec(text: &str, exec: &str) -> String {
 #[tauri::command]
 fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.processor_only = on;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.processor_only = on;
+            Ok(())
+        })?;
     }
     shell.searchers.stop();
     shell.swift_index.stop();
@@ -2481,9 +2522,10 @@ fn set_processor_only(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) ->
 #[tauri::command]
 fn set_center_panel(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
     {
-        let mut settings = shell.settings.lock().unwrap();
-        settings.center_panel = on;
-        settings.save(&shell.settings_path).map_err(|error| format!("can't save the settings: {error}"))?;
+        shell.update_settings(|settings| {
+            settings.center_panel = on;
+            Ok(())
+        })?;
     }
     later(&app, remake_panel);
     Ok(())
@@ -2817,8 +2859,32 @@ fn index_event(app: &AppHandle, engine: Engine, event: Value) {
         "ended" => index_ended(app, engine, &event),
         _ => {}
     }
-    changed(app);
-    let _ = app.emit("helper", json!({"from": "index", "engine": engine.name(), "event": event}));
+    // Every event is in the status by now; only the refresh of the tray and the pages is spaced out, and only for `file`.
+    changed_soon(app, event["event"] != "file");
+    // Only the setup window reads the index helper's events (its tally of files by kind); no other page does.
+    if matches!(event["event"].as_str(), Some("sync" | "file" | "rest")) && app.get_webview_window("setup").is_some() {
+        let _ = app.emit_to("setup", "helper", json!({"from": "index", "engine": engine.name(), "event": event}));
+    }
+}
+
+/// `changed`, but a `file` event's refresh is at most every quarter of a second, the last one always landing (coalesce.rs).
+/// Callable from any thread with no lock held, like `changed`. One timer at most waits at a time.
+fn changed_soon(app: &AppHandle, urgent: bool) {
+    locks::none_held("changed_soon");
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let ask = shell.change_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ask(Instant::now(), urgent);
+    match ask {
+        coalesce::Ask::Now => changed(app),
+        coalesce::Ask::Waiting => {}
+        coalesce::Ask::Wait(wait) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(wait).await;
+                shell.change_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fire(Instant::now());
+                changed(&app);
+            });
+        }
+    }
 }
 
 /// An index helper ended by itself (helper.rs's "ended"). A sync asked of it as it was leaving (it exits a minute after
@@ -3113,6 +3179,88 @@ mod tests {
                 locks >= 2 || (locks >= 1 && hidden && !statement.contains("status.lock()"))
             })
             .collect()
+    }
+
+    /// Several threads change settings at once, through the one path every command uses. The file is whole after every
+    /// save that is read meanwhile, no save fails, and it ends as the last change left the settings in memory.
+    #[test]
+    fn saves_from_many_threads_leave_a_whole_file_that_matches_the_last_change() {
+        use crate::locks::{Ordered, SAVE, SETTINGS};
+        use crate::settings::Settings;
+        let folder = std::env::temp_dir().join(format!("raydex-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("settings.json");
+        let (save_lock, settings) = (Ordered::new(SAVE, "save_lock", ()), Ordered::new(SETTINGS, "settings", Settings::default()));
+        super::update_settings_in(&save_lock, &settings, &path, |_| Ok(())).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut reads = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let data = std::fs::read(&path).unwrap();
+                    assert!(serde_json::from_slice::<Settings>(&data).is_ok(), "the file was read half written");
+                    reads += 1;
+                }
+                reads
+            });
+            let writers: Vec<_> = (0..6)
+                .map(|thread| {
+                    let (save_lock, settings, path) = (&save_lock, &settings, &path);
+                    scope.spawn(move || {
+                        for step in 0..60 {
+                            // Each of these is a command that used to save by itself, without `save_lock`.
+                            let result = match thread % 3 {
+                                0 => super::update_settings_in(save_lock, settings, path, |s| { s.hotkey = format!("{thread}-{step}"); Ok(()) }),
+                                1 => super::update_settings_in(save_lock, settings, path, |s| { s.skipped = vec![format!("{thread}-{step}")]; Ok(()) }),
+                                _ => super::update_settings_in(save_lock, settings, path, |s| { s.center_panel = step % 2 == 0; s.code_editor = format!("{thread}-{step}"); Ok(()) }),
+                            };
+                            result.unwrap();
+                        }
+                    })
+                })
+                .collect();
+            // The reader is stopped before anything is asserted: a failed save must fail the test, not leave it waiting.
+            let writers: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let reads = reader.join();
+            assert!(writers.iter().all(Result::is_ok), "a save failed");
+            assert!(reads.unwrap() > 0);
+        });
+        let (on_disk, in_memory) = (Settings::load(&path), settings.lock().unwrap().clone());
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(serde_json::to_value(&on_disk).unwrap(), serde_json::to_value(&in_memory).unwrap());
+    }
+
+    #[test]
+    fn a_change_that_changes_nothing_writes_no_file() {
+        use crate::locks::{Ordered, SAVE, SETTINGS};
+        let folder = std::env::temp_dir().join(format!("raydex-nochange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("settings.json");
+        let (save_lock, settings) = (Ordered::new(SAVE, "save_lock", ()), Ordered::new(SETTINGS, "settings", crate::settings::Settings::default()));
+        super::update_settings_if_changed_in(&save_lock, &settings, &path, |_| Ok(((), false))).unwrap();
+        let written = path.exists();
+        super::update_settings_if_changed_in(&save_lock, &settings, &path, |_| Ok(((), true))).unwrap();
+        let after_change = path.exists();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(!written && after_change);
+    }
+
+    /// `Settings::save` writes one temporary file, so two saves at once can mix. Everything saves through `update_settings_in`.
+    #[test]
+    fn settings_are_saved_only_by_the_one_locked_path() {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "rs") && !path.ends_with("settings.rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                found.extend(
+                    statements(&source).into_iter().filter(|statement| (statement.contains(".save(") || statement.contains("Settings::save(")) && !statement.contains("copy.save(path)"))
+                        .map(|statement| format!("{}: {statement}", path.display())),
+                );
+            }
+        }
+        assert!(found.is_empty(), "settings saved outside `update_settings_in`:\n{}", found.join("\n"));
     }
 
     #[test]

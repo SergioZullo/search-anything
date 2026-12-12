@@ -25,7 +25,7 @@
 //! (one content past it, if it alone is bigger: at most `store::MAX_BATCH_STRETCHES`); the governor's batch sizes, rests
 //! and gates apply as they always did; a commit is made at least every `Settings::commit_every`.
 
-use crate::encoder::{Encoder, EncoderSource};
+use crate::encoder::{Encoder, EncoderSource, Prepared};
 use crate::error::{Error, Result};
 use crate::host::Host;
 use crate::indexer::{Asked, Indexer, RunEnd, Stage};
@@ -61,6 +61,12 @@ struct Item {
     /// The stretches' ids, in order.
     ids: Vec<i64>,
     prompts: Vec<String>,
+    /// The tokens of each prompt, made once, when the packer first looked at it, and dropped when its vector is made (or
+    /// the content is given up or committed). So only stretches that were looked at and not yet embedded hold any: the
+    /// ones of a batch that failed (at most the encoder's number of texts) and the one that did not fit the last
+    /// batch. Never more than 2,048 tokens (8 KB) each, and the stretches loaded at a time are at most
+    /// `store::MAX_BATCH_STRETCHES`, so at most 32 MB in the worst case, a few hundred KB in practice.
+    tokens: Vec<Option<Vec<i32>>>,
     vectors: Vec<Option<Vec<f32>>>,
     /// Stretches still to encode.
     remaining: usize,
@@ -100,6 +106,7 @@ impl Load {
         let item = &mut self.items[index];
         item.failed = Some(why);
         item.remaining = 0;
+        item.tokens.iter_mut().for_each(|t| *t = None);
         self.queue.retain(|&(c, _)| c != index);
     }
 }
@@ -233,6 +240,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 fresh,
                 ids: o.stretches.iter().map(|s| s.id).collect(),
                 remaining: prompts.len(),
+                tokens: vec![None; prompts.len()],
                 vectors: vec![None; prompts.len()],
                 prompts,
                 started: false,
@@ -252,28 +260,34 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         };
         let cap = encoder.max_texts().max(1);
         let mut picked: Vec<(usize, usize)> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
         let mut sum = 0usize;
         while let Some(&(c, p)) = load.queue.front() {
             if load.items[c].failed.is_some() {
                 load.queue.pop_front();
                 continue;
             }
-            let prompt = load.items[c].prompts[p].clone();
-            let n = match encoder.token_count(&prompt) {
-                Ok(n) => n,
-                Err(e) => {
-                    load.queue.pop_front();
-                    load.fail(c, format!("the encoder refused a stretch: {}", e.message));
-                    continue;
-                }
+            // Tokenised once: the count packs the batch, and the tokens themselves go to the encoder.
+            let item = &mut load.items[c];
+            let n = match &item.tokens[p] {
+                Some(tokens) => tokens.len(),
+                None => match encoder.tokenize(&item.prompts[p]) {
+                    Ok(tokens) => {
+                        let n = tokens.len();
+                        item.tokens[p] = Some(tokens);
+                        n
+                    }
+                    Err(e) => {
+                        load.queue.pop_front();
+                        load.fail(c, format!("the encoder refused a stretch: {}", e.message));
+                        continue;
+                    }
+                },
             };
             if !picked.is_empty() && (picked.len() >= cap || sum + n > max_tokens as usize) {
                 break;
             }
             load.queue.pop_front();
             picked.push((c, p));
-            texts.push(prompt);
             sum += n;
             if n > max_tokens as usize {
                 break;
@@ -282,9 +296,21 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         if picked.is_empty() {
             return Ok(());
         }
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mut batch: Vec<Prepared<'_>> = Vec::with_capacity(picked.len());
+        for &(c, p) in &picked {
+            let item = &load.items[c];
+            let Some(tokens) = item.tokens[p].as_deref() else {
+                return Err(Error::Encoder("a stretch to encode has no tokens".into()));
+            };
+            batch.push(Prepared {
+                text: &item.prompts[p],
+                tokens,
+            });
+        }
         let began = self.host.now();
-        match encoder.embed(&refs) {
+        let result = encoder.embed_tokens(&batch);
+        drop(batch);
+        match result {
             Ok(done) => {
                 if done.vectors.len() != picked.len() {
                     return Err(Error::Encoder(format!(
@@ -296,6 +322,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 for ((c, p), vector) in picked.iter().zip(done.vectors) {
                     let item = &mut load.items[*c];
                     item.vectors[*p] = Some(vector);
+                    item.tokens[*p] = None;
                     item.remaining = item.remaining.saturating_sub(1);
                     item.started = true;
                 }
@@ -414,6 +441,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             load.items[n].done = true;
             load.items[n].vectors = Vec::new();
             load.items[n].prompts = Vec::new();
+            load.items[n].tokens = Vec::new();
         }
         // The governor counts finished files to tell a restart that makes progress from one that doesn't.
         for _ in 0..committed {

@@ -247,12 +247,26 @@ function kindIcon(kind) {
   return icon;
 }
 
-/// The helper's JPEG of a page, a frame or a picture, asked for once per file and place.
+/// The helper's JPEG of a page, a frame or a picture, asked for once per file and place. At most 256 are kept: about the
+/// number of thumbnails a person scrolls through in a session, and each is a short data string. A render that fails is
+/// dropped, so the next request asks again instead of leaving the thumbnail blank for the rest of the session.
+const RENDER_LIMIT = 256;
 const renders = new Map();
 function rendered(path, kind, loc, pixels) {
   const key = `${path}|${kind}|${loc}|${pixels}`;
-  if (!renders.has(key)) renders.set(key, ask({ op: "render", path, kind, loc, pixels }).then((reply) => reply.image));
-  return renders.get(key);
+  const cached = renders.get(key);
+  if (cached) {
+    // A hit moves the key to the newest place, so the entries pushed out first are the ones nobody looked at lately.
+    renders.delete(key);
+    renders.set(key, cached);
+    return cached;
+  }
+  const render = ask({ op: "render", path, kind, loc, pixels }).then((reply) => reply.image);
+  renders.set(key, render);
+  if (renders.size > RENDER_LIMIT) renders.delete(renders.keys().next().value);
+  // Drop only this render: the key may by now hold a newer one.
+  render.catch(() => { if (renders.get(key) === render) renders.delete(key); });
+  return render;
 }
 
 /// What the helper renders for a result's picture: [kind, place], or null when it has none (documents, audio, code).

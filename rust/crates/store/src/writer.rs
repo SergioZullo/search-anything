@@ -1112,12 +1112,10 @@ impl Writer {
             for (_, v) in &item.vectors {
                 check_vector(v)?;
             }
-            let Some(owed) = load_owed(&self.conn, item.content)? else {
+            let Some(wanted) = owed_ids(&self.conn, item.content)? else {
                 report.contents_gone += 1;
                 continue;
             };
-            let wanted: std::collections::BTreeSet<i64> =
-                owed.stretches.iter().map(|s| s.id).collect();
             let given: std::collections::BTreeSet<i64> =
                 item.vectors.iter().map(|(id, _)| *id).collect();
             if given.len() != item.vectors.len() || given != wanted {
@@ -1576,6 +1574,23 @@ fn load_owed(conn: &Connection, content: i64) -> Result<Option<Owed>> {
         variant,
         stretches,
     }))
+}
+
+/// The ids of the stretches `load_owed` would give for `content`, and only those (no text is read). `None` when it owes
+/// nothing, or nobody points at it. `load_owed` also joins `fts` for the text; every stretch has its row there (both are
+/// written together and deleted together), so the join never leaves one out and is not repeated here.
+fn owed_ids(conn: &Connection, content: i64) -> Result<Option<std::collections::BTreeSet<i64>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id
+         FROM contents c JOIN owed o ON o.content = c.id
+                         JOIN stretches s ON s.content = o.content AND s.ordinal = o.ordinal
+         WHERE c.id = ?1 AND s.vec_row IS NULL
+           AND NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)",
+    )?;
+    let ids: std::collections::BTreeSet<i64> = stmt
+        .query_map([content], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(if ids.is_empty() { None } else { Some(ids) })
 }
 
 fn note_unlinked(tx: &Connection, content: Option<i64>) -> Result<()> {

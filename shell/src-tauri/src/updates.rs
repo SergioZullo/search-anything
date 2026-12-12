@@ -193,11 +193,11 @@ pub async fn check(app: &AppHandle, asked: bool) {
         Err(error) => Err(error),
     };
     *shell.updates.phase.lock().unwrap() = Phase::Idle;
-    {
-        let mut settings = shell.settings.lock().unwrap();
+    // The time of the check not written is not worth an error: the next check writes it.
+    let _ = shell.update_settings(|settings| {
         settings.update_checked = now();
-        let _ = settings.save(&shell.settings_path);
-    }
+        Ok(())
+    });
     match result {
         Ok(Some(update)) => {
             log(&shell, &format!("found {} ({})", update.version, update.download_url));

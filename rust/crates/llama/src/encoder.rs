@@ -5,6 +5,7 @@ use crate::plan::{
     Packer, byte_budget, cut_to_budget, enough_tokens, first_limit, next_limit, truncate,
 };
 use crate::vector::{DIM, Vector};
+use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::Path;
@@ -258,19 +259,48 @@ impl TextEncoder {
     pub fn embed_batches<'a>(&'a mut self, texts: &'a [&'a str]) -> Batches<'a> {
         Batches {
             encoder: self,
-            texts,
+            input: Input::Texts(texts),
             next: 0,
             carry: None,
             done: false,
         }
     }
 
-    /// The tokens of `text` as they go into a batch: tokenised, then cut to the context size.
+    /// Like [`TextEncoder::embed_batches`] for texts already tokenised with [`TextEncoder::tokens`]: the same packing,
+    /// the same batches, no tokenising. Each sequence must be from 1 to [`TextEncoder::max_tokens`] tokens, all of them
+    /// in the vocabulary; one that is not is an error naming its index ([`Error::text_index`]), as for a text.
+    pub fn embed_tokens<'a>(&'a mut self, sequences: &'a [&'a [i32]]) -> Batches<'a> {
+        Batches {
+            encoder: self,
+            input: Input::Tokens(sequences),
+            next: 0,
+            carry: None,
+            done: false,
+        }
+    }
+
+    /// Whether `tokens` can go into a batch as one text.
+    fn check_tokens(&self, tokens: &[i32]) -> Result<(), Error> {
+        if tokens.is_empty() {
+            return Err(Error::InvalidTokens("no tokens"));
+        }
+        if tokens.len() > self.max_tokens {
+            return Err(Error::InvalidTokens("more tokens than the context holds"));
+        }
+        match tokens.iter().find(|&&t| !self.model.has_token(t)) {
+            Some(&token) => Err(Error::InvalidToken { token }),
+            None => Ok(()),
+        }
+    }
+
+    /// The tokens of `text` as they go into a batch: tokenised, then cut to the context size. They are exactly what
+    /// [`TextEncoder::embed`] would make of the text, so a caller that wants to know their number first, or to keep
+    /// them, can tokenise once and hand them to [`TextEncoder::embed_tokens`].
     ///
     /// Only a prefix of a long text is tokenised, because llama.cpp's time grows faster than the text does (a million
     /// `<eos>` took minutes). It starts small and doubles until the prefix gives `max_tokens` plus a margin of tokens
     /// or reaches the byte budget (`plan::byte_budget`), so the kept tokens end well before the cut.
-    pub(crate) fn tokens(&self, text: &str) -> Result<Vec<i32>, Error> {
+    pub fn tokens(&self, text: &str) -> Result<Vec<i32>, Error> {
         let mut limit = first_limit(self.max_tokens, self.byte_budget);
         loop {
             let prefix = cut_to_budget(text, limit);
@@ -285,12 +315,28 @@ impl TextEncoder {
     }
 }
 
+/// What a [`Batches`] was given.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Texts(&'a [&'a str]),
+    Tokens(&'a [&'a [i32]]),
+}
+
+impl Input<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Input::Texts(texts) => texts.len(),
+            Input::Tokens(sequences) => sequences.len(),
+        }
+    }
+}
+
 /// The batches of one [`TextEncoder::embed_batches`] call. Each item is one `llama_process` call.
 ///
 /// Like the encoder it borrows, it is neither `Send` nor `Sync`.
 pub struct Batches<'a> {
     encoder: &'a mut TextEncoder,
-    texts: &'a [&'a str],
+    input: Input<'a>,
     /// Index of the next text to take.
     next: usize,
     /// Tokens of `texts[next]`, when it was tokenised and did not fit the batch just closed.
@@ -305,14 +351,29 @@ impl Batches<'_> {
         encoder.batch.clear();
         let start = self.next;
         let mut packer = Packer::new(encoder.max_tokens, encoder.max_sequences);
-        while let Some(&text) = self.texts.get(self.next) {
+        let input = self.input;
+        while self.next < input.len() {
             let index = self.next;
-            let tokens = match self.carry.take() {
-                Some(tokens) => tokens,
-                None => encoder.tokens(text).map_err(|e| Error::at(index, e))?,
+            let tokens: Cow<'_, [i32]> = match input {
+                Input::Texts(texts) => Cow::Owned(match self.carry.take() {
+                    Some(tokens) => tokens,
+                    None => encoder
+                        .tokens(texts[index])
+                        .map_err(|e| Error::at(index, e))?,
+                }),
+                Input::Tokens(sequences) => {
+                    let tokens = sequences[index];
+                    encoder
+                        .check_tokens(tokens)
+                        .map_err(|e| Error::at(index, e))?;
+                    Cow::Borrowed(tokens)
+                }
             };
             if packer.sequences() > 0 && !packer.fits(tokens.len()) {
-                self.carry = Some(tokens);
+                // Only tokens made here are kept; given tokens are read again from the caller's list.
+                if let Cow::Owned(tokens) = tokens {
+                    self.carry = Some(tokens);
+                }
                 break;
             }
             let sequence = packer.push(tokens.len());
@@ -370,7 +431,7 @@ impl Iterator for Batches<'_> {
     type Item = Result<EmbeddedBatch, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.next >= self.texts.len() {
+        if self.done || self.next >= self.input.len() {
             return None;
         }
         let item = self.step();

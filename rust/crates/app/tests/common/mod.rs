@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use app::emit::Recorder;
-use app::encoder::{Embedded, EncodeFailure, Encoder, EncoderSource};
+use app::encoder::{Embedded, EncodeFailure, Encoder, EncoderSource, Prepared};
 use app::error::{Error, Result};
 use app::host::Host;
 use app::index_view::IndexView;
@@ -101,9 +101,16 @@ pub fn vector_of(text: &str) -> Vec<f32> {
 }
 
 impl Encoder for FakeEncoder {
-    fn token_count(&self, text: &str) -> std::result::Result<usize, EncodeFailure> {
+    fn tokenize(&self, text: &str) -> std::result::Result<Vec<i32>, EncodeFailure> {
         // About a token a word, and two for the ends.
-        Ok(text.split_whitespace().count() + 2)
+        Ok(vec![0; text.split_whitespace().count() + 2])
+    }
+    fn embed_tokens(
+        &mut self,
+        batch: &[Prepared<'_>],
+    ) -> std::result::Result<Embedded, EncodeFailure> {
+        let texts: Vec<&str> = batch.iter().map(|p| p.text).collect();
+        self.embed(&texts)
     }
     fn embed(&mut self, texts: &[&str]) -> std::result::Result<Embedded, EncodeFailure> {
         if self.die_at_batch == Some(self.ran) {

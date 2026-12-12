@@ -181,6 +181,9 @@ pub enum Error {
         /// The number.
         token: i32,
     },
+    /// A token list given to `embed_tokens` that cannot be a text's tokens (empty, or longer than the context).
+    #[error("the tokens cannot be used: {0}")]
+    InvalidTokens(&'static str),
     /// llama.cpp could not spell a token.
     #[error("could not spell token {token} (code {code})")]
     PieceFailed {

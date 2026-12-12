@@ -15,7 +15,7 @@
 
 use app::args::Args;
 use app::emit::Sink;
-use app::encoder::{Embedded, EncodeFailure, Encoder, EncoderSource};
+use app::encoder::{Embedded, EncodeFailure, Encoder, EncoderSource, Prepared};
 use app::error::{Error as AppError, Result as AppResult};
 use app::host::{Host, RealHost, Rests};
 use app::indexer::{RunEnd, Shared};
@@ -150,19 +150,18 @@ fn failure(e: llama::Error) -> EncodeFailure {
     }
 }
 
-impl Encoder for ProfEncoder {
-    fn token_count(&self, text: &str) -> Result<usize, EncodeFailure> {
-        let began = Instant::now();
-        let n = self.inner.token_count(text).map_err(failure);
-        add(&TOKEN_COUNT_NS, nanos(began.elapsed()));
-        add(&TOKEN_COUNT_N, 1);
-        n
-    }
-
-    fn embed(&mut self, texts: &[&str]) -> Result<Embedded, EncodeFailure> {
+impl ProfEncoder {
+    fn profiled(
+        &mut self,
+        texts: &[&str],
+        tokens: Option<&[&[i32]]>,
+    ) -> Result<Embedded, EncodeFailure> {
         let cpu0 = cpu_ns();
         let began = Instant::now();
-        let mut batches = self.inner.embed_batches(texts);
+        let mut batches = match tokens {
+            Some(tokens) => self.inner.embed_tokens(tokens),
+            None => self.inner.embed_batches(texts),
+        };
         let first = match batches.next() {
             Some(Ok(batch)) => batch,
             Some(Err(e)) => return Err(failure(e)),
@@ -211,6 +210,26 @@ impl Encoder for ProfEncoder {
             tokens: first.tokens,
             process_time: first.process_time,
         })
+    }
+}
+
+impl Encoder for ProfEncoder {
+    fn tokenize(&self, text: &str) -> Result<Vec<i32>, EncodeFailure> {
+        let began = Instant::now();
+        let n = self.inner.tokens(text).map_err(failure);
+        add(&TOKEN_COUNT_NS, nanos(began.elapsed()));
+        add(&TOKEN_COUNT_N, 1);
+        n
+    }
+
+    fn embed(&mut self, texts: &[&str]) -> Result<Embedded, EncodeFailure> {
+        self.profiled(texts, None)
+    }
+
+    fn embed_tokens(&mut self, batch: &[Prepared<'_>]) -> Result<Embedded, EncodeFailure> {
+        let texts: Vec<&str> = batch.iter().map(|p| p.text).collect();
+        let tokens: Vec<&[i32]> = batch.iter().map(|p| p.tokens).collect();
+        self.profiled(&texts, Some(&tokens))
     }
 
     fn set_threads(&mut self, threads: u32) -> AppResult<()> {
