@@ -348,16 +348,23 @@ impl<R: Read + Seek> Ole<R> {
         }))
     }
 
+    /// The mini FAT, as far as the mini stream can use it: one entry for each of its mini sectors (`root_size / 64`, rounded
+    /// up), and so the sectors that hold that many, and no more. A header that says the mini FAT is the whole file (a
+    /// 128 MiB file of nothing else measured about 130 MB resident before this) is read only as far as that.
     fn mini_fat(&mut self) -> Result<&Vec<u32>, DocError> {
         if self.mini_fat.is_none() {
-            let sectors = self.chain(self.mini_fat_start, self.mini_fat_sectors as usize, false)?;
             let per_sector = (self.sector_size / 4) as usize;
+            let entries = self.root_size.div_ceil(MINI_SECTOR) as usize;
+            let most = entries.div_ceil(per_sector);
+            let count = (self.mini_fat_sectors as usize).min(most);
+            let sectors = self.chain(self.mini_fat_start, count, false)?;
             let mut table = Vec::with_capacity(sectors.len() * per_sector);
             let mut buffer = vec![0u8; self.sector_size as usize];
             for id in sectors {
                 self.read_sector(id, &mut buffer)?;
                 table.extend((0..per_sector).map(|i| u32_at(&buffer, 4 * i)));
             }
+            table.truncate(entries);
             self.mini_fat = Some(table);
         }
         self.mini_fat.as_ref().ok_or_else(damaged)
@@ -452,4 +459,53 @@ fn same_name(units: &[u16], name: &str) -> bool {
             .iter()
             .zip(name.bytes())
             .all(|(&unit, byte)| unit < 128 && (unit as u8).eq_ignore_ascii_case(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    /// A compound file (version 3) holding two small streams, so that the mini stream is used.
+    fn small_file() -> Vec<u8> {
+        let mut file =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                .expect("create");
+        file.create_stream("/WordDocument")
+            .expect("stream")
+            .write_all(&[7u8; 100])
+            .expect("write");
+        file.flush().expect("flush");
+        file.into_inner().into_inner()
+    }
+
+    #[test]
+    fn a_mini_fat_the_header_says_is_huge_is_read_only_as_far_as_the_mini_stream_can_use_it() {
+        let mut data = small_file();
+        let size = data.len() as u64;
+        // The header says the mini FAT has 1,000,000 sectors; the chain from its first sector is a few.
+        data[0x40..0x44].copy_from_slice(&1_000_000u32.to_le_bytes());
+        let mut ole = Ole::open(Cursor::new(&data), size, &["WordDocument"]).expect("open");
+        let stream = ole.stream(0).expect("stream").expect("found");
+        let mut bytes = vec![0u8; 100];
+        ole.read_at(&stream, 0, &mut bytes).expect("read");
+        assert_eq!(bytes, vec![7u8; 100]);
+        let table = ole.mini_fat.as_ref().expect("loaded").len();
+        assert_eq!(table as u64, ole.root_size.div_ceil(MINI_SECTOR));
+    }
+
+    #[test]
+    fn a_mini_fat_chain_that_is_the_whole_file_is_cut_at_what_the_mini_stream_needs() {
+        let mut data = small_file();
+        let size = data.len() as u64;
+        // A root whose mini stream is 128 bytes (2 mini sectors) and a header that says 1,000 mini FAT sectors: at most one
+        // sector of the table (128 entries) is read, cut to the 2 entries the stream can address.
+        let mut ole = Ole::open(Cursor::new(&data), size, &["WordDocument"]).expect("open");
+        ole.mini_fat_sectors = 1000;
+        ole.mini_fat = None;
+        ole.root_size = 128;
+        let table = ole.mini_fat().expect("table").len();
+        assert_eq!(table, 2);
+        data.clear();
+    }
 }

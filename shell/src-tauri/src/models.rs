@@ -94,7 +94,7 @@ pub const TABLE: [Pin; 3] = [
         bytes: 554_821_024,
         sha256: "c4a8a52691ecef40618438928bdf9e68379b854e24166f292592353db0aab64f",
         title: "Find photos and scanned pages",
-        enables: "Reads pictures, scanned pages, sound and video, and PDF and .doc files too.",
+        enables: "Reads pictures, scanned pages, sound and video.",
         size_shown: "555 MB",
         requires: Some(Id::Text),
     },

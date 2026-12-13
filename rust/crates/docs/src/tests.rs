@@ -13,7 +13,7 @@ use crate::{DocError, text, text_with};
 
 // MARK: Fixtures
 
-fn zip_of(parts: &[(&str, &str)], deflate: bool) -> Vec<u8> {
+pub(crate) fn zip_of(parts: &[(&str, &str)], deflate: bool) -> Vec<u8> {
     let method = if deflate {
         CompressionMethod::Deflated
     } else {

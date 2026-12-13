@@ -204,15 +204,14 @@ types. Text only.
 - Container ([MS-CFB]): header (signature, sector size 512 or 4096, mini cutoff 4096), the FAT from the header's 109 entries
   and the DIFAT chain, the directory (128-byte entries, scanned; the root's children found by its tree's links), the mini
   stream for streams under 4096 bytes. Streams used: `WordDocument`, `0Table` or `1Table` (the FIB's `fWhichTblStm`).
-- Header ([MS-DOC] 2.5, the FIB): `wIdent` 0xA5EC, `nFib` at least 0xC1 (Word 97); `fEncrypted` (0x0100) or `fObfuscated`
-  (0x8000) is `password-protected`; `csw` 14, `cslw` 22, `cbRgFcLcb` at least 34; the lengths of the parts of the text
-  (`ccpText`, `ccpFtn`, `ccpHdd`, `ccpAtn`, `ccpEdn`, `ccpTxbx`) at 0x4C, and the `Clx` at `fcClx`/`lcbClx` (0x1A2, 0x1A6).
+- Header ([MS-DOC] 2.5, the FIB): `wIdent` 0xA5EC, `nFib` at least 0xC1 (Word 97); `fEncrypted` (0x0100) is `password-protected`; `csw` 14, `cslw` 22, `cbRgFcLcb` at least 34; the lengths of the parts of the text
+  (`ccpText`, `ccpFtn`, `ccpHdd`, `ccpAtn`, `ccpEdn`, `ccpTxbx`) at 0x4C, and the `Clx` at `fcClx`/`lcbClx` (0x1A2, 0x1A6). A file named `.doc` that is RTF, a zip or a web page is sniffed (first bytes) and read by that reader.
 - Text ([MS-DOC] 2.9, `Clx`, `PlcPcd`, `Pcd`): property groups (`clxt` 1) skipped, then the piece table (`clxt` 2): positions
   and 8-byte pieces. A piece's `fc` has `fCompressed` in bit 30: set, one byte a character at `fc / 2`, Windows-1252 (0x80
   to 0x9F as the Windows marks); clear, UTF-16LE at `fc`. Read: main text, footnotes, endnotes, text boxes.
 - Marks: 0x0D, 0x0B, 0x0C and 0x0E become a line end; 0x09 stays; 0x07 ends a cell's line (a second right after it, the row's
   mark, adds nothing); 0x1E is `-`; fields (0x13 code, 0x14 separator, 0x15 end) keep their result and drop the code, nested to
-  256 levels; every other control and the C1 block are dropped.
+  256 levels (more are counted, not tracked), an unclosed field's code read as text at the end of its part; every other control and the C1 block are dropped.
 - Limits and the oracle against Cocoa: `rust/DECISIONS.md`, "Intended differences".
 
 

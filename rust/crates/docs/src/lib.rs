@@ -93,6 +93,11 @@ fn text_from<R: Read + Seek>(
             html::plain_text(&text::read_text(&data))
         }
         "doc" => {
+            // A file named `.doc` that is really something else (RTF, a web page and a docx are what Word and other programs
+            // save under that name) is read as what it is.
+            if let Some(real) = sniff(&mut reader, size) {
+                return text_from(real, reader, size, limits);
+            }
             if size > limits.max_doc_file_bytes {
                 return Err(DocError::unreadable(format!(
                     "{} MB, more than is read",
@@ -102,6 +107,30 @@ fn text_from<R: Read + Seek>(
             doc::text(reader, size, limits)
         }
         other => Err(DocError::Unsupported(other.to_owned())),
+    }
+}
+
+/// What a file named `.doc` really is, from its first bytes: `rtf` (`{\rtf`), `docx` (a zip, `PK` and two more bytes; the reader
+/// says if it has no `word/document.xml`) or `html` (the first byte that is not white space is `<`). `None`: a compound file
+/// or anything else, for the Word reader to say. At most 512 bytes are read; the reader is left at the start.
+fn sniff<R: Read + Seek>(reader: &mut R, size: u64) -> Option<&'static str> {
+    let mut head = Vec::with_capacity(512);
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader
+        .by_ref()
+        .take(size.min(512))
+        .read_to_end(&mut head)
+        .ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let first = head.iter().find(|b| !b.is_ascii_whitespace());
+    if head.starts_with(b"{\\rtf") {
+        Some("rtf")
+    } else if head.starts_with(b"PK\x03\x04") {
+        Some("docx")
+    } else if first == Some(&b'<') {
+        Some("html")
+    } else {
+        None
     }
 }
 

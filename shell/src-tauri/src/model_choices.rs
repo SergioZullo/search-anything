@@ -111,12 +111,12 @@ pub fn left_out(wants: Wants, owners: Owners) -> Vec<Left> {
     if wants.text && wants.media {
         return Vec::new();
     }
-    let mut kinds = vec!["pictures", "sound", "video", ".doc files"];
+    let mut kinds = vec!["pictures", "sound", "video"];
     if owners.pdf == PdfEngine::Swift {
         kinds.push("PDF files");
     }
     if owners.documents == DocumentsEngine::Swift {
-        kinds.push("Office files, web pages and rich text");
+        kinds.push("Office files, web pages, rich text and .doc files");
     }
     let what = match kinds.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -339,7 +339,7 @@ mod tests {
         assert!(left_out(both, owners).is_empty());
         for wants in [Wants { text: true, media: false, purpose: false }, Wants::default()] {
             let left = left_out(wants, owners);
-            assert_eq!(left, vec![Left { what: "pictures, sound, video and .doc files".into(), needs: Id::Media }]);
+            assert_eq!(left, vec![Left { what: "pictures, sound and video".into(), needs: Id::Media }]);
         }
     }
 
@@ -347,11 +347,15 @@ mod tests {
     fn the_list_follows_who_reads_pdfs_and_documents() {
         let off = Wants { text: true, media: false, purpose: false };
         let rust_pdf = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Rust };
-        assert_eq!(left_out(off, rust_pdf)[0].what, "pictures, sound, video and .doc files", "the default: PDFs are not left out");
+        assert_eq!(left_out(off, rust_pdf)[0].what, "pictures, sound and video", "the default: PDFs are not left out");
         let swift_pdf = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Swift };
-        assert_eq!(left_out(off, swift_pdf)[0].what, "pictures, sound, video, .doc files and PDF files");
+        assert_eq!(left_out(off, swift_pdf)[0].what, "pictures, sound, video and PDF files");
         let swift_all = Owners { documents: DocumentsEngine::Swift, pdf: PdfEngine::Swift };
-        assert!(left_out(off, swift_all)[0].what.ends_with("PDF files and Office files, web pages and rich text"));
+        assert!(left_out(off, swift_all)[0].what.ends_with("PDF files and Office files, web pages, rich text and .doc files"));
+        // `.doc` is left out only while the Swift engine owns documents: with the Rust engine it needs no model.
+        assert!(!left_out(off, rust_pdf)[0].what.contains(".doc"));
+        let swift_documents = Owners { documents: DocumentsEngine::Swift, pdf: PdfEngine::Rust };
+        assert_eq!(left_out(off, swift_documents)[0].what, "pictures, sound, video and Office files, web pages, rich text and .doc files");
     }
 
     #[test]

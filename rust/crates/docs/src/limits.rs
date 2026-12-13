@@ -65,8 +65,14 @@ pub(crate) struct Limits {
     /// a document that is mostly marks can't make the reader scan more than 80 MB of the stream.
     pub max_doc_chars: u64,
     /// How deep fields may nest (`{ IF { MERGEFIELD } }`): one bit of state each. Real documents nest a handful (a table of
-    /// contents with page-number fields inside hyperlinks is three); past 256 the file is unreadable.
+    /// contents with page-number fields inside hyperlinks is three). Beginnings past 256 are counted and not tracked: the
+    /// text is read, and their ends and separators are matched to them, never to the fields around them.
     pub max_doc_field_depth: usize,
+    /// The most all the reads of the text stream may add up to (a read is at least one page, and at most 64 KiB, for a piece
+    /// that is not in the one before). Text read in order costs its own size once, at most twice `max_doc_chars` (80 MB);
+    /// 256 MiB is three times that, and a file of 500,000 pieces scattered over the stream would ask for 2 GiB and is
+    /// refused (`pieces too scattered`) after about 0.1 s.
+    pub max_doc_read_bytes: u64,
 }
 
 impl Limits {
@@ -86,6 +92,7 @@ impl Limits {
         max_doc_pieces: 500_000,
         max_doc_chars: 40_000_000,
         max_doc_field_depth: 256,
+        max_doc_read_bytes: 256 << 20,
     };
 }
 

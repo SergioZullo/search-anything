@@ -56,6 +56,8 @@ struct Doc {
     prcs: Vec<u8>,
     /// Lengths of the other parts of the text, as `(offset in the header, characters)`.
     parts: Vec<(usize, u32)>,
+    /// The text of the pieces is laid out last piece first, so that reading in order jumps about.
+    scatter: bool,
 }
 
 impl Doc {
@@ -69,6 +71,7 @@ impl Doc {
             table_stream: "0Table",
             prcs: Vec::new(),
             parts: Vec::new(),
+            scatter: false,
         }
     }
 
@@ -78,14 +81,26 @@ impl Doc {
         let mut plc_pieces: Vec<u8> = Vec::new();
         let mut chars = 0u32;
         let text_at = 0x200u32;
-        for piece in &self.pieces {
+        // Where each piece's bytes are in the stream: in order, or the last piece first.
+        let mut offsets = vec![0u32; self.pieces.len()];
+        let mut laid = 0u32;
+        let order: Vec<usize> = if self.scatter {
+            (0..self.pieces.len()).rev().collect()
+        } else {
+            (0..self.pieces.len()).collect()
+        };
+        for &i in &order {
+            offsets[i] = text_at + laid;
+            laid += self.pieces[i].bytes.len() as u32;
+            text.extend(&self.pieces[i].bytes);
+        }
+        for (i, piece) in self.pieces.iter().enumerate() {
             let width = if piece.compressed { 1 } else { 2 };
             let fc = if piece.compressed {
-                ((text_at + text.len() as u32) * 2) | 0x4000_0000
+                (offsets[i] * 2) | 0x4000_0000
             } else {
-                text_at + text.len() as u32
+                offsets[i]
             };
-            text.extend(&piece.bytes);
             chars += (piece.bytes.len() / width) as u32;
             plc_positions.push(chars);
             plc_pieces.extend([0u8, 0]);
@@ -207,8 +222,28 @@ fn fields_nest_and_a_field_without_a_result_leaves_nothing() {
 }
 
 #[test]
-fn a_field_that_never_ends_hides_what_follows_it() {
-    assert_eq!(words(vec![latin("a\x13 code only")]), "a");
+fn a_field_that_never_ends_is_read_as_the_plain_text_it_may_be() {
+    assert_eq!(
+        words(vec![latin("a\x13 code only\rmore")]),
+        "a code onlymore"
+    );
+}
+
+#[test]
+fn an_unclosed_field_does_not_reach_into_the_next_part_of_the_document() {
+    // Main text of 8 characters ends inside a field's code; the footnote that follows is not in it.
+    let mut doc = Doc::of(vec![latin("ab\x13 code\rnote\r")]);
+    doc.ccp_text = Some(8);
+    doc.parts = vec![(0x50, 5)];
+    assert_eq!(read_doc(&doc).unwrap(), "ab code\nnote");
+}
+
+#[test]
+fn a_high_surrogate_at_the_end_of_a_part_does_not_pair_with_the_next_part() {
+    let mut doc = Doc::of(vec![units(&[0x61, 0xD83D]), units(&[0xDE00, 0x62])]);
+    doc.ccp_text = Some(2);
+    doc.parts = vec![(0x50, 2)];
+    assert_eq!(read_doc(&doc).unwrap(), "a\u{FFFD}\u{FFFD}b");
 }
 
 #[test]
@@ -266,8 +301,16 @@ fn an_empty_document_is_empty_text() {
 }
 
 #[test]
-fn an_encrypted_or_obfuscated_file_is_password_protected() {
-    for flags in [0x0100, 0x0100 | 0x8000, 0x8000] {
+fn an_encrypted_file_is_password_protected_and_the_obfuscated_bit_alone_means_nothing() {
+    assert_eq!(
+        read_doc(&{
+            let mut doc = Doc::of(vec![latin("plain")]);
+            doc.flags = 0x8000;
+            doc
+        }),
+        Ok("plain".to_owned())
+    );
+    for flags in [0x0100, 0x0100 | 0x8000] {
         let mut doc = Doc::of(vec![latin("secret")]);
         doc.flags = flags;
         assert_eq!(
@@ -390,13 +433,67 @@ fn the_characters_looked_at_stop_at_the_cap_even_when_none_is_kept() {
 }
 
 #[test]
-fn fields_nested_past_the_cap_are_unreadable() {
-    let doc = Doc::of(vec![latin(&"\x13".repeat(20))]);
+fn field_beginnings_past_the_cap_are_counted_and_the_text_is_still_read() {
+    // 20 beginnings and no end, with the cap at 19: the one past it doesn't make the file unreadable.
+    let doc = Doc::of(vec![latin(&format!("{}x", "\x13y".repeat(20)))]);
     assert_eq!(
         with(limited(|l| l.max_doc_field_depth = 19), &doc),
-        Err("unreadable: fields nested too deep".to_owned())
+        Ok(format!("{}x", "y".repeat(20)))
     );
-    assert!(with(limited(|l| l.max_doc_field_depth = 20), &doc).is_ok());
+}
+
+#[test]
+fn the_ends_and_separators_of_fields_past_the_cap_are_matched_to_them() {
+    // Cap 1: the outer field is tracked, the inner one is counted. Its end must not close the outer one.
+    let doc = Doc::of(vec![latin("\x13 a \x13 b \x14 c \x15 d \x14R\x15!")]);
+    assert_eq!(
+        with(limited(|l| l.max_doc_field_depth = 1), &doc),
+        Ok("R!".to_owned())
+    );
+}
+
+#[test]
+fn text_scattered_over_the_stream_is_read_and_a_budget_of_reads_ends_it() {
+    let mut doc = Doc::of((0..50).map(|i| latin(&format!("p{i:02} "))).collect());
+    doc.scatter = true;
+    let all = (0..50).map(|i| format!("p{i:02} ")).collect::<String>();
+    assert_eq!(read_doc(&doc), Ok(all));
+    // Each piece is below the one before it, so each is a refill (the stream is short, so each is under a page).
+    assert_eq!(
+        with(limited(|l| l.max_doc_read_bytes = 5000), &doc),
+        Err("unreadable: pieces too scattered".to_owned())
+    );
+}
+
+#[test]
+fn a_file_named_doc_that_is_rtf_html_or_docx_is_read_as_what_it_is() {
+    assert_eq!(
+        text("doc", b"{\\rtf1\\ansi Hello\\par}"),
+        text("rtf", b"{\\rtf1\\ansi Hello\\par}")
+    );
+    assert!(
+        text("doc", b"{\\rtf1\\ansi Hello\\par}")
+            .unwrap()
+            .contains("Hello")
+    );
+    assert_eq!(
+        text("DOC", b"  \n<html><body><p>Hi there</p></body></html>"),
+        text("html", b"  \n<html><body><p>Hi there</p></body></html>")
+    );
+    assert!(
+        text("doc", b"<p>Hi there</p>")
+            .unwrap()
+            .contains("Hi there")
+    );
+    let zip = crate::tests::zip_of(
+        &[(
+            "word/document.xml",
+            "<w:document><w:body><w:p><w:r><w:t>Word words</w:t></w:r></w:p></w:body></w:document>",
+        )],
+        true,
+    );
+    assert_eq!(text("doc", &zip), text("docx", &zip));
+    assert!(text("doc", &zip).unwrap().contains("Word words"));
 }
 
 #[test]

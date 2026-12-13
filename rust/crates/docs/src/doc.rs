@@ -37,7 +37,6 @@ const FIB_WORD_97: u16 = 0x00C1;
 /// stream is `1Table`, else `0Table`) and `fObfuscated`, which only means something together with `fEncrypted`.
 const F_ENCRYPTED: u16 = 0x0100;
 const F_WHICH_TABLE: u16 = 0x0200;
-const F_OBFUSCATED: u16 = 0x8000;
 
 /// Where the fields this reader needs are in the `WordDocument` stream (MS-DOC 2.5.1 to 2.5.4): `csw` (14, the count of
 /// 16-bit values of `FibRgW97`) and `cslw` (22, the count of 32-bit values of `FibRgLw97`), `ccpText` in the latter, and
@@ -89,7 +88,7 @@ pub(crate) fn text<R: Read + Seek>(
     let pieces = Pieces::of(&clx, &limits)?;
 
     let mut out = Collector::new(&limits);
-    let mut window = Window::new();
+    let mut window = Window::new(limits.max_doc_read_bytes);
     'ranges: for (range_first, range_end) in header.ranges() {
         for index in 0..pieces.count {
             let (first, end, fc) = pieces.get(index);
@@ -104,7 +103,7 @@ pub(crate) fn text<R: Read + Seek>(
             let compressed = fc & FC_COMPRESSED != 0;
             let at = u64::from(fc & !FC_COMPRESSED & 0x3FFF_FFFF);
             let (base, width) = if compressed { (at / 2, 1) } else { (at, 2) };
-            let start = base + (from - first) * width;
+            let start = base.saturating_add((from - first) * width);
             let bytes = (to - from) * width;
             if start.checked_add(bytes).is_none_or(|stop| stop > main_len) {
                 return Err(DocError::unreadable("text beyond the end of the document"));
@@ -117,14 +116,14 @@ pub(crate) fn text<R: Read + Seek>(
                 done += take as u64;
                 if compressed {
                     for &byte in chunk {
-                        out.unit(u32::from(windows_1252(byte)))?;
+                        out.unit(u32::from(windows_1252(byte)));
                         if out.full() {
                             break;
                         }
                     }
                 } else {
                     for pair in chunk.as_chunks::<2>().0 {
-                        out.utf16(u16::from_le_bytes([pair[0], pair[1]]))?;
+                        out.utf16(u16::from_le_bytes([pair[0], pair[1]]));
                         if out.full() {
                             break;
                         }
@@ -135,23 +134,33 @@ pub(crate) fn text<R: Read + Seek>(
                 break 'ranges;
             }
         }
+        out.end_of_part();
     }
+    out.end_of_part();
     Ok(out.finish())
 }
 
 /// The part of the text stream that was read last: the next piece that starts inside it is served from memory. A file of
 /// 500,000 pieces of one character each would otherwise be 500,000 reads (measured 2026-12-13: 1.5 s, nearly all of it system
-/// time); with this it is 8 reads of `CHUNK` bytes.
+/// time); with this it is 8 reads of `CHUNK` bytes. A piece that is not inside it reads what it needs, at least
+/// `MIN_REFILL` bytes and at most `CHUNK`, never a whole chunk for one character, and all the refills together may read
+/// `Limits::max_doc_read_bytes` (a file whose pieces are scattered is refused when it has used them).
 struct Window {
     bytes: Vec<u8>,
     at: u64,
+    /// What may still be read.
+    budget: u64,
 }
 
+/// The least a refill reads, so that a run of near pieces is served by one read: one page.
+const MIN_REFILL: usize = 4096;
+
 impl Window {
-    fn new() -> Window {
+    fn new(budget: u64) -> Window {
         Window {
             bytes: Vec::new(),
             at: 0,
+            budget,
         }
     }
 
@@ -165,7 +174,11 @@ impl Window {
     ) -> Result<&[u8], DocError> {
         let end = at + len as u64;
         if at < self.at || end > self.at + self.bytes.len() as u64 {
-            let fill = (stream.len() - at).min(CHUNK as u64) as usize;
+            let fill = (stream.len() - at).min(len.max(MIN_REFILL) as u64) as usize;
+            self.budget = self
+                .budget
+                .checked_sub(fill as u64)
+                .ok_or_else(|| DocError::unreadable("pieces too scattered"))?;
             self.bytes.resize(fill, 0);
             file.read_at(stream, at, &mut self.bytes)?;
             self.at = at;
@@ -206,7 +219,9 @@ impl Header {
             return Err(DocError::unreadable("not a Word document"));
         }
         // The text of an encrypted file is ciphertext (and the table stream may be too): the same answer as the other readers.
-        if flags & (F_ENCRYPTED | F_OBFUSCATED) != 0 {
+        // `fObfuscated` (0x8000) only means something together with `fEncrypted` (MS-DOC 2.5.1): alone it is a reserved bit
+        // and the file is read.
+        if flags & F_ENCRYPTED != 0 {
             return Err(DocError::Locked);
         }
         if ident == WORD_6 || n_fib < FIB_WORD_97 {
@@ -264,7 +279,7 @@ fn read_clx<R: Read + Seek>(
     if len > limits.max_doc_clx_bytes {
         return Err(DocError::unreadable("piece table too big"));
     }
-    if at + len > table.len() {
+    if at.checked_add(len).is_none_or(|end| end > table.len()) {
         return Err(DocError::unreadable(
             "piece table beyond the end of its stream",
         ));
@@ -293,17 +308,21 @@ impl<'a> Pieces<'a> {
                         .get(at + 1..at + 3)
                         .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
                         .ok_or_else(damaged)?;
-                    at += 3 + size;
+                    at = at.checked_add(3 + size).ok_or_else(damaged)?;
                 }
                 Some(2) => break,
                 _ => return Err(DocError::unreadable("no piece table")),
             }
         }
         let size = clx
-            .get(at + 1..at + 5)
+            .get(at.checked_add(1).ok_or_else(damaged)?..at.checked_add(5).ok_or_else(damaged)?)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
             .ok_or_else(damaged)?;
-        let plc = clx.get(at + 5..at + 5 + size).ok_or_else(damaged)?;
+        let plc = at
+            .checked_add(5)
+            .and_then(|from| Some(from..from.checked_add(size)?))
+            .and_then(|range| clx.get(range))
+            .ok_or_else(damaged)?;
         // 4 + 12 n bytes: an `n + 1`th position and `n` pieces.
         if size < 4 || (size - 4) % 12 != 0 {
             return Err(DocError::unreadable("damaged piece table"));
@@ -366,6 +385,9 @@ fn windows_1252(byte: u8) -> u16 {
     }
 }
 
+/// The most of the text of a field's code that is held, in case the field never ends (see [`Collector::end_of_part`]).
+const MAX_HELD_CODE_BYTES: usize = 64 << 10;
+
 /// The text so far, and the state that decides what the next character means.
 struct Collector {
     out: String,
@@ -379,8 +401,13 @@ struct Collector {
     /// One bit for each open field, innermost last: true while in its code (before the separator), false in its result.
     fields: Vec<bool>,
     max_fields: usize,
-    /// How many open fields are in their code: while any is, nothing is kept.
+    /// Field beginnings past `max_fields`: not tracked, only counted, so that their ends and separators are matched to them
+    /// and the fields around them keep their state.
+    excess: usize,
+    /// How many open fields are in their code: while any is, nothing is kept (but see `held`).
     in_code: usize,
+    /// The printable text of the code that is being skipped, up to `MAX_HELD_CODE_BYTES`, thrown away when the code ends.
+    held: String,
     /// The last thing written was the line end a cell mark makes, so a second mark right after is a row's end.
     after_cell: bool,
 }
@@ -395,7 +422,9 @@ impl Collector {
             high: None,
             fields: Vec::new(),
             max_fields: limits.max_doc_field_depth,
+            excess: 0,
             in_code: 0,
+            held: String::new(),
             after_cell: false,
         }
     }
@@ -408,29 +437,48 @@ impl Collector {
         self.out
     }
 
-    /// One UTF-16 code unit: a surrogate pair is put together, an unpaired half is U+FFFD.
-    fn utf16(&mut self, unit: u16) -> Result<(), DocError> {
+    /// The end of a part of the text (the main text, the footnotes, ...), where nothing carries over to the next: a high
+    /// surrogate with no low one is U+FFFD, and fields that were never closed end. Their code, if no separator ever came,
+    /// is read as the plain text it may be (a damaged file or a field mark lost) and kept, so that one missing mark does not
+    /// take the rest of the part with it. (Cocoa's own reader is closed source; this is the choice that loses no words.)
+    fn end_of_part(&mut self) {
+        if self.high.take().is_some() {
+            self.unit(0xFFFD);
+        }
+        if self.in_code > 0 {
+            let held = std::mem::take(&mut self.held);
+            self.out.push_str(&held);
+        }
+        self.fields.clear();
+        self.excess = 0;
+        self.in_code = 0;
+        self.held.clear();
+        self.after_cell = false;
+    }
+
+    /// One UTF-16 code unit: a surrogate pair is put together, an unpaired half is U+FFFD. A half at the end of a piece
+    /// waits for the next, which is where a pair that Word split between two pieces ends.
+    fn utf16(&mut self, unit: u16) {
         match (self.high.take(), unit) {
             (Some(high), 0xDC00..=0xDFFF) => {
                 let code =
                     0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
-                self.unit(code)
+                self.unit(code);
             }
             (pending, 0xD800..=0xDBFF) => {
                 if pending.is_some() {
-                    self.unit(0xFFFD)?;
+                    self.unit(0xFFFD);
                 }
                 self.high = Some(unit);
-                Ok(())
             }
             (pending, _) => {
                 if pending.is_some() {
-                    self.unit(0xFFFD)?;
+                    self.unit(0xFFFD);
                 }
                 if matches!(unit, 0xDC00..=0xDFFF) {
-                    self.unit(0xFFFD)
+                    self.unit(0xFFFD);
                 } else {
-                    self.unit(u32::from(unit))
+                    self.unit(u32::from(unit));
                 }
             }
         }
@@ -439,30 +487,48 @@ impl Collector {
     /// One character, as what it means in Word's text (MS-DOC 2.4 and 2.9): the field marks decide what is kept, the
     /// paragraph, cell, row, line, page and column marks become line ends, and the other control characters
     /// (pictures' anchors, footnote and annotation references, drawn objects, the optional hyphen) are dropped.
-    fn unit(&mut self, code: u32) -> Result<(), DocError> {
+    fn unit(&mut self, code: u32) {
         self.looked_at += 1;
         match code {
             FIELD_BEGIN => {
                 if self.fields.len() >= self.max_fields {
-                    return Err(DocError::unreadable("fields nested too deep"));
+                    self.excess += 1;
+                } else {
+                    self.fields.push(true);
+                    self.in_code += 1;
                 }
-                self.fields.push(true);
-                self.in_code += 1;
             }
             FIELD_SEPARATOR => {
-                if let Some(top) = self.fields.last_mut()
+                if self.excess == 0
+                    && let Some(top) = self.fields.last_mut()
                     && *top
                 {
                     *top = false;
                     self.in_code -= 1;
+                    if self.in_code == 0 {
+                        self.held.clear();
+                    }
                 }
             }
             FIELD_END => {
-                if self.fields.pop() == Some(true) {
+                if self.excess > 0 {
+                    self.excess -= 1;
+                } else if self.fields.pop() == Some(true) {
                     self.in_code -= 1;
+                    if self.in_code == 0 {
+                        self.held.clear();
+                    }
                 }
             }
-            _ if self.in_code > 0 => {}
+            _ if self.in_code > 0 => {
+                if code >= 0x20
+                    && !(0x7F..=0x9F).contains(&code)
+                    && self.held.len() < MAX_HELD_CODE_BYTES
+                    && let Some(c) = char::from_u32(code)
+                {
+                    self.held.push(c);
+                }
+            }
             // A cell ends its line, as Cocoa lays a table out (a cell to a line). The mark that ends a row follows the last
             // cell's own, so a second mark right after the first is the row's end and adds nothing. The file says which is
             // which only in the paragraph properties, which aren't read: an empty cell is taken for a row's end.
@@ -485,7 +551,6 @@ impl Collector {
                 None => self.put('\u{FFFD}'),
             },
         }
-        Ok(())
     }
 
     fn put(&mut self, c: char) {
