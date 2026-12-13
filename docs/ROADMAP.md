@@ -97,7 +97,8 @@ core by `ps` over 10 minutes (117 samples).
 
 ## 5. The rest of the files
 
-PDF, Office, pictures and screenshots, audio, video, each moved to Rust with its evals. Then the Swift engine and the SwiftUI app are removed.
+PDF and Office documents, each moved to Rust with its evals. Pictures, screenshots, sound and video stay with the Swift
+engine (the owner's decision, 2026-12-13), so the Swift engine stays too.
 
 Documents first (planned 2026-12-13; spec in [DOCUMENTS-PORT.md](DOCUMENTS-PORT.md)). A file type belongs to one engine,
 by extension, and moves to Rust only when Rust does everything Swift does for it; a setting sends documents back to Swift.
@@ -119,3 +120,35 @@ and a memory cap inside the indexing budget.
       Text half built 2026-12-13 (DECISIONS 16, setting `describeDocuments`, no control yet): the picture half, and the evals
       that decide whether it ships, are still to do.
       OCRia-nano was looked at and set aside: no llama.cpp support, and a licence that limits commercial use
+
+Pictures, screenshots, sound and video stay with the Swift engine (the owner's decision, 2026-12-13: it already runs on
+Linux and Windows through its portable path with ffmpeg). Live work:
+
+- [ ] E. Check that the Swift engine's Linux package indexes and searches the testbed's pictures, audio and video (build
+      it in a container)
+- [ ] F. Worth doing whatever happens: a Rust `estimate` for setup, in place of the flat 0.31 s a file, with Swift's
+      per-kind costs. Durations of sound and video by ffprobe on Linux and Windows; on the Mac, Spotlight or Swift's
+      own `estimate` is still to be chosen ([MEDIA-PORT.md §9.12](MEDIA-PORT.md#912-estimate-and-speed))
+- [ ] G. Worth doing whatever happens: the `speed` check from the Rust engine (today it is `digup speed --model`, Linux and
+      Windows only). Rust can time the text model alone; pictures and sound need the image and audio half, which stays
+      with Swift, so whether to time text only or keep Swift's check is still to be chosen
+- [ ] H. Worth doing whatever happens: `.doc` read by a Rust reader (in progress)
+
+**Parked**, for the day Swift does not work on Linux or Windows in practice: moving media to Rust, planned in
+[MEDIA-PORT.md](MEDIA-PORT.md). Its meaning would come from a media worker, the one process allowed past 400 MB (the whole
+model, about 870 MB), run only while media is embedded and never beside the text encoder; ffmpeg would decode on every
+system, the Mac included. Its slices, in order ([§11](MEDIA-PORT.md#11-slices)):
+
+- M0. The oracle: the testbed's media indexed by Swift (the Mac path), every segment, info and vector dumped, the media
+  tags of both evals scored
+- M1. mtmd bindings and the media encoder: picture and sound vectors equal to Swift's reference vectors (≥ 0.999)
+- M2. Index schema 3 (modality, segment, seconds, info, media debts) and meaning centred per modality, text results
+  unchanged
+- M3. The media worker and pictures through ffmpeg, words first and meaning after; the crawl rules for media
+- M4. Screenshots: OCR with Apple Vision on the Mac, in the PDF reader's process
+- M5. Sound: 30 s windows, silence dropped
+- M6. Video: a frame every 3 s or so, repeats dropped, and its sound; the cost of decoding measured
+- M7. Previews of pictures and video from the Rust engine (`estimate` and `speed` are F and G above)
+- M8. The switch per kind (`picturesEngine`, `audioEngine`, `videoEngine`) and Rust by default, with the evals
+- M9. Swift removed: its engine, the SwiftUI app, its build and CI steps, the tests that read Swift sources, and the Mac
+  clipboard copy moved into the shell
