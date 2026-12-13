@@ -13,7 +13,9 @@ use common::{FakeHost, FakeSource, dump, must_finish};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(debug_assertions)]
+use std::time::Duration;
+use std::time::Instant;
 
 const ENGINE: &str = env!("CARGO_BIN_EXE_search-anything-engine");
 
@@ -324,10 +326,11 @@ impl Folder {
     }
 }
 
-fn worker(time: Duration, hooks: bool) -> docworker::Config {
+fn worker(hooks: bool) -> docworker::Config {
     docworker::Config {
         program: ENGINE.into(),
-        time,
+        cpu: docworker::CPU_LIMIT,
+        wall: docworker::WALL_LIMIT,
         env: if hooks {
             vec![(docworker::TEST_HOOKS_VARIABLE.into(), "1".into())]
         } else {
@@ -428,7 +431,7 @@ fn documents_of_every_reader_are_indexed_and_the_ones_that_cannot_be_read_say_wh
     folder.write("junk.pptx", b"this is not a zip file at all");
     folder.write("empty.html", b"<html><body> </body></html>");
     folder.write("plain.txt", b"A plain note about the harbour committee.");
-    let (mut indexer, sink) = indexer(&folder, worker(docworker::TIME_LIMIT, false), 100 << 20);
+    let (mut indexer, sink) = indexer(&folder, worker(false), 100 << 20);
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     drop(indexer);
     let dump = dump_of(&folder);
@@ -500,8 +503,19 @@ fn documents_of_every_reader_are_indexed_and_the_ones_that_cannot_be_read_say_wh
 }
 
 #[cfg(debug_assertions)]
+/// How many times the indexer said a file is pending (`park` says it once; a retry would say it again).
+fn pending_events(sink: &Recorder, name: &str) -> usize {
+    sink.named("file")
+        .into_iter()
+        .filter(|e| {
+            e["path"].as_str().is_some_and(|p| p.ends_with(name)) && e["state"] == "pending"
+        })
+        .count()
+}
+
+#[cfg(debug_assertions)]
 #[test]
-fn a_worker_that_hangs_is_killed_and_the_next_file_is_still_read() {
+fn a_worker_that_is_still_going_after_the_clock_limit_is_killed_and_the_file_waits_not_failed() {
     let folder = Folder::new();
     folder.write(
         "a-hangs.html",
@@ -509,8 +523,12 @@ fn a_worker_that_hangs_is_killed_and_the_next_file_is_still_read() {
     );
     folder.write("b-fine.html", HTML.as_bytes());
     folder.write("c-fine.docx", &docx());
-    let time = Duration::from_secs(1);
-    let (mut indexer, sink) = indexer(&folder, worker(time, true), 100 << 20);
+    // The clock is the machine's, not the file's: a worker that sleeps was kept from working, and that is no verdict.
+    let docs = docworker::Config {
+        wall: Duration::from_secs(1),
+        ..worker(true)
+    };
+    let (mut indexer, sink) = indexer(&folder, docs, 100 << 20);
     let started = Instant::now();
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     let took = started.elapsed();
@@ -518,8 +536,7 @@ fn a_worker_that_hangs_is_killed_and_the_next_file_is_still_read() {
     assert!(took < Duration::from_secs(15), "{took:?}");
     let dump = dump_of(&folder);
     assert!(
-        line_of(&dump, "a-hangs.html")
-            .starts_with("file /a-hangs.html doc failed took more than 1 seconds to read "),
+        line_of(&dump, "a-hangs.html").contains(" doc pending "),
         "{dump}"
     );
     assert!(
@@ -532,6 +549,42 @@ fn a_worker_that_hangs_is_killed_and_the_next_file_is_still_read() {
     );
     assert_eq!(
         note_of(&sink, "a-hangs.html"),
+        "the reader was still going after 1 seconds; left for the next sync"
+    );
+    // Once in this run, not three times: a file sent back is not tried again until the next sync.
+    assert_eq!(pending_events(&sink, "a-hangs.html"), 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_uses_more_processor_time_than_allowed_is_a_verdict() {
+    let folder = Folder::new();
+    folder.write(
+        "a-spins.html",
+        [SPIN_MARK_TEXT, " and more"].concat().as_bytes(),
+    );
+    folder.write("b-fine.html", HTML.as_bytes());
+    let docs = docworker::Config {
+        cpu: Duration::from_secs(1),
+        ..worker(true)
+    };
+    let (mut indexer, sink) = indexer(&folder, docs, 100 << 20);
+    let started = Instant::now();
+    assert_eq!(must_finish(indexer.run()), RunEnd::Done);
+    assert!(started.elapsed() < Duration::from_secs(15));
+    drop(indexer);
+    let dump = dump_of(&folder);
+    assert!(
+        line_of(&dump, "a-spins.html")
+            .starts_with("file /a-spins.html doc failed took more than 1 seconds to read "),
+        "{dump}"
+    );
+    assert!(
+        line_of(&dump, "b-fine.html").contains(" doc done "),
+        "{dump}"
+    );
+    assert_eq!(
+        note_of(&sink, "a-spins.html"),
         "took more than 1 seconds to read"
     );
 }
@@ -542,26 +595,60 @@ const HANG_MARK_TEXT: &str = "RAYDEX-TEST-HANG";
 const SWELL_MARK_TEXT: &str = "RAYDEX-TEST-SWELL";
 #[cfg(debug_assertions)]
 const QOS_MARK_TEXT: &str = "RAYDEX-TEST-QOS";
+#[cfg(debug_assertions)]
+const SPIN_MARK_TEXT: &str = "RAYDEX-TEST-SPIN";
+#[cfg(debug_assertions)]
+const PANIC_MARK_TEXT: &str = "RAYDEX-TEST-PANIC";
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_worker_that_swells_past_its_cap_is_killed_and_the_next_file_is_still_read() {
+fn a_worker_that_swells_past_less_than_the_whole_cap_leaves_the_file_waiting() {
     let folder = Folder::new();
     folder.write(
         "a-swells.html",
         [SWELL_MARK_TEXT, " and more"].concat().as_bytes(),
     );
     folder.write("b-fine.html", HTML.as_bytes());
-    // 300 MiB of the 400 in use leaves 100 for a worker.
-    let (mut indexer, _) = indexer(&folder, worker(docworker::TIME_LIMIT, true), 300 << 20);
+    // 300 MiB of the 400 in use leaves 100 for a worker: less than the whole cap, so a kill there says nothing about
+    // the file.
+    let (mut indexer, sink) = indexer(&folder, worker(true), 300 << 20);
     let started = Instant::now();
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     assert!(started.elapsed() < Duration::from_secs(15));
     drop(indexer);
     let dump = dump_of(&folder);
     assert!(
+        line_of(&dump, "a-swells.html").contains(" doc pending "),
+        "{dump}"
+    );
+    assert_eq!(
+        note_of(&sink, "a-swells.html"),
+        "needed more than the 100 MB that were free to read; left for the next sync"
+    );
+    assert_eq!(pending_events(&sink, "a-swells.html"), 1);
+    assert!(
+        line_of(&dump, "b-fine.html").contains(" doc done "),
+        "{dump}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_swells_past_the_whole_cap_is_a_verdict() {
+    let folder = Folder::new();
+    folder.write(
+        "a-swells.html",
+        [SWELL_MARK_TEXT, " and more"].concat().as_bytes(),
+    );
+    folder.write("b-fine.html", HTML.as_bytes());
+    // 100 MiB in use of 400: room for the whole cap (256 MiB), so a worker that passes it is the file's doing.
+    let (mut indexer, _) = indexer(&folder, worker(true), 100 << 20);
+    assert_eq!(must_finish(indexer.run()), RunEnd::Done);
+    drop(indexer);
+    let dump = dump_of(&folder);
+    assert!(
         line_of(&dump, "a-swells.html")
-            .starts_with("file /a-swells.html doc failed needed more than 100 MB to read "),
+            .starts_with("file /a-swells.html doc failed needed more than 256 MB to read "),
         "{dump}"
     );
     assert!(
@@ -572,22 +659,162 @@ fn a_worker_that_swells_past_its_cap_is_killed_and_the_next_file_is_still_read()
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_worker_that_ends_without_a_frame_is_a_reader_that_stopped() {
-    // A program that exits 7 at once is a worker that crashed.
+fn a_reader_that_crashes_is_a_verdict_and_a_worker_the_system_ended_is_not() {
+    let folder = Folder::new();
+    // (not SEGV: Rust's own handler for it ignores a signal that is not a fault)
+    folder.write("a-ill.html", b"RAYDEX-TEST-SIGNAL ILL");
+    folder.write("b-abort.html", b"RAYDEX-TEST-SIGNAL ABRT");
+    folder.write("c-panic.html", PANIC_MARK_TEXT.as_bytes());
+    folder.write("d-killed.html", b"RAYDEX-TEST-SIGNAL KILL");
+    folder.write("e-fine.html", HTML.as_bytes());
+    let (mut indexer, sink) = indexer(&folder, worker(true), 100 << 20);
+    assert_eq!(must_finish(indexer.run()), RunEnd::Done);
+    drop(indexer);
+    let dump = dump_of(&folder);
+    for name in ["a-ill.html", "b-abort.html", "c-panic.html"] {
+        assert!(
+            line_of(&dump, name)
+                .starts_with(&format!("file /{name} doc failed the reader stopped ")),
+            "{dump}"
+        );
+    }
+    // A SIGKILL that was not ours is what the system does when memory runs short: the file waits.
+    assert!(
+        line_of(&dump, "d-killed.html").contains(" doc pending "),
+        "{dump}"
+    );
+    assert_eq!(
+        note_of(&sink, "d-killed.html"),
+        "the reader was ended by the system (signal 9); left for the next sync"
+    );
+    assert_eq!(pending_events(&sink, "d-killed.html"), 1);
+    assert!(
+        line_of(&dump, "e-fine.html").contains(" doc done "),
+        "{dump}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_ends_without_a_frame_and_not_by_a_fault_leaves_the_file_waiting() {
+    // A program that exits 1 at once is a worker that could not speak (no descriptor, no thread): not the file's doing.
     let folder = Folder::new();
     folder.write("a.docx", &docx());
     let docs = docworker::Config {
         program: "/usr/bin/false".into(),
-        time: docworker::TIME_LIMIT,
-        env: Vec::new(),
+        ..worker(false)
     };
-    let (mut indexer, _) = indexer(&folder, docs, 100 << 20);
+    let (mut indexer, sink) = indexer(&folder, docs, 100 << 20);
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     drop(indexer);
-    assert!(
-        line_of(&dump_of(&folder), "a.docx")
-            .starts_with("file /a.docx doc failed the reader stopped "),
+    assert!(line_of(&dump_of(&folder), "a.docx").contains(" doc pending "));
+    assert_eq!(
+        note_of(&sink, "a.docx"),
+        "the reader ended without an answer (exit 1); left for the next sync"
     );
+}
+
+/// A docx that declares a text part of `part` bytes (never read: a file that needs more memory than is free is not given
+/// to a worker).
+fn docx_declaring(part: u64) -> Vec<u8> {
+    let mut entries = vec![plain_entry("[Content_Types].xml", "<Types/>")];
+    entries.push(Entry {
+        name: "word/document.xml".into(),
+        stored: Body::Filled(part),
+        method: 0,
+        crc: 0,
+        declared: u32::try_from(part).unwrap(),
+    });
+    zip(&entries)
+}
+
+#[test]
+fn a_file_that_needs_more_than_is_free_waits_and_a_worker_is_not_started_at_a_size_that_passes_the_limit()
+ {
+    let folder = Folder::new();
+    folder.write("a-big.docx", &docx_declaring(40 << 20));
+    folder.write("b-small.docx", &docx());
+    // No worker can start: a file that was handed to one would say "couldn't start the reader".
+    let docs = docworker::Config {
+        program: "/nonexistent/engine".into(),
+        ..worker(false)
+    };
+    // 300 MiB of 400 in use: 100 free. The big one needs 4 x 40 + 8 = 168 MiB; the small one 8 MiB.
+    let (mut indexer, sink) = indexer(&folder, docs, 300 << 20);
+    assert_eq!(must_finish(indexer.run()), RunEnd::Done);
+    drop(indexer);
+    assert_eq!(
+        note_of(&sink, "a-big.docx"),
+        "not enough memory is free to read it now; left for the next sync"
+    );
+    assert!(note_of(&sink, "b-small.docx").starts_with("couldn't start the reader"));
+    assert!(line_of(&dump_of(&folder), "a-big.docx").contains(" doc pending "));
+}
+
+#[test]
+fn the_encoder_is_let_go_for_a_file_that_needs_the_room_and_kept_for_one_that_does_not() {
+    // 300 MiB of 400 in use, so 100 are free.
+    for (name, bytes, dropped) in [
+        ("small.docx", docx(), false),
+        ("big.docx", docx_declaring(40 << 20), true),
+    ] {
+        let folder = Folder::new();
+        folder.write(name, &bytes);
+        let (mut indexer, _) = indexer(&folder, worker(false), 300 << 20);
+        indexer.ensure_encoder(1).unwrap();
+        assert!(indexer.model_loaded());
+        // Only the words stage: the meaning stage would load it again for what was read.
+        let _ = must_finish(indexer.run());
+        let log = indexer.source.log.clone();
+        // The one encoder that was loaded first: kept (still live) for the small file, let go (not live, and not loaded
+        // again, since nothing was read to encode) for the one that needs more than is free.
+        assert_eq!(log.opened.load(Ordering::SeqCst), 1, "{name}");
+        assert_eq!(
+            log.live.load(Ordering::SeqCst),
+            usize::from(!dropped),
+            "{name}"
+        );
+        assert_eq!(indexer.model_loaded(), !dropped, "{name}");
+        drop(indexer);
+    }
+}
+
+/// A docx whose text part is `part` bytes: the text, then blanks (valid, and declared as big as it is).
+fn docx_padded(part: usize) -> Vec<u8> {
+    let head = "<w:document><w:body><w:p><w:r><w:t>Minutes of the quarterly harbour committee meeting</w:t></w:r></w:p>";
+    let tail = "</w:body></w:document>";
+    let mut body = head.as_bytes().to_vec();
+    body.resize(part - tail.len(), b' ');
+    body.extend_from_slice(tail.as_bytes());
+    let body = String::from_utf8(body).unwrap();
+    zip(&[plain_entry("word/document.xml", &body)])
+}
+
+#[test]
+fn a_file_that_fits_once_the_encoder_is_let_go_is_read_by_a_worker_and_indexed() {
+    let folder = Folder::new();
+    // 8 MiB declared: it needs 4 x 8 + 8 = 40 MiB. 100 MiB in use, and 280 more while the encoder lives: 400 - 380 = 20 MiB
+    // free with it, 300 without.
+    folder.write("padded.docx", &docx_padded(8 << 20));
+    let (mut indexer, sink) = indexer(&folder, worker(false), 100 << 20);
+    indexer.host.footprint_while_live = Some((indexer.source.log.clone(), 280 << 20));
+    indexer.ensure_encoder(1).unwrap();
+    assert!(indexer.model_loaded());
+    let log = indexer.source.log.clone();
+    let _ = must_finish(indexer.run());
+    // Let go to make room, and loaded again for the meaning stage once the text was read.
+    assert_eq!(log.opened.load(Ordering::SeqCst), 2);
+    drop(indexer);
+    let dump = dump_of(&folder);
+    assert!(
+        line_of(&dump, "padded.docx").contains(" doc done "),
+        "{dump}"
+    );
+    assert!(
+        dump.contains("Minutes of the quarterly harbour committee meeting"),
+        "{dump}"
+    );
+    assert_eq!(note_of(&sink, "padded.docx"), "1 chunks");
 }
 
 #[test]
@@ -597,7 +824,8 @@ fn a_file_waits_when_no_worker_can_be_started() {
     folder.write("b.txt", b"A plain note about the harbour committee.");
     let docs = docworker::Config {
         program: "/nonexistent/engine".into(),
-        time: docworker::TIME_LIMIT,
+        cpu: docworker::CPU_LIMIT,
+        wall: docworker::WALL_LIMIT,
         env: Vec::new(),
     };
     let (mut indexer, sink) = indexer(&folder, docs, 100 << 20);
@@ -615,10 +843,13 @@ fn a_file_waits_when_no_worker_can_be_started() {
 fn a_worker_runs_at_the_qos_class_utility() {
     let folder = Folder::new();
     folder.write("q.html", QOS_MARK_TEXT.as_bytes());
-    let (mut indexer, _) = indexer(&folder, worker(docworker::TIME_LIMIT, true), 100 << 20);
+    let (mut indexer, _) = indexer(&folder, worker(true), 100 << 20);
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     drop(indexer);
     let dump = dump_of(&folder);
+    // On a Mac the class can always be read, so the test can't pass by not looking.
+    #[cfg(target_os = "macos")]
+    assert!(governor::current_qos_class().is_some());
     if governor::current_qos_class().is_some() {
         assert!(dump.contains("\"qos=0x11\""), "{dump}");
     }
@@ -627,7 +858,7 @@ fn a_worker_runs_at_the_qos_class_utility() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_stop_while_a_worker_runs_ends_it_and_leaves_the_file_as_it_was() {
-    let config = worker(docworker::TIME_LIMIT, true);
+    let config = worker(true);
     let started = Instant::now();
     let (_keep, input) = file_of(HANG_MARK_TEXT.as_bytes());
     let outcome = docworker::run(&config, "html", input, docworker::MEMORY_CAP, &|| {
@@ -639,7 +870,7 @@ fn a_stop_while_a_worker_runs_ends_it_and_leaves_the_file_as_it_was() {
 
 #[test]
 fn the_worker_reads_a_document_through_its_pipes() {
-    let config = worker(docworker::TIME_LIMIT, false);
+    let config = worker(false);
     let (_keep, input) = file_of(&docx());
     let outcome = docworker::run(&config, "docx", input, docworker::MEMORY_CAP, &|| false);
     assert_eq!(
@@ -653,7 +884,7 @@ fn the_worker_reads_a_document_through_its_pipes() {
 
 #[test]
 fn a_worker_asked_for_a_type_it_does_not_read_says_so_and_does_not_fail() {
-    let config = worker(docworker::TIME_LIMIT, false);
+    let config = worker(false);
     let (_keep, input) = file_of(b"%PDF");
     let outcome = docworker::run(&config, "pdf", input, docworker::MEMORY_CAP, &|| false);
     assert_eq!(outcome, Outcome::Failed("unsupported type: pdf".into()));
@@ -722,6 +953,7 @@ fn a_worker_whose_parent_is_killed_ends_by_itself() {
     assert!(!still, "the worker outlived its parent");
 }
 
+#[cfg(debug_assertions)]
 fn alive(pid: u32) -> bool {
     std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
@@ -797,7 +1029,7 @@ fn a_deck_of_300_megabytes_is_read_without_holding_it() {
         .unwrap()
         .len();
     assert!(size > 300 << 20, "{size}");
-    let (mut indexer, sink) = indexer(&folder, worker(docworker::TIME_LIMIT, false), 100 << 20);
+    let (mut indexer, sink) = indexer(&folder, worker(false), 100 << 20);
     let before = governor::footprint_of(std::process::id()).unwrap_or(0);
     let started = Instant::now();
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
@@ -849,7 +1081,7 @@ fn a_file_that_changes_between_the_look_and_the_worker_is_not_stored_as_the_old_
         "memo.docx",
         &docx_with("The first version of the memo is here"),
     );
-    let (mut indexer, _) = indexer(&folder, worker(docworker::TIME_LIMIT, false), 100 << 20);
+    let (mut indexer, _) = indexer(&folder, worker(false), 100 << 20);
     indexer.settings.streamer = changes_it_once;
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     // Neither version is stored: the file is pending, as one that changed under the reader is.
@@ -897,7 +1129,7 @@ fn a_file_that_grows_while_its_worker_reads_it_is_found_changed() {
     let started = Instant::now();
     let grown = std::cell::Cell::new(false);
     let outcome = docworker::run(
-        &worker(docworker::TIME_LIMIT, true),
+        &worker(true),
         "html",
         file.try_clone().unwrap(),
         docworker::MEMORY_CAP,
@@ -916,4 +1148,34 @@ fn a_file_that_grows_while_its_worker_reads_it_is_found_changed() {
     );
     assert_eq!(outcome, Outcome::Stopped);
     assert!(!app::read::unchanged(&file, identity));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_that_is_changed_by_another_program_while_its_worker_reads_it_is_not_stored() {
+    // The worker (the hook) appends to the very file it is reading, as another program would; the indexer, looking at the
+    // open file after the worker, finds it is not as it was hashed. It reads again, a few times, and then leaves the file
+    // pending: nothing of what the worker said is stored, as text or as a verdict.
+    let folder = Folder::new();
+    let path = folder.docs().join("m.html");
+    folder.write(
+        "m.html",
+        format!("RAYDEX-TEST-MUTATE\n{}\n{HTML}", path.display()).as_bytes(),
+    );
+    let (mut indexer, sink) = indexer(&folder, worker(true), 100 << 20);
+    assert_eq!(must_finish(indexer.run()), RunEnd::Done);
+    drop(indexer);
+    let dump = dump_of(&folder);
+    assert!(line_of(&dump, "m.html").contains(" doc pending "), "{dump}");
+    assert!(!dump.contains("\nstretch"), "{dump}");
+    assert_eq!(
+        note_of(&sink, "m.html"),
+        "changed while it was being indexed; left for the next sync"
+    );
+    // Without the change the same file is read.
+    let (_keep, input) = file_of(format!("RAYDEX-TEST-MUTATE\n/nonexistent/x\n{HTML}").as_bytes());
+    let outcome = docworker::run(&worker(true), "html", input, docworker::MEMORY_CAP, &|| {
+        false
+    });
+    assert!(matches!(outcome, Outcome::Text(text) if text.contains("Tide tables")));
 }

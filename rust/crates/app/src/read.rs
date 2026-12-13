@@ -45,6 +45,9 @@ pub enum Read {
 pub struct Stamp {
     size: u64,
     mtime_ns: i128,
+    /// The inode change time: a rewrite that sets the modification time back (a copy tool, `touch -r`) still moves it,
+    /// and a person can't set it by hand.
+    ctime_ns: i128,
     inode: u64,
     device: u64,
 }
@@ -56,6 +59,7 @@ fn stamp(meta: &std::fs::Metadata) -> Stamp {
     Stamp {
         size: meta.len(),
         mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
         inode: meta.ino(),
         device: meta.dev(),
     }
@@ -279,6 +283,28 @@ mod tests {
         let link = dir.path().join("l");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(matches!(reopen(&link, identity), Err(Read::Failed(why)) if why.contains("link")));
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_size_with_the_time_put_back_is_found_by_its_change_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        std::fs::write(&path, b"first bytes").unwrap();
+        let Read::Streamed { identity, .. } = hash_file(&path, 1 << 20) else {
+            panic!("not streamed")
+        };
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = reopen(&path, identity).unwrap();
+        // Other bytes, the same size, and the modification time as it was: the size and the time can't tell.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let rewritten = OpenOptions::new().write(true).open(&path).unwrap();
+        (&rewritten).write_all(b"other bytes").unwrap();
+        rewritten.set_modified(before).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), 11);
+        assert_eq!(meta.modified().unwrap(), before);
+        assert!(!unchanged(&file, identity));
+        assert!(matches!(reopen(&path, identity), Err(Read::Changed)));
     }
 
     #[test]

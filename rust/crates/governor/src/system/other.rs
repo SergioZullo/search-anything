@@ -14,6 +14,9 @@ pub fn footprint_bytes() -> Option<u64> {
 pub fn footprint_of(_pid: u32) -> Option<u64> {
     None
 }
+pub fn cpu_time_of(_pid: u32) -> Option<Duration> {
+    None
+}
 pub fn thermal() -> Option<Thermal> {
     None
 }

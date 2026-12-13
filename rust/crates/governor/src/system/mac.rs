@@ -27,14 +27,54 @@ pub fn footprint_of(pid: u32) -> Option<u64> {
 }
 
 fn footprint_of_pid(pid: libc::pid_t) -> Option<u64> {
+    rusage_of(pid).map(|info| info.ri_phys_footprint)
+}
+
+/// The CPU time (user and system) a process of this user has used so far. None when the process is gone or may not be
+/// looked at. The kernel counts it in mach absolute time units, which are not nanoseconds on Apple silicon, so it is
+/// converted with the system's own ratio.
+pub fn cpu_time_of(pid: u32) -> Option<std::time::Duration> {
+    let info = rusage_of(libc::pid_t::try_from(pid).ok()?)?;
+    let ticks = u128::from(info.ri_user_time).saturating_add(u128::from(info.ri_system_time));
+    let (numer, denom) = timebase()?;
+    let nanos = ticks.saturating_mul(u128::from(numer)) / u128::from(denom);
+    Some(std::time::Duration::from_nanos(
+        u64::try_from(nanos).unwrap_or(u64::MAX),
+    ))
+}
+
+/// The layout of mach's `mach_timebase_info_data_t` (two 32-bit integers), declared here because the `libc` crate marks
+/// its own copy deprecated.
+#[repr(C)]
+struct TimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut TimebaseInfo) -> libc::c_int;
+}
+
+/// The ratio of mach absolute time units to nanoseconds, as `mach_timebase_info` gives it (never a zero denominator).
+fn timebase() -> Option<(u32, u32)> {
+    static RATIO: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *RATIO.get_or_init(|| {
+        let mut info = TimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `info` is a valid, writable struct with the C layout of mach_timebase_info_data_t, which the call
+        // fills in and that is not kept after it; the call takes no other argument and reads no memory of ours.
+        let status = unsafe { mach_timebase_info(&raw mut info) };
+        (status == 0 && info.denom != 0).then_some((info.numer, info.denom))
+    })
+}
+
+fn rusage_of(pid: libc::pid_t) -> Option<libc::rusage_info_v4> {
     // SAFETY: `info` is a zeroed rusage_info_v4, which proc_pid_rusage fills for `pid` when it returns 0; the pointer
     // is cast to the `rusage_info_t` (void pointer) the C signature takes, and is not kept after the call. A pid that
     // doesn't exist (or isn't ours to look at) makes the call return -1 and leaves `info` unread.
     unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let out = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
-        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, out) == 0)
-            .then_some(info.ri_phys_footprint)
+        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, out) == 0).then_some(info)
     }
 }
 

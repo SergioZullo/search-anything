@@ -134,3 +134,121 @@ pub(crate) fn read_capped(
     }
     Ok(bytes)
 }
+
+/// The end-of-central-directory record is 22 bytes: signature, disk numbers, counts, directory size and offset, comment
+/// length.
+const END_RECORD: usize = 22;
+/// A central directory entry's fixed part, and where its fields sit.
+const ENTRY_HEADER: usize = 46;
+const ENTRY_SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+const ENTRY_SIZE_AT: usize = 24;
+const ENTRY_NAME_LEN_AT: usize = 28;
+const ENTRY_EXTRA_LEN_AT: usize = 30;
+const ENTRY_COMMENT_LEN_AT: usize = 32;
+/// The most of a name that is looked at: `.rels` is the longer of the two suffixes the readers take text from. Names
+/// are matched as the reader matches them, byte for byte and in the case written.
+const SUFFIX_LEN: usize = 5;
+/// A field that is full means "see the zip64 record" (or an extra field): what it stands for is not read here.
+const FULL_16: u16 = 0xFFFF;
+const FULL_32: u32 = 0xFFFF_FFFF;
+
+/// The largest declared (inflated) size among the `.xml` and `.rels` entries of a zip, `u64::MAX` for an entry whose
+/// size is the zip64 sentinel, or `None` when the directory can't be trusted (no end record that agrees with the file,
+/// a zip64 directory, a truncated or odd entry, a read that fails). The caller treats `None` as "needs the most".
+///
+/// This is the parent's look at a file it does not trust yet, so it holds to constants: nothing is collected per entry
+/// (the zip crate keeps about 266 bytes for each, and a name of any length) and no entry's name is read whole. Memory:
+/// the last `END_RECORD + 0xFFFF` bytes of the file (the longest comment a zip may have) while the end record is looked
+/// for, then a header of `ENTRY_HEADER` bytes and at most `SUFFIX_LEN` bytes of a name. Reads: only inside the
+/// directory the end record gives, which must lie within the file and end before the record; at most
+/// `Limits::max_entries` entries, two small reads each.
+pub(crate) fn largest_declared_part<R: Read + Seek>(reader: &mut R) -> Option<u64> {
+    let length = reader.seek(SeekFrom::End(0)).ok()?;
+    let (directory, end, count) = find_directory(reader, length)?;
+    let most = Limits::DEFAULT.max_entries as u64;
+    let mut at = directory;
+    let mut largest = 0u64;
+    for _ in 0..u64::from(count).min(most) {
+        let after_header = at.checked_add(ENTRY_HEADER as u64)?;
+        if after_header > end {
+            return None;
+        }
+        let mut header = [0u8; ENTRY_HEADER];
+        reader.seek(SeekFrom::Start(at)).ok()?;
+        reader.read_exact(&mut header).ok()?;
+        if header[..4] != ENTRY_SIGNATURE {
+            return None;
+        }
+        let field16 = |i: usize| u64::from(u16::from_le_bytes([header[i], header[i + 1]]));
+        let (name, extra, comment) = (
+            field16(ENTRY_NAME_LEN_AT),
+            field16(ENTRY_EXTRA_LEN_AT),
+            field16(ENTRY_COMMENT_LEN_AT),
+        );
+        let next = after_header
+            .checked_add(name)?
+            .checked_add(extra)?
+            .checked_add(comment)?;
+        if next > end {
+            return None;
+        }
+        let kept = name.min(SUFFIX_LEN as u64);
+        let mut tail = [0u8; SUFFIX_LEN];
+        let tail = &mut tail[..kept as usize];
+        reader
+            .seek(SeekFrom::Start(after_header + name - kept))
+            .ok()?;
+        reader.read_exact(tail).ok()?;
+        if tail.ends_with(b".xml") || tail.ends_with(b".rels") {
+            let size = u32::from_le_bytes([
+                header[ENTRY_SIZE_AT],
+                header[ENTRY_SIZE_AT + 1],
+                header[ENTRY_SIZE_AT + 2],
+                header[ENTRY_SIZE_AT + 3],
+            ]);
+            largest = largest.max(if size == FULL_32 {
+                u64::MAX
+            } else {
+                u64::from(size)
+            });
+        }
+        at = next;
+    }
+    Some(largest)
+}
+
+/// Where the central directory starts and ends, and how many entries it says it has, from the last end record in the
+/// file that agrees with the file: the directory lies inside the file and ends before the record, and the record's
+/// comment runs to the end of the file. A stray signature (in a comment, in a later fake record) is passed over, the way
+/// the zip crate passes over it, so both read the same directory. Zip64 (a full field) is not followed: `None`.
+fn find_directory<R: Read + Seek>(reader: &mut R, length: u64) -> Option<(u64, u64, u16)> {
+    let tail_len = length.min((END_RECORD + usize::from(FULL_16)) as u64);
+    let start = length - tail_len;
+    reader.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    reader.read_exact(&mut tail).ok()?;
+    let last = tail.len().checked_sub(END_RECORD)?;
+    for at in (0..=last).rev() {
+        if tail[at..at + 4] != END_SIGNATURE {
+            continue;
+        }
+        let record = &tail[at..at + END_RECORD];
+        let field16 = |i: usize| u16::from_le_bytes([record[i], record[i + 1]]);
+        let field32 =
+            |i: usize| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+        let (count, size, offset, comment) = (field16(10), field32(12), field32(16), field16(20));
+        if at + END_RECORD + usize::from(comment) != tail.len() {
+            continue;
+        }
+        let record_at = start + at as u64;
+        let end = u64::from(offset) + u64::from(size);
+        if end > record_at {
+            continue;
+        }
+        if count == FULL_16 || size == FULL_32 || offset == FULL_32 {
+            return None;
+        }
+        return Some((u64::from(offset), end, count));
+    }
+    None
+}

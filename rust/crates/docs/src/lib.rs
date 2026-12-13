@@ -49,6 +49,17 @@ pub fn text_from_reader<R: Read + Seek>(
     text_from(extension, reader, size, limits::Limits::DEFAULT)
 }
 
+/// The largest text part (`.xml` or `.rels`) a zip-based document (xlsx, pptx, ods, odp, docx, odt) declares, in bytes
+/// (`u64::MAX` if it declares one as too big to say), from its central directory only: nothing is inflated, nothing is
+/// kept per entry, and at most `Limits::max_entries` entries are looked at, so a hostile file costs a few KB here
+/// whatever it declares. The most the reader may hold at once is a few times this (the part, the text made of it, the
+/// copies between), so a caller that has to know whether the reader will fit in some memory can ask before it starts
+/// one. `None`: the directory can't be trusted (not a zip, zip64, truncated, inconsistent): the caller must assume the
+/// most, not nothing.
+pub fn largest_part<R: Read + Seek>(mut reader: R) -> Option<u64> {
+    zip::largest_declared_part(&mut reader)
+}
+
 fn text_from<R: Read + Seek>(
     extension: &str,
     mut reader: R,

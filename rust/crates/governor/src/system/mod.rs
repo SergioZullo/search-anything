@@ -163,6 +163,13 @@ pub fn footprint_of(pid: u32) -> Option<u64> {
     os::footprint_of(pid)
 }
 
+/// The CPU time (user plus system) another process of this user, such as a worker the caller started, has used so far.
+/// None when it can't be read (the process has ended, or this system has no reading yet): a caller that holds a worker to
+/// a CPU limit must say what None means for it.
+pub fn cpu_time_of(pid: u32) -> Option<Duration> {
+    os::cpu_time_of(pid)
+}
+
 /// Puts indexing behind the person's work. An error means the system refused; indexing then runs at normal
 /// priority, so the caller should say so.
 pub fn lower_priority(scope: Scope) -> io::Result<()> {
@@ -227,6 +234,28 @@ mod tests {
         assert_eq!(c.get(t0, read), None);
         assert_eq!(c.get(t0 + Duration::from_millis(10), read), None);
         assert_eq!(calls.get(), 1);
+    }
+
+    /// The CPU time is in nanoseconds, not in the kernel's own units: a spin of 300 ms of this thread reads as about that
+    /// much (the units differ by a factor of 41.67 on Apple silicon, so a wrong conversion is far outside the bounds).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cpu_time_of_a_process_is_in_real_time() {
+        let before = cpu_time_of(std::process::id()).unwrap_or_default();
+        let began = Instant::now();
+        let mut n = 0u64;
+        while began.elapsed() < Duration::from_millis(300) {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+        let used = cpu_time_of(std::process::id())
+            .unwrap_or_default()
+            .saturating_sub(before);
+        // Other test threads may use CPU too, so only the lower bound is tight.
+        assert!(
+            used >= Duration::from_millis(250) && used < Duration::from_secs(30),
+            "{used:?}"
+        );
+        assert_eq!(cpu_time_of(u32::MAX), None);
     }
 
     #[cfg(target_os = "macos")]

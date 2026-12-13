@@ -307,6 +307,9 @@ pub struct Indexer<S: EncoderSource, H: Host> {
     pub(crate) meaning_fresh: MeaningFresh,
     /// Every file is fresh (`index`: the person asked for all of it, so no list of paths is kept).
     pub all_fresh: bool,
+    /// Paths given up on for this run (a document the machine kept the reader from, a file that kept changing): they
+    /// stay pending and are tried again after the next sync. At most one per file the index lists, and cleared by
+    /// `sync_done`.
     parked: HashSet<String>,
     /// What the runs so far cost.
     pub stats: RunStats,
@@ -1045,13 +1048,17 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
     }
 
     /// The text of a document that has a reader, from a worker that is given the open file, cut as any document is. `Err`
-    /// when the file is to wait: no worker could be started (said as the file's note), the file is not as it was hashed
-    /// (before the worker or after it: it changed), or the indexer was told to stop while the worker ran. The file is then
-    /// read again (`again`, a few times) and is still pending.
+    /// when the file is to wait: it changed (before the worker or after it), which is read again (`again`, a few times),
+    /// or the machine kept the worker from reading it (no worker could be started, there is no room for what the file
+    /// needs, the worker was slow by the clock, the system ended it), which is parked: said as the file's note, and not
+    /// tried again in this run, so that a file that fails for the machine's reasons can't go round (`park`); or the
+    /// indexer was told to stop while the worker ran. The file is still pending.
     ///
-    /// The worker's memory is what is left of the limit after this process (`docworker::memory_cap`). If less than a whole
-    /// worker's share is left and the encoder is loaded, the encoder is let go first: the words stage can run with it
-    /// loaded (the meaning stage left it there when a file turned up), and it is loaded again by the next batch.
+    /// The worker's memory is what is left of the limit after this process, at most the worker's whole cap
+    /// (`docworker::memory_cap`). What the file is expected to need comes first (`docworker::need_of`): if the room is
+    /// less than that and the encoder is loaded, the encoder is let go (the words stage can run with it loaded: the
+    /// meaning stage left it there when a file turned up; the next batch loads it again). If there is still less room,
+    /// the file waits: a worker is not started at a size that takes the process past its limit.
     fn read_document(
         &mut self,
         path: &str,
@@ -1074,15 +1081,23 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             self.again.push(path.to_owned());
             return Err(());
         };
+        let extension = engine::kinds::extension_of(path);
         let limit = self.settings.limits.memory_bytes();
+        let need = docworker::need_of(&extension, &input);
         let mut own = self.host.readings(false).footprint_bytes;
-        if self.model_loaded() && docworker::is_short_of_room(limit, own) {
+        if self.model_loaded() && docworker::is_short_of_room(limit, own, need) {
             self.drop_model();
             own = self.host.readings(false).footprint_bytes;
         }
+        if docworker::is_short_of_room(limit, own, need) {
+            self.park(
+                path,
+                "not enough memory is free to read it now; left for the next sync",
+            );
+            return Err(());
+        }
         let memory = docworker::memory_cap(limit, own);
         let stop = self.shared.stop.clone();
-        let extension = engine::kinds::extension_of(path);
         let outcome = docworker::run(&self.settings.docs, &extension, input, memory, &|| {
             stop.is_stopped()
         });
@@ -1102,13 +1117,8 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 reason,
             }),
             docworker::Outcome::Stopped => Err(()),
-            docworker::Outcome::Unavailable(why) => {
-                self.say(
-                    "file",
-                    json!({"path": path, "state": "pending", "note": format!("{why}; left for the next sync"),
-                           "done": self.pass.0, "total": self.pass.1}),
-                );
-                self.again.push(path.to_owned());
+            docworker::Outcome::Later(why) => {
+                self.park(path, &format!("{why}; left for the next sync"));
                 Err(())
             }
         }
@@ -1300,7 +1310,9 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
     }
 
-    pub(crate) fn ensure_encoder(&mut self, threads: u32) -> Result<()> {
+    /// Loads the model if it is not loaded, for `threads` threads (the meaning stage does this by itself; a test that
+    /// needs the model in memory while documents are read does it first).
+    pub fn ensure_encoder(&mut self, threads: u32) -> Result<()> {
         if self.encoder.is_none() {
             let started = self.host.now();
             let encoder = self.source.open()?;

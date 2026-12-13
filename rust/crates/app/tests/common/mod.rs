@@ -152,6 +152,8 @@ pub struct FakeHost {
     pub thermal: governor::Thermal,
     /// Footprint added once a model has been opened (a test of the memory limit).
     pub footprint_when: Option<(Arc<Log>, u64)>,
+    /// Footprint added while a model is alive, and gone when it is let go (a test of making room by dropping it).
+    pub footprint_while_live: Option<(Arc<Log>, u64)>,
     pub waits: Vec<Duration>,
     /// Each batch's time passes on the clock too.
     pub tick: Duration,
@@ -178,6 +180,7 @@ impl FakeHost {
             footprint: 100 << 20,
             thermal: governor::Thermal::Nominal,
             footprint_when: None,
+            footprint_while_live: None,
             waits: Vec::new(),
             tick: Duration::from_millis(5),
             hot_when: None,
@@ -209,6 +212,11 @@ impl Host for FakeHost {
         }
         if let Some((log, extra)) = &self.footprint_when
             && log.opened.load(Ordering::SeqCst) > 0
+        {
+            r.footprint_bytes = Some(self.footprint + extra);
+        }
+        if let Some((log, extra)) = &self.footprint_while_live
+            && log.live.load(Ordering::SeqCst) > 0
         {
             r.footprint_bytes = Some(self.footprint + extra);
         }

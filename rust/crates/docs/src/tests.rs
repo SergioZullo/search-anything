@@ -1499,3 +1499,127 @@ fn html_from_a_reader_stops_one_byte_past_its_cap_whatever_the_size_said() {
     assert_eq!(error, "unreadable: 0 MB, more than is read");
     assert!(read.get() <= 101 + 8192, "{}", read.get());
 }
+
+#[test]
+fn the_largest_text_part_is_known_from_the_directory_and_pictures_do_not_count() {
+    let big = "x".repeat(50_000);
+    let data = zip_of(
+        &[
+            ("word/document.xml", "<w:document/>"),
+            ("word/media/photo.bin", big.as_str()),
+            ("word/_rels/document.xml.rels", "<Relationships/>"),
+        ],
+        false,
+    );
+    assert_eq!(
+        crate::largest_part(std::io::Cursor::new(&data)),
+        Some("<Relationships/>".len() as u64)
+    );
+    let data = zip_of(&[("word/document.xml", big.as_str())], true);
+    assert_eq!(
+        crate::largest_part(std::io::Cursor::new(&data)),
+        Some(50_000)
+    );
+    // Not a zip: nothing is known, and the caller assumes the most.
+    assert_eq!(crate::largest_part(std::io::Cursor::new(b"hello")), None);
+}
+
+/// Where the end record starts in a zip made by `zip_of` (it has no comment).
+fn end_record(data: &[u8]) -> usize {
+    data.len() - 22
+}
+
+fn part_of(data: &[u8]) -> Option<u64> {
+    crate::largest_part(std::io::Cursor::new(data))
+}
+
+#[test]
+fn a_directory_cut_short_or_lying_about_itself_is_not_estimated() {
+    let data = zip_of(&[("word/document.xml", "<w:document/>")], false);
+    assert_eq!(part_of(&data), Some(13));
+    // The end of the file cut off: no end record.
+    assert_eq!(part_of(&data[..data.len() - 5]), None);
+    // More entries than the directory holds: the walk runs off its end.
+    let mut more = data.clone();
+    let at = end_record(&more);
+    more[at + 10] = 3;
+    more[at + 8] = 3;
+    assert_eq!(part_of(&more), None);
+    // A directory that starts past the end record.
+    let mut past = data.clone();
+    let at = end_record(&past);
+    past[at + 16..at + 20].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+    assert_eq!(part_of(&past), None);
+    // A directory entry that does not start with its signature.
+    let mut sig = data.clone();
+    let directory = u32::from_le_bytes(
+        sig[end_record(&sig) + 16..end_record(&sig) + 20]
+            .try_into()
+            .unwrap(),
+    );
+    sig[directory as usize] = b'X';
+    assert_eq!(part_of(&sig), None);
+    // A name that says it is longer than the directory.
+    let mut long = data.clone();
+    let directory = directory as usize;
+    long[directory + 28..directory + 30].copy_from_slice(&5000u16.to_le_bytes());
+    assert_eq!(part_of(&long), None);
+}
+
+#[test]
+fn a_zip64_directory_or_size_means_the_most_not_nothing() {
+    let data = zip_of(&[("word/document.xml", "<w:document/>")], false);
+    // A full count: the real one is in the zip64 record, which is not followed.
+    let mut count = data.clone();
+    let at = end_record(&count);
+    count[at + 8..at + 12].copy_from_slice(&[0xFF; 4]);
+    assert_eq!(part_of(&count), None);
+    // A full size in an entry: bigger than a u32 can say.
+    let mut size = data.clone();
+    let directory = u32::from_le_bytes(size[at + 16..at + 20].try_into().unwrap()) as usize;
+    size[directory + 24..directory + 28].copy_from_slice(&[0xFF; 4]);
+    assert_eq!(part_of(&size), Some(u64::MAX));
+}
+
+/// A zip whose end record is real and whose last bytes are a second, fake end record inside its comment (what the zip
+/// crate passes over, and then reads the real directory).
+fn with_fake_end_record(entries: u32, name_len: usize, full_count: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..entries {
+        let name = format!("{i:08x}").repeat(name_len / 8 + 1);
+        let name = &name.as_bytes()[..name_len];
+        out.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        let mut rest = [0u8; 42];
+        rest[24..26].copy_from_slice(&u16::try_from(name_len).unwrap().to_le_bytes());
+        out.extend_from_slice(&rest);
+        out.extend_from_slice(name);
+    }
+    let size = u32::try_from(out.len()).unwrap();
+    let mut fake = vec![0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0];
+    fake.extend_from_slice(&46u32.to_le_bytes());
+    fake.extend_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+    fake.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0]);
+    let count = if full_count {
+        0xFFFF
+    } else {
+        u16::try_from(entries).unwrap()
+    };
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&u16::try_from(fake.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&fake);
+    out
+}
+
+#[test]
+fn a_directory_hidden_behind_a_fake_end_record_is_read_as_the_real_one_or_not_estimated() {
+    // The zip64 shape of the first hostile file: the real record is full, the fake one after it says one entry.
+    assert_eq!(part_of(&with_fake_end_record(2000, 8, true)), None);
+    // The same without zip64: the fake record is passed over and the real directory is walked (no part is text).
+    assert_eq!(part_of(&with_fake_end_record(2000, 8, false)), Some(0));
+    // Long names are walked past, not read whole: 20 KB each.
+    assert_eq!(part_of(&with_fake_end_record(300, 20_000, false)), Some(0));
+}

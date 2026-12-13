@@ -51,8 +51,10 @@ engine reads. A search asks both and merges what comes back.
 
 The second Rust row moves to Swift as a whole when the setting `documentsEngine` is `swift` (Settings file; both engines plan
 again). A worker is the engine started as `extract <type>`: it is given the document as its open standard input (the indexer opened it without following a link and hashed it through a 64 KiB buffer, never holding it; a zip is read through `Read + Seek`, so a deck of 300 MB costs the worker a few MB), answers
-with the text on stdout, lives at most 30 s, at most 96 to 256 MB (what the indexing process leaves of its limit), and ends with
-its parent. A kill costs one file, `failed` with a short reason; never the batch.
+with the text on stdout, uses at most 30 s of processor time (5 minutes by the clock) and at most 256 MB (what the indexing process
+leaves of its limit; a file that needs more than is left waits), and ends with its parent. A kill costs one file, never the
+batch: `failed` with a short reason only for what the file itself makes a reader do (too much processor time, the whole
+memory cap, a crash), and pending, to be read later, for what the machine did.
 
 Separate processes are kept on purpose. A crash while reading a strange file can't take the app down, and when the
 process ends all of its memory, the model's included, goes back to the system.
