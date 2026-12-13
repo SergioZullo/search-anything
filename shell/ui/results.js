@@ -253,16 +253,6 @@ function kindIcon(kind) {
 /// dropped, so the next request asks again instead of leaving the thumbnail blank for the rest of the session.
 const RENDER_LIMIT = 256;
 const renders = new Map();
-/// The files whose pages the engine keeps no pictures of (the shell says so, searchers.rs: a PDF the Rust engine reads). The
-/// question is not asked again for them, and their results show the passage instead of a picture. Bounded as the renders are.
-const NO_PICTURE = "keeps no pictures";
-const noPicture = new Set();
-function pictureRefused(path, error) {
-  if (!String(error?.message ?? error).includes(NO_PICTURE)) return false;
-  noPicture.add(path);
-  if (noPicture.size > RENDER_LIMIT) noPicture.delete(noPicture.values().next().value);
-  return true;
-}
 function rendered(path, kind, loc, pixels) {
   const key = `${path}|${kind}|${loc}|${pixels}`;
   const cached = renders.get(key);
@@ -276,8 +266,7 @@ function rendered(path, kind, loc, pixels) {
   renders.set(key, render);
   if (renders.size > RENDER_LIMIT) renders.delete(renders.keys().next().value);
   // Drop only this render: the key may by now hold a newer one.
-  render.catch((error) => {
-    pictureRefused(path, error);
+  render.catch(() => {
     if (renders.get(key) === render) renders.delete(key);
   });
   return render;
@@ -287,7 +276,6 @@ function rendered(path, kind, loc, pixels) {
 function renderOf(hit) {
   if (hit.kind === "image" || hit.kind === "screenshot") return ["image", null];
   if (hit.kind === "video") return ["video", hit.loc ?? 0.5];
-  if (hit.kind === "pdf" && noPicture.has(hit.path)) return null;
   if (hit.kind === "pdf") return ["pdf", hit.segment === "page" || hit.segment === "page_image" ? hit.loc : 1];
   return null;
 }

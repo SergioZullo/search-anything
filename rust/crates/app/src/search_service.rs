@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,12 @@ pub struct Options {
 pub trait RequestSource {
     /// The next request line, waiting up to `wait`.
     fn next(&self, wait: Duration) -> std::result::Result<String, RecvTimeoutError>;
+
+    /// A flag that is set when a `quit` has been read, so that work that takes a while (a render)
+    /// can end at once. None for a source that has no such reading ahead.
+    fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 impl RequestSource for Receiver<String> {
@@ -88,6 +94,7 @@ pub struct QueuedRequests {
     /// Each line with the bytes it was counted for (0 for a marker or a line that was too long).
     lines: Receiver<(String, usize)>,
     bytes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
 }
 
 impl RequestSource for QueuedRequests {
@@ -96,6 +103,10 @@ impl RequestSource for QueuedRequests {
         // Taken off the account when it leaves the queue.
         self.bytes.fetch_sub(charged, Ordering::SeqCst);
         Ok(line)
+    }
+
+    fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.stop.clone())
     }
 }
 
@@ -120,6 +131,8 @@ pub struct SearchService<S: EncoderSource> {
     sink: Arc<dyn Sink>,
     clock: Box<dyn Fn() -> Instant + Send>,
     pictures: Pictures,
+    /// Set when a `quit` was read or the input ended: a render in progress is stopped by it.
+    stop: Arc<AtomicBool>,
 }
 
 fn is_inside(path: &str, folder: &str) -> bool {
@@ -158,6 +171,7 @@ impl<S: EncoderSource> SearchService<S> {
             types: Vec::new(),
             sink,
             clock: Box::new(Instant::now),
+            stop: Arc::new(AtomicBool::new(false)),
             pictures: Pictures::new(options.index.join("previews"), Config::this_program()),
             options,
         };
@@ -677,16 +691,15 @@ impl<S: EncoderSource> SearchService<S> {
         })
     }
 
-    /// A PDF page's picture. Only a file in the folders searched is read, when those are known.
+    /// A PDF page's picture. Only a file in the folders searched is read, and none before they are known (`pictures`).
     fn render(&mut self, request: &Value) -> Result<Value> {
-        if let (Some(path), Some(roots)) = (request["path"].as_str(), &self.roots)
-            && !is_searched(path, roots, &self.skipped)
-        {
-            return Err(Error::Usage(
-                "that file is not in the folders searched".into(),
-            ));
-        }
-        Ok(json!({"image": self.pictures.of(request)?}))
+        let stop = self.stop.clone();
+        let image = self
+            .pictures
+            .of(request, self.roots.as_deref(), &self.skipped, &|| {
+                stop.load(Ordering::SeqCst)
+            })?;
+        Ok(json!({"image": image}))
     }
 
     /// One request. `Ok(None)` is `quit`.
@@ -787,6 +800,9 @@ impl<S: EncoderSource> SearchService<S> {
 
     /// Answers requests until `quit`, the end of input, or the idle time. The exit code.
     pub fn serve(&mut self, requests: &impl RequestSource) -> i32 {
+        if let Some(flag) = requests.stop_flag() {
+            self.stop = flag;
+        }
         self.sink.emit(&event(
             "ready",
             json!({"index": self.options.index.display().to_string()}),
@@ -959,12 +975,20 @@ pub fn queue_requests<R: std::io::BufRead + Send + 'static>(
     let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE);
     let bytes = Arc::new(AtomicUsize::new(0));
     let counted = bytes.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
     std::thread::spawn(move || {
         let mut input = input;
         loop {
             let (line, charged) = match crate::lines::read_line(&mut input, crate::lines::MAX_LINE)
             {
                 Ok(crate::lines::Line::Text(line)) => {
+                    // Read ahead of the service, which may be busy with a render: it is told at once.
+                    if line.contains("quit")
+                        && serde_json::from_str::<Value>(&line).is_ok_and(|r| r["op"] == "quit")
+                    {
+                        stopping.store(true, Ordering::SeqCst);
+                    }
                     let size = line.len();
                     let waiting = counted.load(Ordering::SeqCst);
                     if waiting > 0 && waiting.saturating_add(size) > max_bytes {
@@ -983,7 +1007,11 @@ pub fn queue_requests<R: std::io::BufRead + Send + 'static>(
             }
         }
     });
-    QueuedRequests { lines: rx, bytes }
+    QueuedRequests {
+        lines: rx,
+        bytes,
+        stop,
+    }
 }
 
 /// The text a "code:" query asks for, when it is one (the shell sends `code` as a field; the one-shot search takes
@@ -998,6 +1026,28 @@ pub fn split_code(query: &str) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quit_is_seen_as_it_is_read_even_before_the_service_takes_it() {
+        let input = std::io::Cursor::new(
+            b"{\"op\":\"render\",\"id\":1}\n{\"op\":\"quit\",\"id\":2}\n".to_vec(),
+        );
+        let queue = queue_requests(input, 1 << 20);
+        let flag = queue.stop_flag().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_line_that_only_mentions_quit_is_not_a_quit() {
+        let input = std::io::Cursor::new(b"{\"op\":\"search\",\"q\":\"quit smoking\"}\n".to_vec());
+        let queue = queue_requests(input, 1 << 20);
+        assert!(queue.next(Duration::from_secs(5)).is_ok());
+        assert!(!queue.stop_flag().unwrap().load(Ordering::SeqCst));
+    }
 
     #[test]
     fn the_id_is_read_from_the_start_of_a_request_that_was_cut_off() {

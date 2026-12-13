@@ -338,7 +338,15 @@ fn one_render_runs_at_a_time() {
 
 // ----- the search service's render op ------------------------------------------------------------------------------
 
+/// A service told to search the bench's folder, as the shell tells it before anything is asked.
 fn service(bench: &Bench) -> SearchService<FakeSource> {
+    let mut s = unrooted(bench);
+    s.handle(&json!({"op": "folders", "roots": [bench.root.path()]}))
+        .unwrap();
+    s
+}
+
+fn unrooted(bench: &Bench) -> SearchService<FakeSource> {
     let options = Options {
         index: bench.index.clone(),
         encoder_idle: Duration::from_secs(60),
@@ -420,4 +428,125 @@ fn a_file_outside_the_folders_searched_is_not_rendered() {
         &json!({"op": "render", "path": path, "kind": "pdf", "loc": 1}),
     );
     assert!(said.contains("not in the folders searched"), "{said}");
+}
+
+fn say(s: &mut SearchService<FakeSource>, path: &Path) -> String {
+    s_error(
+        s,
+        &json!({"op": "render", "path": path, "kind": "pdf", "loc": 1}),
+    )
+}
+
+#[test]
+fn before_the_folders_are_known_nothing_is_rendered() {
+    let Some(_) = pdfium() else { return };
+    let bench = Bench::new();
+    let (path, _) = open(bench.root.path(), "log.pdf", &pdf(1, None));
+    let mut s = unrooted(&bench);
+    assert!(say(&mut s, &path).contains("not known yet"));
+}
+
+#[test]
+fn a_path_that_climbs_out_of_the_folder_with_dots_is_not_rendered() {
+    let Some(_) = pdfium() else { return };
+    let bench = Bench::new();
+    let inside = bench.root.path().join("docs");
+    std::fs::create_dir_all(&inside).unwrap();
+    open(bench.root.path(), "outside.pdf", &pdf(1, None));
+    let mut s = unrooted(&bench);
+    s.handle(&json!({"op": "folders", "roots": [inside]}))
+        .unwrap();
+    let sneaky = inside.join("..").join("outside.pdf");
+    assert!(say(&mut s, &sneaky).contains("not in the folders searched"));
+}
+
+#[test]
+fn a_link_inside_the_folder_that_points_outside_is_not_rendered() {
+    let Some(_) = pdfium() else { return };
+    let bench = Bench::new();
+    let inside = bench.root.path().join("docs");
+    std::fs::create_dir_all(&inside).unwrap();
+    let (target, _) = open(bench.root.path(), "outside.pdf", &pdf(1, None));
+    std::os::unix::fs::symlink(&target, inside.join("link.pdf")).unwrap();
+    let mut s = unrooted(&bench);
+    s.handle(&json!({"op": "folders", "roots": [inside.clone()]}))
+        .unwrap();
+    assert!(say(&mut s, &inside.join("link.pdf")).contains("not in the folders searched"));
+}
+
+#[test]
+fn a_sibling_folder_that_shares_a_name_prefix_is_not_inside() {
+    let Some(_) = pdfium() else { return };
+    let bench = Bench::new();
+    let docs = bench.root.path().join("Docs");
+    let other = bench.root.path().join("Docs2");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let (path, _) = open(&other, "log.pdf", &pdf(1, None));
+    let mut s = unrooted(&bench);
+    s.handle(&json!({"op": "folders", "roots": [docs]}))
+        .unwrap();
+    assert!(say(&mut s, &path).contains("not in the folders searched"));
+}
+
+#[test]
+fn a_link_inside_the_folder_that_points_inside_it_is_rendered() {
+    let Some(_) = pdfium() else { return };
+    let bench = Bench::new();
+    let (target, _) = open(bench.root.path(), "log.pdf", &pdf(1, None));
+    std::os::unix::fs::symlink(&target, bench.root.path().join("link.pdf")).unwrap();
+    let mut s = service(&bench);
+    let reply = s.handle(&json!({"op": "render", "path": bench.root.path().join("link.pdf"), "kind": "pdf", "loc": 1, "pixels": 64})).unwrap().unwrap();
+    assert!(reply["image"].as_str().is_some());
+}
+
+#[test]
+fn a_named_pipe_called_pdf_is_an_error_at_once_and_does_not_hold_the_service() {
+    let bench = Bench::new();
+    let fifo = bench.root.path().join("x.pdf");
+    let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that lives through the call; mkfifo keeps no pointer to it.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut s = service(&bench);
+    let started = Instant::now();
+    let said = say(&mut s, &fifo);
+    assert!(said.contains("not a regular file"), "{said}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_quit_read_while_a_render_runs_ends_the_render_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, file) = open(dir.path(), "log.pdf", &pdf(1, None));
+    let config = Config {
+        pdf_reader: script(dir.path(), "exec sleep 60"),
+        ..config()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    let said = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        docworker::run_render(
+            &config,
+            file,
+            dir.path(),
+            1,
+            1024,
+            docworker::RENDER_MEMORY_CAP,
+            &|| stop.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    assert!(said.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }

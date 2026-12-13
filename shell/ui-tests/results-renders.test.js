@@ -73,17 +73,6 @@ test("a hit on a render that is still in progress does not start a second one", 
   assert.equal(env.calls.length, 1);
 });
 
-test("a PDF the engine keeps no pictures of is not asked for again, and its results have no picture to wait for", async () => {
-  const env = load(() => Promise.reject("the Rust engine keeps no pictures of pages"));
-  const hit = { kind: "pdf", segment: "page", loc: 3, path: "/p/a.pdf" };
-  assert.equal(JSON.stringify(env.renderOf(hit)), JSON.stringify(["pdf", 3]));
-  await assert.rejects(env.rendered("/p/a.pdf", "pdf", 3, 300));
-  await new Promise((done) => setImmediate(done));
-  assert.equal(env.renderOf(hit), null, "from now on the passage is shown");
-  assert.equal(env.renderOf({ ...hit, path: "/p/other.pdf" })[0], "pdf", "another file is still asked");
-  assert.equal(env.calls.length, 1);
-});
-
 test("any other failed render leaves the file's picture to be asked for again", async () => {
   const env = load(() => Promise.reject(new Error("helper busy")));
   const hit = { kind: "pdf", segment: "page", loc: 3, path: "/p/a.pdf" };

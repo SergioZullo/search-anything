@@ -64,7 +64,17 @@ impl Pictures {
 
     /// The path of the picture of page `request["loc"]` (from 1, the first if there is none) of `request["path"]`, at
     /// `request["pixels"]` (32 to 2048, 1024 if there is none), made now if it is not kept. `Err` says why there is none.
-    pub fn of(&mut self, request: &serde_json::Value) -> Result<String> {
+    ///
+    /// Only a file inside `roots` (and not inside `skipped`) is read, and `roots` must be known: `None` refuses, as a service
+    /// that has not been told its folders yet has nothing it may read. The path is resolved first (`..` and links), the roots
+    /// likewise, and compared by components, so `/a/Docs2` is not in `/a/Docs`. `cancel` is asked while the reader runs.
+    pub fn of(
+        &mut self,
+        request: &serde_json::Value,
+        roots: Option<&[String]>,
+        skipped: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String> {
         let words = |text: &str| Error::Usage(text.to_owned());
         if request["kind"].as_str() != Some("pdf") {
             return Err(words("this engine makes pictures of PDF pages only"));
@@ -81,11 +91,11 @@ impl Pictures {
             .as_u64()
             .map_or(DEFAULT_PIXELS, |n| u32::try_from(n).unwrap_or(u32::MAX))
             .clamp(docworker::RENDER_PIXELS_MIN, docworker::RENDER_PIXELS_MAX);
-        let file = std::fs::File::open(path).map_err(|e| Error::io("the PDF", e))?;
+        let roots = roots.ok_or_else(|| words("the folders searched are not known yet"))?;
+        let (canonical, file) = open_inside(path, roots, skipped)?;
+        let path = canonical.to_string_lossy().into_owned();
+        let path = path.as_str();
         let meta = file.metadata().map_err(|e| Error::io("the PDF", e))?;
-        if !meta.is_file() {
-            return Err(words("unreadable: not a regular file"));
-        }
         if meta.len() > docworker::MAX_PDF_FILE_BYTES {
             return Err(words("unreadable: the file is too large"));
         }
@@ -118,7 +128,7 @@ impl Pictures {
             page,
             pixels,
             docworker::RENDER_MEMORY_CAP,
-            &|| false,
+            cancel,
         )
         .map_err(Error::Usage)?;
         let made = self.write(&jpeg)?;
@@ -168,6 +178,49 @@ impl Pictures {
 }
 
 /// Removes the pictures an earlier run left (only the files this module names).
+/// The file at `path`, opened for reading and checked to be one of the person's folders' own: the path is resolved
+/// (`..`, links), must lie inside one of `roots` and none of `skipped` by path components, and is opened as that resolved
+/// path without following a link, without waiting for a writer (a named pipe would otherwise hold the service) and
+/// read-only. What was opened must be a regular file and the very file the resolved path names (device and inode).
+fn open_inside(
+    path: &str,
+    roots: &[String],
+    skipped: &[String],
+) -> Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let outside = || Error::Usage("that file is not in the folders searched".into());
+    let canonical = std::fs::canonicalize(path).map_err(|e| Error::io("the PDF", e))?;
+    let resolved = |list: &[String]| -> Vec<PathBuf> {
+        list.iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect()
+    };
+    let skipped = resolved(skipped);
+    let inside = resolved(roots).iter().any(|root| {
+        canonical.starts_with(root)
+            && !skipped
+                .iter()
+                .any(|skip| skip.starts_with(root) && canonical.starts_with(skip))
+    });
+    if !inside {
+        return Err(outside());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&canonical)
+        .map_err(|e| Error::io("the PDF", e))?;
+    let opened = file.metadata().map_err(|e| Error::io("the PDF", e))?;
+    if !opened.is_file() {
+        return Err(Error::Usage("unreadable: not a regular file".into()));
+    }
+    let named = std::fs::symlink_metadata(&canonical).map_err(|e| Error::io("the PDF", e))?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(outside());
+    }
+    Ok((canonical, file))
+}
+
 fn sweep(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
@@ -193,7 +246,12 @@ mod tests {
     fn a_kind_other_than_pdf_is_refused() {
         let folder = tempfile::tempdir().unwrap();
         let said = pictures(folder.path())
-            .of(&serde_json::json!({"kind": "video", "path": "/x.mp4"}))
+            .of(
+                &serde_json::json!({"kind": "video", "path": "/x.mp4"}),
+                None,
+                &[],
+                &|| false,
+            )
             .unwrap_err()
             .to_string();
         assert!(said.contains("PDF pages only"), "{said}");
