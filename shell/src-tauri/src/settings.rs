@@ -41,6 +41,9 @@ pub struct Settings {
     pub delete_code_index: bool,
     /// Where the window was left, for the next time it opens.
     pub window: Option<WindowPlace>,
+    /// How wide the preview beside the results was left (logical pixels); None: the window's own default. Kept apart from
+    /// the place so that choosing it never invents a window place.
+    pub preview_width: Option<f64>,
     /// A click on the tray icon (Windows): "panel" shows the search panel, anything else opens the window.
     pub tray_click: String,
     /// The daily check for updates was turned off (Settings → General; it's on by default).
@@ -144,20 +147,18 @@ pub struct WindowPlace {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub maximized: bool,
-    /// How wide the preview beside the results was left (logical pixels); None: the window's own default.
-    pub preview_width: Option<f64>,
 }
 
 /// The least and most a kept preview width may be (the page fits it to the window; this keeps a damaged value out).
 pub const PREVIEW_WIDTH: std::ops::RangeInclusive<f64> = 200.0..=4000.0;
 
 impl Settings {
-    /// Keeps the preview's width (None: back to the default) without touching where the window was.
+    /// Keeps the preview's width (None: back to the default).
     pub fn set_preview_width(&mut self, width: Option<f64>) -> Result<(), String> {
         if let Some(width) = width.filter(|width| !PREVIEW_WIDTH.contains(width)) {
             return Err(format!("a preview width of {width} is out of range"));
         }
-        self.window.get_or_insert_with(WindowPlace::default).preview_width = width;
+        self.preview_width = width;
         Ok(())
     }
 }
@@ -316,9 +317,9 @@ mod tests {
         let mut settings = Settings::load(&temp_file("width", BEFORE));
         settings.set_preview_width(Some(512.0)).unwrap();
         let window = settings.window.as_ref().unwrap();
-        assert_eq!((window.preview_width, window.width, window.x), (Some(512.0), 900.0, Some(10)));
+        assert_eq!((settings.preview_width, window.width, window.x), (Some(512.0), 900.0, Some(10)));
         settings.set_preview_width(None).unwrap();
-        assert_eq!(settings.window.as_ref().unwrap().preview_width, None);
+        assert_eq!(settings.preview_width, None);
     }
 
     #[test]
@@ -327,13 +328,32 @@ mod tests {
         assert!(settings.set_preview_width(Some(f64::NAN)).is_err());
         assert!(settings.set_preview_width(Some(50.0)).is_err());
         assert!(settings.set_preview_width(Some(1.0e9)).is_err());
-        assert!(settings.window.is_none());
+        assert_eq!(settings.preview_width, None);
     }
 
     #[test]
-    fn a_window_place_from_before_the_preview_width_loads_without_one() {
+    fn keeping_a_preview_width_with_no_window_place_does_not_invent_one() {
+        let mut settings = Settings::default();
+        settings.set_preview_width(Some(480.0)).unwrap();
+        assert!(settings.window.is_none(), "a 0 x 0 place would be read back as a window left that small");
+        assert_eq!(settings.preview_width, Some(480.0));
+    }
+
+    #[test]
+    fn a_settings_file_from_before_the_preview_width_loads_without_one() {
         let settings = Settings::load(&temp_file("nowidth", BEFORE));
-        assert_eq!(settings.window.unwrap().preview_width, None);
+        assert_eq!(settings.preview_width, None);
+        assert_eq!(settings.window.map(|window| window.width), Some(900.0));
+    }
+
+    #[test]
+    fn a_kept_preview_width_survives_a_save_and_a_load() {
+        let path = std::env::temp_dir().join(format!("search-anything-settings-{}-roundtrip.json", std::process::id()));
+        let mut settings = Settings::default();
+        settings.set_preview_width(Some(512.0)).unwrap();
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).preview_width, Some(512.0));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

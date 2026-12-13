@@ -1045,7 +1045,7 @@ fn window_info(shell: State<'_, Arc<Shell>>) -> Value {
         "state": shell.snapshot(),
         "search": search.map(|(query, kind)| json!({"query": query, "kind": kind})),
         "hasCode": !shell.code_folders().is_empty(),
-        "previewWidth": shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).window.as_ref().and_then(|place| place.preview_width),
+        "previewWidth": shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preview_width,
         "debugQuery": shell.options.debug_window,
         "debugSettings": shell.options.debug_settings,
         "debugCopy": shell.options.debug_copy,

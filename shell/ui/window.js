@@ -966,12 +966,35 @@ function layoutSplit(width = widthFor(keptPreviewWidth, splitTotal())) {
   $splitter.setAttribute("aria-valuetext", `Preview ${width} pixels wide`);
 }
 
+/// What the person chose goes to the settings in order: each save takes a number, and one that a newer one (a reset
+/// above all) has overtaken before its turn is not sent, so a late save can never undo a reset.
+let saveToken = 0;
+let saving = Promise.resolve();
+function savePreviewWidth(width) {
+  const token = (saveToken += 1);
+  saving = saving
+    .then(() => (token === saveToken ? invoke("set_preview_width", { width }) : null))
+    .catch(() => {});   // not worth an error: the next move writes it again
+}
+
 let keepTimer = null;
-/// What the person chose goes to the settings, a moment after the last move (a drag is many).
+let pendingWidth = null;   // a width chosen by the keys (or mid-drag) and not yet sent
+/// A step of the keys or of a drag: kept here at once, sent a moment after the last one.
 function keepPreviewWidth(width) {
   keptPreviewWidth = width;
+  pendingWidth = width;
   clearTimeout(keepTimer);
-  keepTimer = setTimeout(() => invoke("set_preview_width", { width }).catch(() => {}), 250);
+  keepTimer = setTimeout(flushPreviewWidth, 250);
+}
+
+/// Sends what is waiting now: the end of a drag, and the page going away.
+function flushPreviewWidth() {
+  clearTimeout(keepTimer);
+  keepTimer = null;
+  if (pendingWidth == null) return;
+  const width = pendingWidth;
+  pendingWidth = null;
+  savePreviewWidth(width);
 }
 
 $splitter.onpointerdown = (event) => {
@@ -991,6 +1014,7 @@ $splitter.onpointerdown = (event) => {
     $splitter.onpointermove = null;
     $splitter.classList.remove("dragging");
     document.body.classList.remove("resizing");
+    flushPreviewWidth();   // a drag's last width is kept now, not after a pause
   };
   $splitter.onpointerup = end;
   $splitter.onpointercancel = end;
@@ -998,21 +1022,27 @@ $splitter.onpointerdown = (event) => {
 $splitter.ondblclick = () => resetPreviewWidth();
 $splitter.onkeydown = (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
+  // Space, ↑ and ↓ would reach the window's own keys (the big preview, the selection): the divider has them while it has focus.
   const change = widthFromKey(shownPreviewWidth, event.key, event.shiftKey, splitTotal());
-  if (!change) return;
+  if (!change && !SWALLOWED.has(event.key)) return;
   event.preventDefault();
   event.stopPropagation();   // the arrows and ↩ are the results' while the field has focus, the divider's now
+  if (!change) return;
   if (change.reset) return resetPreviewWidth();
   layoutSplit(change.width);
   keepPreviewWidth(change.width);
 };
+const SWALLOWED = new Set([" ", "ArrowUp", "ArrowDown"]);
 
 function resetPreviewWidth() {
   keptPreviewWidth = null;
   clearTimeout(keepTimer);
-  invoke("set_preview_width", { width: null }).catch(() => {});
+  keepTimer = null;
+  pendingWidth = null;   // a step still waiting is not sent after the reset
+  savePreviewWidth(null);
   layoutSplit();
 }
+window.addEventListener("pagehide", flushPreviewWidth);
 window.addEventListener("resize", () => layoutSplit());
 
 // MARK: The status bar
