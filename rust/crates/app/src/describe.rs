@@ -379,7 +379,15 @@ const TERMINATORS: [char; 8] = [
 /// [`store::MAX_DESCRIPTION_CHARS`] characters, and when the answer did not end by itself (the tokens ran out) cut after
 /// its last full sentence if it has one. `None` when nothing with words is left.
 pub fn clean(answer: &str, complete: bool) -> Option<String> {
-    let flat = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A control character that is not a space or a line break (a NUL, an escape) is dropped: it is no part of a sentence,
+    // and one in a batch must never be the reason the others are not stored.
+    let flat = answer
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut text = flat
         .trim_matches(|c: char| {
             c.is_whitespace() || matches!(c, '"' | '\'' | '*' | '#' | '-' | '\u{201C}' | '\u{201D}')
@@ -417,6 +425,12 @@ pub struct Describe {
     said_failed: bool,
     /// The model is taken to be broken: the level rests until the process is started again.
     broken: bool,
+    /// Where the walk through the documents has got to in this run: the id of the last content looked at. A pass goes on
+    /// from it, so that a content given up on in this run is not met again in it (a first give-up is tried once more at the
+    /// next start), and so that every pass does not begin by reading past all that is done. Back to 0 when the
+    /// descriptions are taken away. A content that turns up later with a smaller id than this (a copy of known bytes
+    /// whose file arrives after) waits for the next start.
+    after: i64,
     /// Descriptions this process wrote.
     pub described: u64,
     /// Marks this process stored.
@@ -434,6 +448,7 @@ impl Describe {
             said_unavailable: None,
             said_failed: false,
             broken: false,
+            after: 0,
             described: 0,
             marked: 0,
             wrote: false,
@@ -454,7 +469,8 @@ impl Describe {
 /// What one document came to.
 enum One {
     Text(String),
-    Nothing,
+    /// The model answered, and there was nothing to keep of what it said (empty, or only quotes and marks).
+    Empty,
     Cancelled,
     /// The model failed on it.
     Failed(String),
@@ -489,6 +505,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 dropped += n;
             }
             self.writer.set_meta(store::DESCRIPTION_META, "")?;
+            d.after = 0;
             self.sink.emit(&event(
                 "describe_off",
                 json!({"dropped": dropped, "again": d.enabled}),
@@ -527,20 +544,27 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         let mut calls_ms: Vec<u64> = Vec::new();
         let mut generator: Option<Box<dyn Describer>> = None;
         let mut end = RunEnd::Done;
-        let mut after = 0i64;
+        // A hard error (the index, not the model) ends the pass after what was written is stored.
+        let mut hard: Option<Error> = None;
+        let (described_before, marked_before) = (d.described, d.marked);
         'pages: loop {
-            let page =
-                match self.governed(|me| Ok(me.writer.to_describe(after, PAGE, READ_CHARS)?))? {
-                    Ok(page) => page,
-                    Err(e) => {
-                        end = e;
-                        break;
-                    }
-                };
-            let Some(last) = page.last().map(|c| c.content) else {
-                break;
+            let after = d.after;
+            let page = match self
+                .governed(|me| Ok(me.writer.to_describe(after, PAGE, READ_CHARS, true)?))
+            {
+                Ok(Ok(page)) => page,
+                Ok(Err(e)) => {
+                    end = e;
+                    break;
+                }
+                Err(e) => {
+                    hard = Some(e);
+                    break;
+                }
             };
-            after = last;
+            if page.is_empty() {
+                break;
+            }
             for candidate in page {
                 if cancelled() {
                     end = self.pass_end_for_flags();
@@ -564,6 +588,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                         content,
                         outcome: DescriptionOutcome::Nothing,
                     });
+                    d.after = content;
                     continue;
                 }
                 let title = title.unwrap_or_default();
@@ -574,28 +599,35 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     let took = me.host.now().saturating_sub(began);
                     calls_ms.push(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
                     Ok(one)
-                })? {
-                    Ok(one) => one,
-                    Err(e) => {
+                }) {
+                    Ok(Ok(one)) => one,
+                    Ok(Err(e)) => {
                         end = e;
+                        break 'pages;
+                    }
+                    Err(e) => {
+                        hard = Some(e);
                         break 'pages;
                     }
                 };
                 model_calls += 1;
-                self.governor.file_finished();
                 match one {
                     One::Text(text) => {
+                        d.after = content;
                         errors_in_a_row = 0;
                         batch.push(NewDescription {
                             content,
                             outcome: DescriptionOutcome::Text(text),
                         });
                     }
-                    One::Nothing => {
+                    One::Empty => {
+                        // The model answered with nothing a person could read: that is its failure, not a document with
+                        // nothing in it. A first give-up, tried once more at the next start.
+                        d.after = content;
                         errors_in_a_row = 0;
                         batch.push(NewDescription {
                             content,
-                            outcome: DescriptionOutcome::Nothing,
+                            outcome: DescriptionOutcome::GaveUp,
                         });
                     }
                     One::Cancelled => {
@@ -610,6 +642,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     }
                     One::Failed(why) => {
                         self.say_failed(d, &why);
+                        d.after = content;
                         suspects.push(content);
                         errors_in_a_row += 1;
                         if errors_in_a_row >= MODEL_ERRORS_IN_A_ROW {
@@ -632,8 +665,17 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
         // The model goes before anything is committed that makes a vector owed: the loop pays it with the encoder.
         drop(generator);
-        self.commit_descriptions(d, &mut batch, &version)?;
-        self.say_describe(d, began, &calls_ms);
+        let committed = self.commit_descriptions(d, &mut batch, &version);
+        if let Some(e) = hard {
+            // What was written before the error is stored (or its own error is the one that is told).
+            committed?;
+            return Err(e);
+        }
+        committed?;
+        // Nothing to say of a pass that did nothing: it would only cost the counts it reads.
+        if !calls_ms.is_empty() || (d.described, d.marked) != (described_before, marked_before) {
+            self.say_describe(d, began, &calls_ms);
+        }
         Ok(end)
     }
 
@@ -672,6 +714,11 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             d.described += report.written as u64;
             d.marked += report.marked as u64;
             d.wrote |= report.written + report.marked > 0;
+            // The governor counts what was finished to tell a restart that makes progress from one that doesn't: a
+            // description is progress once it is stored, not when the model has said it.
+            for _ in 0..report.written {
+                self.governor.file_finished();
+            }
         }
         Ok(())
     }
@@ -730,8 +777,7 @@ fn describe_one(
     match g.describe(SYSTEM, &user_text(title, &head), cancelled) {
         Ok(Some(written)) => match clean(&written.text, written.complete) {
             Some(text) => One::Text(text),
-            // A model that wrote nothing leaves the document without; it is not a failure of the document.
-            None => One::Nothing,
+            None => One::Empty,
         },
         Ok(None) => One::Cancelled,
         Err(e) => One::Failed(e.to_string()),
@@ -766,6 +812,15 @@ fn settle_suspects(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: a failure is the report
     use super::*;
+
+    #[test]
+    fn the_answer_has_no_control_characters_but_spaces_and_line_breaks() {
+        assert_eq!(
+            clean("A \u{0}log\u{7} of\u{1b} boats.\nSecond\tline.", true).as_deref(),
+            Some("A log of boats. Second line.")
+        );
+        assert_eq!(clean("\u{0}\u{0}", true), None);
+    }
 
     #[test]
     fn the_language_is_named_for_scripts_that_tell_it() {

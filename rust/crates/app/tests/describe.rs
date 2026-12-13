@@ -47,6 +47,12 @@ struct FakeDescribeSource {
     probe_fails: bool,
     /// After this many calls the person stops the program (the description being written is cut short).
     stop_after: Option<(usize, Arc<Shared>)>,
+    /// After this many calls a file changes: a sync is wanted, and the pass must give way.
+    sync_after: Option<(
+        usize,
+        Arc<Shared>,
+        std::sync::mpsc::SyncSender<app::service::Command>,
+    )>,
     /// `(part of the title, what it is said to be about)`; a title that matches none is "About <title>."
     answers: Vec<(String, String)>,
     /// A model that writes nothing.
@@ -58,6 +64,11 @@ struct FakeDescriber {
     fail_on: Option<String>,
     probe_fails: bool,
     stop_after: Option<(usize, Arc<Shared>)>,
+    sync_after: Option<(
+        usize,
+        Arc<Shared>,
+        std::sync::mpsc::SyncSender<app::service::Command>,
+    )>,
     answers: Vec<(String, String)>,
     silent: bool,
 }
@@ -72,6 +83,7 @@ impl FakeDescribeSource {
                 fail_on: None,
                 probe_fails: false,
                 stop_after: None,
+                sync_after: None,
                 answers: Vec::new(),
                 silent: false,
             },
@@ -96,6 +108,7 @@ impl DescribeSource for FakeDescribeSource {
             fail_on: self.fail_on.clone(),
             probe_fails: self.probe_fails,
             stop_after: self.stop_after.clone(),
+            sync_after: self.sync_after.clone(),
             answers: self.answers.clone(),
             silent: self.silent,
         }))
@@ -134,6 +147,13 @@ impl Describer for FakeDescriber {
             && calls > *n
         {
             shared.stop.stop();
+        }
+        if let Some((n, shared, tx)) = &self.sync_after
+            && calls == *n + 1
+        {
+            // As the reader of the program's input does it: the flag at once, and the command for the loop to take.
+            shared.sync.store(true, Ordering::SeqCst);
+            tx.send(app::service::Command::Sync).unwrap();
         }
         if cancelled() {
             return Ok(None);
@@ -542,8 +562,15 @@ fn a_document_the_model_fails_on_is_given_up_and_the_rest_go_on() {
     );
     assert!(!sink.named("error").is_empty(), "said once");
     drop(service);
-    // Not tried again.
-    let (source, lm) = FakeDescribeSource::new();
+    // Tried once more at the next start (it fails again: the text itself is what the model chokes on), and then not again.
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.fail_on = Some("BADMARK".into());
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1);
+    drop(service);
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.fail_on = Some("BADMARK".into());
     let (mut service, ..) = open(&env, true, Some(source));
     service.serve().unwrap();
     assert_eq!(lm.calls.load(Ordering::SeqCst), 0);
@@ -578,22 +605,123 @@ fn a_broken_model_ends_the_pass_and_blames_no_document() {
 }
 
 #[test]
-fn a_model_that_writes_nothing_leaves_the_document_marked_and_not_blamed() {
+fn a_model_that_writes_nothing_gives_the_document_up_for_now_and_once_more_at_the_next_start() {
     let env = Env::new();
     env.write("doc.txt", &prose("topic"));
+    let marks = |env: &Env, last: i64| {
+        env.stretches()
+            .iter()
+            .filter(|s| s.2 == 0 && s.3 == last)
+            .count()
+    };
     let (mut source, lm) = FakeDescribeSource::new();
     source.silent = true;
     let (mut service, ..) = open(&env, true, Some(source));
     service.serve().unwrap();
+    drop(service);
     assert!(env.descriptions().is_empty());
+    assert_eq!(marks(&env, 2), 1, "a first give-up, not a final one");
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1, "not again in this run");
     assert_eq!(
-        env.stretches()
-            .iter()
-            .filter(|s| s.2 == 0 && s.3 == 1)
-            .count(),
-        1
+        lm.probes.load(Ordering::SeqCst),
+        0,
+        "an empty answer is not a failure to be probed"
     );
-    assert_eq!(lm.probes.load(Ordering::SeqCst), 0);
+    // The next start tries once more; the model is silent again, and now it is final.
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.silent = true;
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1);
+    assert_eq!((marks(&env, 2), marks(&env, 3)), (0, 1));
+    // And the one after that does not ask the model at all.
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 0);
+    assert!(env.descriptions().is_empty());
+}
+
+#[test]
+fn a_document_given_up_on_that_works_at_the_next_start_is_described_then() {
+    let env = Env::new();
+    env.write("good.txt", &prose("good one"));
+    env.write("flaky.txt", &prose("the BADMARK text"));
+    let (mut source, _) = FakeDescribeSource::new();
+    source.fail_on = Some("BADMARK".into());
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    assert_eq!(env.descriptions().len(), 1);
+    // The model was only having a bad moment: the next start describes it and the mark is gone.
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1, "only the one given up");
+    let descriptions = env.descriptions();
+    assert_eq!(descriptions.len(), 2, "{descriptions:?}");
+    assert!(descriptions.iter().all(|d| d.2), "with its vector");
+    assert!(
+        env.stretches().iter().all(|s| !(s.2 == 0 && s.3 >= 2)),
+        "no give-up mark is left"
+    );
+}
+
+#[test]
+fn a_document_given_up_on_is_not_met_again_in_the_run_that_gave_up_on_it_across_passes() {
+    let env = Env::new();
+    let n = describe::DOCS_PER_PASS + 5;
+    env.write("doc000.txt", &prose("the BADMARK text"));
+    for i in 1..n {
+        env.write(&format!("doc{i:03}.txt"), &prose(&format!("topic{i}")));
+    }
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.fail_on = Some("BADMARK".into());
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(env.descriptions().len(), n - 1);
+    assert_eq!(
+        lm.users
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("BADMARK"))
+            .count(),
+        1,
+        "asked once in the run, though the walk went over two passes"
+    );
+}
+
+#[test]
+fn a_sync_in_the_middle_of_a_pass_lets_the_model_go_before_the_encoder_opens() {
+    let env = Env::new();
+    for n in 0..6 {
+        env.write(&format!("doc{n}.txt"), &prose(&format!("topic{n}")));
+    }
+    let (mut source, lm) = FakeDescribeSource::new();
+    let (mut service, _sink, shared, tx, encoders) = open(&env, true, None);
+    source.sync_after = Some((2, shared, tx.clone()));
+    *source.log.encoders.lock().unwrap() = Some(encoders.clone());
+    service.set_describe_source(Box::new(source));
+    service.serve().unwrap();
+    assert!(
+        lm.opened.load(Ordering::SeqCst) >= 2,
+        "the pass was cut short and came back"
+    );
+    assert_eq!(
+        lm.overlapped.load(Ordering::SeqCst),
+        0,
+        "the model never opened with an encoder alive"
+    );
+    assert_eq!(
+        encoders.overlapped.load(Ordering::SeqCst),
+        0,
+        "the encoder never opened with the model alive"
+    );
+    assert_eq!(lm.live.load(Ordering::SeqCst), 0);
+    assert_eq!(env.descriptions().len(), 6, "all are described in the end");
+    assert!(env.descriptions().iter().all(|d| d.2));
 }
 
 #[test]
@@ -690,4 +818,122 @@ fn the_pass_is_bounded_and_the_rest_waits_for_the_next_pass_of_the_same_run() {
     );
     assert_eq!(lm.overlapped.load(Ordering::SeqCst), 0);
     assert!(sink.named("describe").len() >= 2);
+}
+
+/// An encoder that refuses any text with the word ZEROVEC in it (a vector of zeros, say), and is the fake one otherwise.
+struct RefusingSource(FakeSource);
+struct RefusingEncoder(FakeEncoder);
+
+impl app::encoder::EncoderSource for RefusingSource {
+    type Enc = RefusingEncoder;
+    fn available(&self) -> bool {
+        self.0.available()
+    }
+    fn open(&mut self) -> app::error::Result<RefusingEncoder> {
+        Ok(RefusingEncoder(self.0.open()?))
+    }
+}
+
+impl app::encoder::Encoder for RefusingEncoder {
+    fn tokenize(&self, text: &str) -> Result<Vec<i32>, app::encoder::EncodeFailure> {
+        self.0.tokenize(text)
+    }
+    fn embed(
+        &mut self,
+        texts: &[&str],
+    ) -> Result<app::encoder::Embedded, app::encoder::EncodeFailure> {
+        if let Some(at) = texts.iter().position(|t| t.contains("ZEROVEC")) {
+            return Err(app::encoder::EncodeFailure {
+                text: Some(at),
+                message: "a vector of zeros".into(),
+            });
+        }
+        self.0.embed(texts)
+    }
+    fn embed_tokens(
+        &mut self,
+        batch: &[app::encoder::Prepared<'_>],
+    ) -> Result<app::encoder::Embedded, app::encoder::EncodeFailure> {
+        let texts: Vec<&str> = batch.iter().map(|p| p.text).collect();
+        self.embed(&texts)
+    }
+    fn set_threads(&mut self, threads: u32) -> app::error::Result<()> {
+        self.0.set_threads(threads)
+    }
+    fn max_texts(&self) -> usize {
+        self.0.max_texts()
+    }
+}
+
+#[test]
+fn an_encoder_that_refuses_a_description_loses_the_description_and_keeps_the_document() {
+    let env = Env::new();
+    let sailing = env.write("Sailing log.txt", &prose("sailing log"));
+    env.write("Other.txt", &prose("other"));
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.answers = vec![(
+        "Sailing log".into(),
+        "ZEROVEC lighthouses along the coast.".into(),
+    )];
+    let sink = Arc::new(Recorder::default());
+    let (_tx, rx) = std::sync::mpsc::sync_channel(16);
+    let sink_dyn: Arc<dyn Sink> = sink.clone();
+    let mut service = Service::open(
+        env.options(true),
+        RefusingSource(FakeSource::new()),
+        FakeHost::new(),
+        sink_dyn,
+        rx,
+        Arc::new(Shared::default()),
+    )
+    .unwrap();
+    service.set_describe_source(Box::new(source));
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    assert_eq!(lm.opened.load(Ordering::SeqCst), 1);
+    let stretches = env.stretches();
+    // The refused description became a first give-up mark; the other document has its description and its vector.
+    let sailing_rows: Vec<_> = stretches.iter().filter(|s| s.0 == "Sailing log").collect();
+    assert_eq!(
+        sailing_rows.len(),
+        2,
+        "its piece and the mark: {sailing_rows:?}"
+    );
+    assert!(
+        sailing_rows
+            .iter()
+            .any(|s| s.2 == 0 && s.3 == 2 && s.5.is_empty()),
+        "{sailing_rows:?}"
+    );
+    assert!(
+        sailing_rows.iter().any(|s| s.2 > 0 && s.4),
+        "the document's own piece keeps its vector: {sailing_rows:?}"
+    );
+    assert_eq!(env.descriptions().len(), 1, "the other document's");
+    // The document is still there, as a file that is indexed and not one that failed, and searches find it.
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher
+        .search(&Query::new("sailing log written", false))
+        .unwrap();
+    assert!(
+        found
+            .hits
+            .iter()
+            .any(|h| h.path == sailing.to_string_lossy()),
+        "{found:?}"
+    );
+    assert!(
+        searcher
+            .search(&Query::new("lighthouses", false))
+            .unwrap()
+            .hits
+            .is_empty(),
+        "the refused words are gone"
+    );
+    assert!(
+        sink.all()
+            .iter()
+            .all(|e| e["state"].as_str() != Some("failed")),
+        "no file failed"
+    );
 }

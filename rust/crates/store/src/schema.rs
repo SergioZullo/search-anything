@@ -48,6 +48,17 @@ pub fn ensure_owed(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// An index over the description stretches' `last_line` (`first_line = 0`, see `types.rs`), so that counting them and
+/// deleting them do not read every stretch of the index. Added when a writer opens an index that has none, as the table of
+/// what is owed is (`ensure_owed`): an index and not a column, so there is no version step, and an engine that does not
+/// know it just doesn't use it. It is empty, and costs nothing, in an index with no descriptions.
+pub fn ensure_description_index(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS stretches_description ON stretches(last_line) WHERE first_line = 0;",
+    )?;
+    Ok(())
+}
+
 /// Deletes the debts that no stretch backs: a content that is gone, or a stretch that has its vector or does not
 /// exist. Rows an engine without the trigger left behind end up here. Returns how many were deleted.
 pub fn drop_stale_owed(conn: &Connection) -> Result<usize> {

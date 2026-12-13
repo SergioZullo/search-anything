@@ -2317,13 +2317,7 @@ async fn set_purpose(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Strin
 /// Settings → Folders, under the list of file types to leave out.
 #[tauri::command]
 async fn set_describe_documents(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
-    let changed = shell.update_settings_if_changed(|settings| {
-        if settings.describe_documents == on {
-            return Ok((false, false));
-        }
-        settings.describe_documents = on;
-        Ok((true, true))
-    })?;
+    let changed = set_describe_documents_in(&shell.save_lock, &shell.settings, &shell.settings_path, on)?;
     if changed {
         if on {
             fetch_purpose_model_if_wanted(&app, false);
@@ -2334,6 +2328,18 @@ async fn set_describe_documents(app: AppHandle, shell: State<'_, Arc<Shell>>, on
         run_index(&app);
     }
     Ok(())
+}
+
+/// Saves `describeDocuments` as `on` through the one way settings are saved, and says whether it changed (an unchanged
+/// choice writes nothing).
+fn set_describe_documents_in(save_lock: &Ordered<()>, settings: &Ordered<Settings>, path: &Path, on: bool) -> Result<bool, String> {
+    update_settings_if_changed_in(save_lock, settings, path, |settings| {
+        if settings.describe_documents == on {
+            return Ok((false, false));
+        }
+        settings.describe_documents = on;
+        Ok((true, true))
+    })
 }
 
 /// Settings → Code: the model's download again, after it failed or was left unfinished.
@@ -3398,6 +3404,30 @@ mod tests {
         };
         assert!(!wanted(crate::settings::Settings::default()), "off by default: a first launch downloads nothing");
         assert!(wanted(crate::settings::Settings { describe_documents: true, ..Default::default() }));
+    }
+
+    /// The setting is saved through `update_settings_if_changed_in` and read back from the file; the model is wanted exactly
+    /// while it is on; an unchanged choice does not write the file again. (The command itself needs a running app to fetch the
+    /// model, which a test does not have, so `every_command_that_can_end_the_want_for_descriptions_discards_the_download`
+    /// still reads its source for the call that throws an unwanted download away.)
+    #[test]
+    fn switching_describe_documents_is_saved_and_decides_whether_the_model_is_wanted() {
+        let folder = Scratch::new("describe-setting");
+        let path = folder.0.join("settings.json");
+        let options = crate::options::Options::parse(["--index", "i", "--models", "m"].map(String::from), crate::places::Os::Mac,
+                                                     &crate::places::Env::default()).unwrap();
+        let settings = super::Ordered::new(crate::locks::SETTINGS, "settings", crate::settings::Settings::default());
+        let save_lock = super::Ordered::new(crate::locks::SAVE, "save_lock", ());
+        assert!(!super::purpose_wanted(&settings, &options));
+        assert!(super::set_describe_documents_in(&save_lock, &settings, &path, true).unwrap());
+        assert!(super::purpose_wanted(&settings, &options));
+        assert!(crate::settings::Settings::load(&path).describe_documents, "saved, and read back from the file");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!super::set_describe_documents_in(&save_lock, &settings, &path, true).unwrap(), "no change");
+        assert!(!path.exists(), "an unchanged choice writes nothing");
+        assert!(super::set_describe_documents_in(&save_lock, &settings, &path, false).unwrap());
+        assert!(!super::purpose_wanted(&settings, &options), "off: nobody wants the model");
+        assert!(!crate::settings::Settings::load(&path).describe_documents);
     }
 
     #[test]

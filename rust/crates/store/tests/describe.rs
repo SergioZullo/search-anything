@@ -74,7 +74,7 @@ fn a_content_without_a_description_is_listed_with_the_start_of_its_text() {
     let dir = tempdir().unwrap();
     let mut w = open_writer(dir.path());
     let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 8);
-    let listed = w.to_describe(0, 10, 1000).unwrap();
+    let listed = w.to_describe(0, 10, 1000, false).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].content, id);
     assert_eq!(listed[0].title.as_deref(), Some("Document 1"));
@@ -94,7 +94,7 @@ fn code_contents_and_contents_nobody_points_at_are_not_listed() {
     add_document(&mut w, "/Users/test/d/code.rs", "code", 1, 2);
     let gone = add_document(&mut w, "/Users/test/d/gone.txt", "doc", 2, 2);
     w.mark_gone(&["/Users/test/d/gone.txt".to_owned()]).unwrap();
-    assert!(w.to_describe(0, 10, 1000).unwrap().is_empty());
+    assert!(w.to_describe(0, 10, 1000, false).unwrap().is_empty());
     assert_eq!(gone, w.known(&key(2)).unwrap().unwrap());
 }
 
@@ -179,7 +179,7 @@ fn a_mark_is_stored_so_the_content_is_not_listed_again_but_it_is_never_found() {
         ])
         .unwrap();
     assert_eq!((report.written, report.marked), (0, 2));
-    assert!(w.to_describe(0, 10, 1000).unwrap().is_empty());
+    assert!(w.to_describe(0, 10, 1000, false).unwrap().is_empty());
     assert!(!w.has_owed().unwrap(), "a mark owes nothing");
     let counts = w.description_counts().unwrap();
     assert_eq!(
@@ -228,7 +228,7 @@ fn dropping_the_descriptions_leaves_the_documents_and_lists_them_for_describing_
     ])
     .unwrap();
     pay(&mut w, a);
-    assert!(w.to_describe(0, 10, 1000).unwrap().is_empty());
+    assert!(w.to_describe(0, 10, 1000, false).unwrap().is_empty());
     let mut dropped = 0;
     loop {
         let n = w.drop_descriptions(1).unwrap();
@@ -240,7 +240,7 @@ fn dropping_the_descriptions_leaves_the_documents_and_lists_them_for_describing_
     assert_eq!(dropped, 2);
     let counts = w.counts().unwrap();
     assert_eq!((counts.stretches, counts.dead_rows), (4, 1));
-    assert_eq!(w.to_describe(0, 10, 1000).unwrap().len(), 2);
+    assert_eq!(w.to_describe(0, 10, 1000, false).unwrap().len(), 2);
     assert!(!w.has_owed().unwrap());
     drop(w);
     assert_eq!(verify(dir.path()), 4);
@@ -250,23 +250,204 @@ fn dropping_the_descriptions_leaves_the_documents_and_lists_them_for_describing_
 }
 
 #[test]
-fn a_description_that_is_not_text_with_words_is_refused() {
+fn a_description_that_is_not_words_becomes_a_give_up_mark_and_the_rest_of_the_batch_is_written() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let a = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 1);
+    let b = add_document(&mut w, "/Users/test/d/b.txt", "doc", 2, 1);
+    let c = add_document(&mut w, "/Users/test/d/c.txt", "doc", 3, 1);
+    let d = add_document(&mut w, "/Users/test/d/d.txt", "doc", 4, 1);
+    let report = w
+        .add_descriptions(&[
+            text(a, "nul \u{0} in it"),
+            text(b, "Good words about harbours."),
+            text(c, &"x ".repeat(600)),
+            text(d, "   "),
+        ])
+        .unwrap();
+    assert_eq!(
+        (report.written, report.marked, report.refused),
+        (1, 3, 3),
+        "one is written, three are given up on their own"
+    );
+    let counts = w.description_counts().unwrap();
+    assert_eq!((counts.written, counts.gave_up), (1, 3));
+    drop(w);
+    verify(dir.path());
+}
+
+#[test]
+fn a_first_give_up_is_tried_again_once_and_a_second_is_final() {
     let dir = tempdir().unwrap();
     let mut w = open_writer(dir.path());
     let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 1);
-    for bad in ["", "   ", &"x ".repeat(600)] {
-        assert!(
-            matches!(
-                w.add_descriptions(&[text(id, bad)]),
-                Err(store::Error::Invalid(_))
-            ),
-            "{bad:?}"
-        );
-    }
-    assert_eq!(w.counts().unwrap().stretches, 1);
+    let give_up = |id| NewDescription {
+        content: id,
+        outcome: DescriptionOutcome::GaveUp,
+    };
+    w.add_descriptions(&[give_up(id)]).unwrap();
+    assert!(
+        w.to_describe(0, 10, 1000, false).unwrap().is_empty(),
+        "not in the run that gave up"
+    );
+    assert_eq!(
+        w.to_describe(0, 10, 1000, true).unwrap().len(),
+        1,
+        "at the next start"
+    );
+    let second = w.add_descriptions(&[give_up(id)]).unwrap();
+    assert_eq!((second.marked, second.skipped), (1, 0));
+    assert!(
+        w.to_describe(0, 10, 1000, true).unwrap().is_empty(),
+        "the second give-up is final"
+    );
+    assert_eq!(w.description_counts().unwrap().gave_up, 1);
+    assert_eq!(w.counts().unwrap().stretches, 2, "still one mark, not two");
+    drop(w);
+    verify(dir.path());
+}
+
+#[test]
+fn a_retry_that_works_replaces_the_mark_and_owes_a_vector() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 1);
+    w.add_descriptions(&[NewDescription {
+        content: id,
+        outcome: DescriptionOutcome::GaveUp,
+    }])
+    .unwrap();
+    let report = w
+        .add_descriptions(&[text(id, "Words about lighthouse keepers.")])
+        .unwrap();
+    assert_eq!((report.written, report.marked), (1, 0));
+    assert!(w.has_owed().unwrap());
+    let counts = w.description_counts().unwrap();
+    assert_eq!((counts.written, counts.gave_up), (1, 0));
+    pay(&mut w, id);
+    drop(w);
+    verify(dir.path());
+}
+
+#[test]
+fn a_nothing_mark_is_never_retried() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 1);
+    w.add_descriptions(&[NewDescription {
+        content: id,
+        outcome: DescriptionOutcome::Nothing,
+    }])
+    .unwrap();
+    assert!(w.to_describe(0, 10, 1000, true).unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_description_goes_and_the_document_keeps_its_stretches_and_vectors() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 2);
+    w.add_descriptions(&[text(id, "Words about lighthouse keepers.")])
+        .unwrap();
+    let owed = w.owed_among(&[id], 100).unwrap().0;
+    assert!(owed[0].stretches.iter().all(|s| s.description));
+    assert!(w.refuse_description(id).unwrap());
+    assert!(!w.has_owed().unwrap(), "no debt is left");
+    assert!(!w.refuse_description(id).unwrap(), "nothing left to refuse");
+    let counts = w.description_counts().unwrap();
+    assert_eq!((counts.written, counts.gave_up), (0, 1));
+    assert_eq!(w.counts().unwrap().contents, 1, "the content stays");
+    assert_eq!(w.counts().unwrap().stretches, 3, "two pieces and the mark");
+    drop(w);
+    assert_eq!(verify(dir.path()), 3);
+    let mut reader = Reader::open(dir.path(), FINGERPRINT).unwrap();
+    let snap = reader.snapshot().unwrap();
+    assert!(snap.keyword_search("lighthouse", 5).unwrap().is_empty());
+    assert!(!snap.keyword_search("harbour", 5).unwrap().is_empty());
 }
 
 #[test]
 fn the_schema_is_the_one_every_index_has() {
     assert_eq!(store::SCHEMA_VERSION, 2, "descriptions need no schema step");
+}
+
+#[test]
+fn counting_and_dropping_descriptions_use_the_index_not_a_scan_of_every_stretch() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 2);
+    w.add_descriptions(&[text(id, "Words about lighthouse keepers.")])
+        .unwrap();
+    drop(w);
+    let conn = rusqlite::Connection::open(dir.path().join("engine.sqlite")).unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM stretches WHERE first_line = 0 AND last_line = 1",
+        "SELECT id, content, ordinal, vec_row FROM stretches WHERE first_line = 0 LIMIT 5",
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("stretches_description")),
+            "{sql}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_made_before_the_description_index_gets_it_when_a_writer_opens_it() {
+    let dir = tempdir().unwrap();
+    drop(open_writer(dir.path()));
+    let conn = rusqlite::Connection::open(dir.path().join("engine.sqlite")).unwrap();
+    conn.execute("DROP INDEX stretches_description", [])
+        .unwrap();
+    drop(conn);
+    drop(open_writer(dir.path()));
+    let conn = rusqlite::Connection::open(dir.path().join("engine.sqlite")).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'stretches_description'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(store::SCHEMA_VERSION, 2, "an index, not a version step");
+}
+
+#[test]
+fn the_first_line_of_a_content_is_the_first_real_stretch_not_the_description() {
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    // A PDF whose first two pages are pictures: its text starts on page 3.
+    w.see_files(&[doc_seen("/Users/test/d/a.pdf", "pdf")])
+        .unwrap();
+    let page = "page three of a report about harbour lights".to_owned();
+    w.commit(&Batch {
+        contents: vec![NewContent {
+            key: key(1),
+            title: Some("Report".into()),
+            stretches: vec![NewStretch {
+                first_line: 3,
+                last_line: 3,
+                vector: Some(vector_for(&page)),
+                owed: false,
+                text: page,
+            }],
+        }],
+        files: vec![outcome("/Users/test/d/a.pdf", 1)],
+    })
+    .unwrap();
+    let id = w.known(&key(1)).unwrap().unwrap();
+    w.add_descriptions(&[text(id, "A report about harbour lights.")])
+        .unwrap();
+    drop(w);
+    let mut reader = Reader::open(dir.path(), FINGERPRINT).unwrap();
+    let snap = reader.snapshot().unwrap();
+    assert_eq!(snap.first_line_of_content(id).unwrap(), Some(3));
+    assert_eq!(snap.first_line_of_content(id + 99).unwrap(), None);
 }

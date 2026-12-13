@@ -60,10 +60,10 @@ use crate::scan::encode_row;
 use crate::schema;
 use crate::types::{
     Batch, CommitReport, ContentKey, Counts, DESCRIPTION_FIRST_LINE, DESCRIPTION_GAVE_UP,
-    DESCRIPTION_NOTHING, DESCRIPTION_WRITTEN, DescribeReport, DescriptionCounts,
-    DescriptionOutcome, FileInfo, FileOutcome, FileSeen, HEAD_STRETCHES, MAX_DESCRIPTION_CHARS,
-    MAX_DESCRIPTIONS_PER_COMMIT, NewDescription, NewVectors, Outcome, Owed, OwedStretch, Seen,
-    State, ToDescribe, VectorsReport,
+    DESCRIPTION_GAVE_UP_FINAL, DESCRIPTION_NOTHING, DESCRIPTION_WRITTEN, DescribeReport,
+    DescriptionCounts, DescriptionOutcome, FileInfo, FileOutcome, FileSeen, HEAD_STRETCHES,
+    MAX_DESCRIPTION_CHARS, MAX_DESCRIPTIONS_PER_COMMIT, NewDescription, NewVectors, Outcome, Owed,
+    OwedStretch, Seen, State, ToDescribe, VectorsReport,
 };
 use crate::vecfile::{self, DIM, ROW_BYTES};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -292,6 +292,7 @@ impl Writer {
                 vecfile::sync_dir(dir)?;
                 let tx = conn.unchecked_transaction()?;
                 schema::create(&tx, &config.fingerprint, 1)?;
+                schema::ensure_description_index(&tx)?;
                 tx.commit()?;
                 report.created = true;
                 Writer {
@@ -1243,22 +1244,26 @@ impl Writer {
     /// with ids after `after`, in id order, at most `limit`. Each comes with the start of its text as the index holds it:
     /// its first [`HEAD_STRETCHES`] stretches, each cut to `max_chars` characters, so that nothing the size of a PDF page
     /// is held. The text is the index's, as the meaning stage reads it, not the file's: the file is not read again.
+    ///
+    /// With `retry`, the contents the level gave up on once (a [`DESCRIPTION_GAVE_UP`] mark) are listed too: the caller
+    /// asks for them at the start of a run and, going on with `after` from where it was, never meets one twice in a run.
     pub fn to_describe(
         &self,
         after: i64,
         limit: usize,
         max_chars: usize,
+        retry: bool,
     ) -> Result<Vec<ToDescribe>> {
         self.guard()?;
         let limit = i64::try_from(limit.min(1000)).unwrap_or(1000);
         let max_chars = i64::try_from(max_chars.clamp(1, 100_000)).unwrap_or(100_000);
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT c.id, c.title, c.variant FROM contents c
-             WHERE c.id > ?1 AND {WAITING_FOR_DESCRIPTION}
+             WHERE c.id > ?1 AND ({WAITING_FOR_DESCRIPTION} OR (?3 AND {RETRYING_DESCRIPTION}))
              ORDER BY c.id LIMIT ?2"
         ))?;
         let heads: Vec<(i64, Option<String>, String)> = stmt
-            .query_map(params![after, limit], |r| {
+            .query_map(params![after, limit, retry], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -1293,9 +1298,10 @@ impl Writer {
     /// Stores what became of up to [`MAX_DESCRIPTIONS_PER_COMMIT`] contents, in one transaction: a description becomes
     /// the content's last stretch (`first_line` 0), with its words in the keyword index at once and a row in `owed` (the
     /// meaning stage gives it a vector as it does any stretch); a mark is a stretch with no words and no debt. A content
-    /// that is gone, that nobody points at, or that already has either is left alone and counted. Text must be words, not
-    /// empty and at most [`MAX_DESCRIPTION_CHARS`] characters: a text the encoder refused would take its whole content out
-    /// of the index (`give_up_vectors`), so what can be known to be refused is refused here.
+    /// that is gone, that nobody points at, or that already has either is left alone and counted. A text that is not words (empty, no
+    /// letters, over [`MAX_DESCRIPTION_CHARS`] characters, a control character) is stored as a give-up mark instead, and the
+    /// rest of the batch is written: what the encoder would refuse is kept out of the index here. A first give-up mark is
+    /// replaced by this outcome (a second one is final).
     pub fn add_descriptions(&mut self, items: &[NewDescription]) -> Result<DescribeReport> {
         self.guard()?;
         self.lock.check()?;
@@ -1315,29 +1321,18 @@ impl Writer {
                     "a batch describes the same content twice".into(),
                 ));
             }
-            if let DescriptionOutcome::Text(text) = &item.outcome {
-                let words = engine::text::has_words(text);
-                if text.trim().is_empty()
-                    || !words
-                    || text.chars().count() > MAX_DESCRIPTION_CHARS
-                    || text.contains('\0')
-                {
-                    return Err(Error::Invalid(format!(
-                        "a description is words, at most {MAX_DESCRIPTION_CHARS} characters; content {} got {} characters",
-                        item.content,
-                        text.chars().count()
-                    )));
-                }
-            }
         }
         let tx = db::begin(&self.conn)?;
         let mut next_row = self.next_row;
         let mut report = DescribeReport::default();
         {
+            // Whether the content can be given a description (not an orphan, some file points at it), and the stretch it
+            // already has on the description line: its id and `last_line`.
             let mut open = tx.prepare_cached(
                 "SELECT NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)
-                        AND NOT EXISTS (SELECT 1 FROM stretches s WHERE s.content = c.id AND s.first_line = ?2)
-                        AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id)
+                        AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id),
+                        (SELECT s.id FROM stretches s WHERE s.content = c.id AND s.first_line = ?2),
+                        (SELECT s.last_line FROM stretches s WHERE s.content = c.id AND s.first_line = ?2)
                  FROM contents c WHERE c.id = ?1",
             )?;
             let mut last = tx.prepare_cached(
@@ -1353,17 +1348,40 @@ impl Writer {
             let mut add_owed =
                 tx.prepare_cached("INSERT INTO owed(content, ordinal) VALUES(?1, ?2)")?;
             for item in items {
-                let free: Option<bool> = open
-                    .query_row(params![item.content, DESCRIPTION_FIRST_LINE], |r| r.get(0))
+                let found: Option<(bool, Option<i64>, Option<u32>)> = open
+                    .query_row(params![item.content, DESCRIPTION_FIRST_LINE], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
                     .optional()?;
-                if free != Some(true) {
+                let Some((true, old_id, old_last)) = found else {
+                    report.skipped += 1;
+                    continue;
+                };
+                // A first give-up is replaced (the content is being tried once more); anything else there stays.
+                let first_give_up = old_last == Some(DESCRIPTION_GAVE_UP);
+                if old_id.is_some() && !first_give_up {
                     report.skipped += 1;
                     continue;
                 }
+                if let Some(old) = old_id {
+                    tx.execute("DELETE FROM fts WHERE rowid = ?1", [old])?;
+                    tx.execute("DELETE FROM stretches WHERE id = ?1", [old])?;
+                }
+                // One item that is not words, or too long, is given up on its own: it must not fail the batch.
+                let outcome = match &item.outcome {
+                    DescriptionOutcome::Text(text) if !is_description_text(text) => {
+                        report.refused += 1;
+                        &DescriptionOutcome::GaveUp
+                    }
+                    other => other,
+                };
                 let ordinal: i64 = last.query_row([item.content], |r| r.get(0))?;
-                let (last_line, text) = match &item.outcome {
+                let (last_line, text) = match outcome {
                     DescriptionOutcome::Text(text) => (DESCRIPTION_WRITTEN, Some(text.trim())),
                     DescriptionOutcome::Nothing => (DESCRIPTION_NOTHING, None),
+                    DescriptionOutcome::GaveUp if first_give_up => {
+                        (DESCRIPTION_GAVE_UP_FINAL, None)
+                    }
                     DescriptionOutcome::GaveUp => (DESCRIPTION_GAVE_UP, None),
                 };
                 add_stretch.execute(params![
@@ -1412,6 +1430,54 @@ impl Writer {
         Ok(report)
     }
 
+    /// The encoder refused a description: it goes (its words and its debt), and a first give-up mark takes its place, so
+    /// that the content and its document stretches stay in the index with their vectors. `false` when the content has no
+    /// written description.
+    pub fn refuse_description(&mut self, content: i64) -> Result<bool> {
+        self.guard()?;
+        self.lock.check()?;
+        let tx = db::begin(&self.conn)?;
+        let found: Option<(i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, ordinal, vec_row FROM stretches
+                 WHERE content = ?1 AND first_line = ?2 AND last_line = ?3",
+                params![content, DESCRIPTION_FIRST_LINE, DESCRIPTION_WRITTEN],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, ordinal, vec_row)) = found else {
+            return Ok(false);
+        };
+        if let Some(row) = vec_row {
+            tx.execute("INSERT OR IGNORE INTO dead_rows(row) VALUES(?1)", [row])?;
+        }
+        tx.execute(
+            "UPDATE stretches SET last_line = ?2, vec_row = NULL WHERE id = ?1",
+            params![id, DESCRIPTION_GAVE_UP],
+        )?;
+        // The keyword row stays, empty, so that the store's count of keyword rows holds.
+        tx.execute("DELETE FROM fts WHERE rowid = ?1", [id])?;
+        tx.execute(
+            "INSERT INTO fts(rowid, name, body, original) VALUES(?1, '', '', NULL)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM owed WHERE content = ?1 AND ordinal = ?2",
+            params![content, ordinal],
+        )?;
+        self.fault("before-commit")?;
+        let committed = tx
+            .commit()
+            .map_err(Error::from)
+            .and_then(|()| self.fault("commit-reports-error"));
+        if let Err(e) = committed {
+            self.resync();
+            return Err(e);
+        }
+        self.fault("after-commit")?;
+        Ok(true)
+    }
+
     /// Deletes up to `max` description stretches and marks (any content's): their words, their debts, and their vector
     /// rows, which become dead. Call again until it returns 0. The documents' own stretches are not touched.
     pub fn drop_descriptions(&mut self, max: usize) -> Result<usize> {
@@ -1421,9 +1487,11 @@ impl Writer {
         let tx = db::begin(&self.conn)?;
         let rows: Vec<(i64, i64, i64, Option<i64>)> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, content, ordinal, vec_row FROM stretches WHERE first_line = ?1 LIMIT ?2",
+                // The line is written in the text, not given as a parameter: the planner uses the partial index
+                // (`schema::ensure_description_index`) only for a condition it can see is the index's.
+                "SELECT id, content, ordinal, vec_row FROM stretches WHERE first_line = 0 LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![DESCRIPTION_FIRST_LINE, max], |r| {
+            let rows = stmt.query_map(params![max], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -1458,8 +1526,9 @@ impl Writer {
         self.guard()?;
         let by_last_line = |last: u32| -> Result<u64> {
             let n: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM stretches WHERE first_line = ?1 AND last_line = ?2",
-                params![DESCRIPTION_FIRST_LINE, last],
+                // Literal `first_line = 0`: see `drop_descriptions`.
+                "SELECT COUNT(*) FROM stretches WHERE first_line = 0 AND last_line = ?1",
+                params![last],
                 |r| r.get(0),
             )?;
             Ok(u64::try_from(n).unwrap_or(0))
@@ -1472,7 +1541,7 @@ impl Writer {
         Ok(DescriptionCounts {
             written: by_last_line(DESCRIPTION_WRITTEN)?,
             nothing: by_last_line(DESCRIPTION_NOTHING)?,
-            gave_up: by_last_line(DESCRIPTION_GAVE_UP)?,
+            gave_up: by_last_line(DESCRIPTION_GAVE_UP)? + by_last_line(DESCRIPTION_GAVE_UP_FINAL)?,
             waiting: u64::try_from(waiting).unwrap_or(0),
         })
     }
@@ -1768,6 +1837,22 @@ const WAITING_FOR_DESCRIPTION: &str = "NOT EXISTS (SELECT 1 FROM orphans r WHERE
          AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id AND f.kind IN ('doc', 'pdf'))
          AND NOT EXISTS (SELECT 1 FROM stretches s WHERE s.content = c.id AND s.first_line = 0)";
 
+/// A content the level gave up on once (a [`DESCRIPTION_GAVE_UP`] mark) and may try again at the next start.
+const RETRYING_DESCRIPTION: &str = "NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)
+         AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id AND f.kind IN ('doc', 'pdf'))
+         AND EXISTS (SELECT 1 FROM stretches s WHERE s.content = c.id AND s.first_line = 0 AND s.last_line = 2)";
+
+/// Whether a text is one a description may be: words, not empty, at most [`MAX_DESCRIPTION_CHARS`] characters, and no
+/// control character but a tab or a line break (a NUL would end a C string somewhere).
+fn is_description_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && engine::text::has_words(text)
+        && text.chars().count() <= MAX_DESCRIPTION_CHARS
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
 fn known(conn: &Connection, key: &ContentKey) -> Result<Option<i64>> {
     Ok(conn
         .prepare_cached("SELECT id FROM contents WHERE hash = ?1 AND variant = ?2")?
@@ -1800,7 +1885,7 @@ fn load_owed(conn: &Connection, content: i64) -> Result<Option<Owed>> {
         return Ok(None);
     };
     let mut stmt = conn.prepare_cached(
-        "SELECT s.id, s.ordinal, coalesce(f.original, f.body)
+        "SELECT s.id, s.ordinal, coalesce(f.original, f.body), s.first_line = 0
          FROM owed o JOIN stretches s ON s.content = o.content AND s.ordinal = o.ordinal
                      JOIN fts f ON f.rowid = s.id
          WHERE o.content = ?1 AND s.vec_row IS NULL ORDER BY s.ordinal",
@@ -1811,6 +1896,7 @@ fn load_owed(conn: &Connection, content: i64) -> Result<Option<Owed>> {
                 id: r.get(0)?,
                 ordinal: r.get(1)?,
                 text: r.get(2)?,
+                description: r.get(3)?,
             })
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -1931,6 +2017,7 @@ fn open_existing(dir: &Path, db_path: &Path, config: &Config, lock: &Lock) -> Re
     debug_assert_eq!(version, schema::SCHEMA_VERSION);
     // An index written before vectors could come later owes nothing: it gets an empty table of what is owed.
     schema::ensure_owed(&conn)?;
+    schema::ensure_description_index(&conn)?;
     // Debts an older engine left behind (it purged their content without knowing them) are not debts.
     schema::drop_stale_owed(&conn)?;
     let position = db::read_position(&conn)?;

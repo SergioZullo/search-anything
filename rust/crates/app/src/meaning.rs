@@ -60,6 +60,11 @@ struct Item {
     fresh: bool,
     /// The stretches' ids, in order.
     ids: Vec<i64>,
+    /// Which of them are descriptions a model wrote (the describe-documents level).
+    description: Vec<bool>,
+    /// Which of them the encoder refused and the index has given up on (only ever descriptions): they get no vector and
+    /// the rest of the content is paid without them.
+    skipped: Vec<bool>,
     prompts: Vec<String>,
     /// The tokens of each prompt, made once, when the packer first looked at it, and dropped when its vector is made (or
     /// the content is given up or committed). So only stretches that were looked at and not yet embedded hold any: the
@@ -100,6 +105,16 @@ impl Load {
         self.items
             .iter()
             .all(|i| i.done || i.failed.is_some() || i.remaining == 0)
+    }
+
+    /// The encoder refused stretch `place` of content `index`, and it is a description: only it goes, the content and its
+    /// other stretches stay and are paid as before. The caller has already told the index (`refuse_description`).
+    fn skip(&mut self, index: usize, place: usize) {
+        let item = &mut self.items[index];
+        item.skipped[place] = true;
+        item.tokens[place] = None;
+        item.remaining = item.remaining.saturating_sub(1);
+        self.queue.retain(|&(c, p)| !(c == index && p == place));
     }
 
     fn fail(&mut self, index: usize, why: String) {
@@ -250,6 +265,8 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 content: o.content,
                 fresh,
                 ids: o.stretches.iter().map(|s| s.id).collect(),
+                description: o.stretches.iter().map(|s| s.description).collect(),
+                skipped: vec![false; o.stretches.len()],
                 remaining: prompts.len(),
                 tokens: vec![None; prompts.len()],
                 vectors: vec![None; prompts.len()],
@@ -289,7 +306,12 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                     }
                     Err(e) => {
                         load.queue.pop_front();
-                        load.fail(c, format!("the encoder refused a stretch: {}", e.message));
+                        if item.description[p] {
+                            self.writer.refuse_description(item.content)?;
+                            load.skip(c, p);
+                        } else {
+                            load.fail(c, format!("the encoder refused a stretch: {}", e.message));
+                        }
                         continue;
                     }
                 },
@@ -357,6 +379,18 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 Ok(())
             }
             Err(failure) => match failure.text.and_then(|i| picked.get(i).copied()) {
+                Some((c, p)) if load.items[c].description[p] => {
+                    // A description was refused (a vector of zeros, say): only it goes, with a mark in its place, and
+                    // its document keeps its words and vectors. The rest of the batch goes back to the queue.
+                    self.writer.refuse_description(load.items[c].content)?;
+                    for item in picked.into_iter().rev() {
+                        if item != (c, p) {
+                            load.queue.push_front(item);
+                        }
+                    }
+                    load.skip(c, p);
+                    Ok(())
+                }
                 Some((c, _)) => {
                     // One stretch was refused (a vector of zeros, say): its content is given up with the reason, and
                     // the other stretches of the batch go back to the front of the queue.
@@ -413,16 +447,28 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 refused.push((n, why.clone()));
             } else if item.remaining == 0 {
                 let mut list = Vec::with_capacity(item.ids.len());
-                for (id, v) in item.ids.iter().zip(std::mem::take(&mut item.vectors)) {
+                let skipped = std::mem::take(&mut item.skipped);
+                for (at, (id, v)) in item
+                    .ids
+                    .iter()
+                    .zip(std::mem::take(&mut item.vectors))
+                    .enumerate()
+                {
+                    if skipped.get(at) == Some(&true) {
+                        continue;
+                    }
                     let Some(v) = v else {
                         return Err(Error::Encoder("a stretch has no vector".into()));
                     };
                     list.push((*id, v));
                 }
-                vectors.push(NewVectors {
-                    content: item.content,
-                    vectors: list,
-                });
+                // A content whose only owed stretch was a refused description has nothing to pay.
+                if !list.is_empty() {
+                    vectors.push(NewVectors {
+                        content: item.content,
+                        vectors: list,
+                    });
+                }
                 paying.push(n);
             }
         }

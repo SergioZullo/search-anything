@@ -288,6 +288,18 @@ impl Snapshot<'_> {
         Ok(found)
     }
 
+    /// The first line (a PDF's page, the first with text) of the first real stretch of a content, not counting its
+    /// description. `None` when it has none.
+    pub fn first_line_of_content(&self, content: i64) -> Result<Option<u32>> {
+        let n: Option<i64> = self
+            .tx
+            .prepare_cached(
+                "SELECT MIN(first_line) FROM stretches WHERE content = ?1 AND first_line <> 0",
+            )?
+            .query_row([content], |r| r.get(0))?;
+        Ok(n.and_then(|n| u32::try_from(n).ok()))
+    }
+
     /// Up to `limit` stretch ids greater than `after`, in order: a way to walk every stretch of the snapshot.
     pub fn stretch_ids(&self, after: i64, limit: usize) -> Result<Vec<i64>> {
         let mut stmt = self

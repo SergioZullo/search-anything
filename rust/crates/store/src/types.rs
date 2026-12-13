@@ -221,6 +221,8 @@ impl Counts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwedStretch {
     pub id: i64,
+    /// This stretch is a description a model wrote (the describe-documents level), not a piece of the document.
+    pub description: bool,
     pub ordinal: u32,
     /// As written: the same bytes the stretch was cut as.
     pub text: String,
@@ -268,9 +270,12 @@ pub const DESCRIPTION_WRITTEN: u32 = 0;
 /// `last_line` of a stretch with no text that says "this content has nothing worth describing" (too short, no prose, or
 /// the model wrote nothing). It is never found: it has no words and no vector.
 pub const DESCRIPTION_NOTHING: u32 = 1;
-/// `last_line` of a stretch with no text that says "the model failed on this content": it is not tried again until the
-/// content changes (a changed file is a new content).
+/// `last_line` of a stretch with no text that says "the model failed on this content" (or the encoder refused what it
+/// wrote): tried once more at the next start of the engine (`to_describe` with `retry`), and then final.
 pub const DESCRIPTION_GAVE_UP: u32 = 2;
+/// `last_line` of a mark for a content the level gave up on twice: not tried again until the content changes (a changed
+/// file is a new content).
+pub const DESCRIPTION_GAVE_UP_FINAL: u32 = 3;
 /// The `meta` key that says which model and prompt wrote the descriptions in this index, and so that some may exist.
 pub const DESCRIPTION_META: &str = "descriptions";
 /// The most characters of a description (and so of a stretch that holds one).
@@ -290,7 +295,8 @@ pub enum DescriptionOutcome {
     Text(String),
     /// Nothing to describe: not stored as words, so never found, and not looked at again.
     Nothing,
-    /// The model failed on it: not looked at again until the content changes.
+    /// The model failed on it: tried once more at the next start, then not looked at again until the content changes
+    /// (a mark that is already a first give-up becomes the final one).
     GaveUp,
 }
 
@@ -321,6 +327,9 @@ pub struct DescribeReport {
     pub written: usize,
     /// Marks stored (nothing to describe, or given up).
     pub marked: usize,
+    /// Of `marked`, descriptions that were refused one by one (no words, too long, a control character) and became a
+    /// give-up mark: the rest of the batch was written.
+    pub refused: usize,
     /// Contents that are gone, nobody's, or already have a description or a mark: not written.
     pub skipped: usize,
 }

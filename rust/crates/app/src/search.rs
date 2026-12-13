@@ -835,6 +835,12 @@ impl Searcher {
                 && stretch
                     .as_ref()
                     .is_some_and(|s| store::is_description_line(s.first_line));
+            let first_page = match &stretch {
+                Some(s) if is_description && info.kind == "pdf" => {
+                    snapshot.first_line_of_content(s.content)?
+                }
+                _ => None,
+            };
             let segment = match (&stretch, info.kind.as_str()) {
                 (None, _) => "name",
                 (Some(_), _) if is_description => "description",
@@ -878,7 +884,12 @@ impl Searcher {
                 // A document: the number of the chunk, counting from 1, as the original keeps it.
                 loc: stretch.as_ref().map(|s| {
                     if is_description {
-                        1.0
+                        // Where the document opens: a PDF's first page that has words (a cover can be a picture), else 1.
+                        if info.kind == "pdf" {
+                            f64::from(first_page.unwrap_or(1))
+                        } else {
+                            1.0
+                        }
                     } else if is_code_stretch || info.kind == "pdf" {
                         f64::from(s.first_line)
                     } else {
