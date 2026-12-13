@@ -106,6 +106,22 @@
       <p class="note">RayDex reads pictures, PDFs, documents (txt, md, typ, rtf, docx, odt, html), audio and video. Keys,
         certificates and password files are never read, nor are hidden folders.</p>
 
+      <div class="option">
+        <input type="checkbox" id="describe-documents">
+        <span class="text">
+          <span class="name">Describe documents</span>
+          <span class="info" id="describe-info"></span>
+        </span>
+      </div>
+
+      <div class="option">
+        <input type="checkbox" id="pdf-rust">
+        <span class="text">
+          <span class="name">Read PDFs with the new engine (test)</span>
+          <span class="info">Faster and lighter; scanned pages are found by their text, not as pictures.</span>
+        </span>
+      </div>
+
       <div class="group" id="computer-use">
         <h3>Computer use</h3>
         <div class="speed-row" role="radiogroup" aria-labelledby="speed-name">
@@ -286,6 +302,7 @@
   <script src="shortcut.js"></script>
   <script src="filters-core.js"></script>
   <script src="folders-core.js"></script>
+  <script src="describe-core.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

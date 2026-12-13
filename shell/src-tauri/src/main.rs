@@ -1969,6 +1969,7 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
         "indexHours": {"on": settings.index_hours_on, "start": settings.index_hours.start, "end": settings.index_hours.end},
         "storage": storage(&shell),
         "describeDocuments": settings.describe_documents,
+        "pdfEngine": settings.pdf_engine,
         "code": {
             "folders": shell.code_folders(),
             "skipped": settings.code_skipped,

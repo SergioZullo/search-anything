@@ -212,6 +212,17 @@ function renderFields() {
   $("hours-end").value = clock(hours.end);
 }
 
+/// The "Describe documents" switch and its note: as saved, and the model's download named until it is here.
+function renderDescribe() {
+  $("describe-documents").checked = Boolean(info.describeDocuments);
+  $("describe-info").textContent = describeNote(info.code?.purposeModel);
+}
+
+/// The "Read PDFs with the new engine (test)" switch: on when the saved PDF engine is "rust".
+function renderPdf() {
+  $("pdf-rust").checked = info.pdfEngine === "rust";
+}
+
 /// A folder searched (with `code`, a code folder): its name, where it is, what's in it, how much of it is indexed, and
 /// Remove.
 function folderRow(folder, summary, code = false) {
@@ -466,6 +477,31 @@ async function applyHours() {
 $("hours").addEventListener("change", applyHours);
 $("hours-start").addEventListener("change", applyHours);
 $("hours-end").addEventListener("change", applyHours);
+
+$("describe-documents").addEventListener("change", async () => {
+  $("problem").hidden = true;
+  try {
+    await invoke("set_describe_documents", { on: $("describe-documents").checked });
+    info.describeDocuments = $("describe-documents").checked;
+    renderDescribe();
+  } catch (error) {
+    $("describe-documents").checked = !$("describe-documents").checked;
+    fail(error);
+  }
+});
+
+$("pdf-rust").addEventListener("change", async () => {
+  $("problem").hidden = true;
+  const engine = $("pdf-rust").checked ? "rust" : "swift";
+  try {
+    await invoke("set_pdf_engine", { engine });
+    info.pdfEngine = engine;
+    renderPdf();
+  } catch (error) {
+    $("pdf-rust").checked = !$("pdf-rust").checked;
+    fail(error);
+  }
+});
 
 // MARK: Code
 
@@ -1030,6 +1066,8 @@ async function refresh() {
   renderStatus();
   renderFolders();
   renderFields();
+  renderDescribe();
+  renderPdf();
   renderStorage();
   renderCode();
   renderOpenWith();
@@ -1047,7 +1085,10 @@ tauri.event.listen("purpose-model", ({ payload }) => {
   if (!info.code) return;
   const was = (info.code.purposeModel || {}).state;
   info.code.purposeModel = payload;
-  if (payload.state !== was || payload.state !== "downloading") renderCode();
+  if (payload.state !== was || payload.state !== "downloading") {
+    renderCode();
+    renderDescribe();
+  }
   else for (const note of document.querySelectorAll(".purpose-note")) {
     if (note.textContent.startsWith("Downloading")) note.textContent = modelLine().text;
   }
