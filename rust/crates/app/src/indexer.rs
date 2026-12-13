@@ -379,6 +379,7 @@ fn kind_of(name: &str) -> Option<FileKind> {
     match name {
         "code" => Some(FileKind::Code),
         "doc" => Some(FileKind::Doc),
+        "pdf" => Some(FileKind::Pdf),
         _ => None,
     }
 }
@@ -996,7 +997,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             return Ok(());
         }
         let prepared = match payload {
-            Payload::File(identity) => match self.read_document(&info.path, identity) {
+            Payload::File(identity) => match self.read_file_of(kind, group, &info.path, identity) {
                 Ok(prepared) => prepared,
                 Err(()) => {
                     // Not the file's fault (no worker could be started, it changed while it was read, or the run is
@@ -1045,6 +1046,161 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             }
         }
         Ok(())
+    }
+
+    /// A file with a reader, by what it is: a PDF page by page, any other document as one text.
+    fn read_file_of(
+        &mut self,
+        kind: FileKind,
+        group: &mut Group,
+        path: &str,
+        identity: read::Stamp,
+    ) -> std::result::Result<Prepared, ()> {
+        if !stretch::is_pdf(kind, path) {
+            return self.read_document(path, identity);
+        }
+        // A PDF takes a while (a worker for every 30 pages): what was read before it is not left waiting behind it, so
+        // the words of the files just read can be found in the meantime.
+        if !group.is_empty() && self.commit_words(group).is_err() {
+            return Err(());
+        }
+        self.read_pdf(path, identity)
+    }
+
+    /// A PDF, read by workers in steps of `pdf::PDF_STEP` pages, each of which is handed the open file (opened once, as for any
+    /// document) and held to the limits of `docworker` for itself. The steps stay in memory (at most
+    /// `docworker::MAX_PDF_TEXT_BYTES` of text) and become one content, committed in one transaction with the file's
+    /// link: a PDF is never half stored, and an interruption (a stop, a worker that could not start, a file that
+    /// changed) leaves it pending and stores nothing of it.
+    ///
+    /// A step that *fails* (the file made the worker use more than its processor time or memory, or crash) after the
+    /// first keeps the pages before it, as Swift's `stopReading`: the file is `done` with the detail "read to page N, not
+    /// after: why". A first step that fails fails the file, in the reader's words. The room for each worker is looked
+    /// at again before each step, as for a document.
+    fn read_pdf(&mut self, path: &str, identity: read::Stamp) -> std::result::Result<Prepared, ()> {
+        let file = match read::reopen(std::path::Path::new(path), identity) {
+            Ok(file) => file,
+            Err(Read::Failed(reason)) | Err(Read::Skipped(reason)) => {
+                return Ok(Prepared::Mark {
+                    failed: true,
+                    reason,
+                });
+            }
+            Err(_) => {
+                self.again.push(path.to_owned());
+                return Err(());
+            }
+        };
+        let Some(pdfium) = docworker::pdfium_dir() else {
+            self.park(path, "PDFium is not installed; left for the next sync");
+            return Err(());
+        };
+        let limit = self.settings.limits.memory_bytes();
+        let need = docworker::pdf_need();
+        let stop = self.shared.stop.clone();
+        let mut read_pages: Vec<docworker::PdfPage> = Vec::new();
+        let (mut total, mut title) = (0usize, None);
+        let (mut cursor, mut end) = (0usize, pdf::PDF_STEP);
+        let (mut text_bytes, mut with_text) = (0usize, 0usize);
+        let mut stopped: Option<(usize, String)> = None;
+        while cursor < end {
+            let mut own = self.host.readings(false).footprint_bytes;
+            if self.model_loaded() && docworker::is_short_of_room(limit, own, need) {
+                self.drop_model();
+                own = self.host.readings(false).footprint_bytes;
+            }
+            if docworker::is_short_of_room(limit, own, need) {
+                self.park(
+                    path,
+                    "not enough memory is free to read it now; left for the next sync",
+                );
+                return Err(());
+            }
+            let memory = docworker::pdf_memory_cap(limit, own);
+            let Ok(input) = file.try_clone() else {
+                self.again.push(path.to_owned());
+                return Err(());
+            };
+            let to = (cursor + pdf::PDF_STEP).min(end);
+            let outcome = docworker::run_pdf(
+                &self.settings.docs,
+                input,
+                &pdfium,
+                cursor..to,
+                memory,
+                &|| stop.is_stopped(),
+            );
+            match outcome {
+                docworker::PdfOutcome::Pages(read) => {
+                    if cursor == 0 {
+                        total = read.total as usize;
+                        end = total.min(pdf::MAX_PAGES);
+                    }
+                    title = title.or(read.title);
+                    for page in &read.pages {
+                        text_bytes += page.text.len();
+                        with_text += usize::from(!page.text.trim().is_empty());
+                    }
+                    read_pages.extend(read.pages);
+                    // The worker may have stopped early (it had handed over a lot of text): the step goes on from there.
+                    cursor = match read.next {
+                        Some(next) if (next as usize) > cursor => next as usize,
+                        _ => to,
+                    };
+                    if cursor < end && text_bytes > docworker::MAX_PDF_TEXT_BYTES {
+                        stopped = Some((
+                            cursor,
+                            format!(
+                                "more than {} MB of text",
+                                docworker::MAX_PDF_TEXT_BYTES >> 20
+                            ),
+                        ));
+                    } else if cursor < end && with_text >= stretch::MAX_STRETCHES {
+                        stopped = Some((
+                            cursor,
+                            format!(
+                                "{} pages with text are all that is kept",
+                                stretch::MAX_STRETCHES
+                            ),
+                        ));
+                    }
+                    if stopped.is_some() {
+                        break;
+                    }
+                }
+                docworker::PdfOutcome::Failed(reason) if cursor == 0 => {
+                    if !read::unchanged(&file, identity) {
+                        self.again.push(path.to_owned());
+                        return Err(());
+                    }
+                    return Ok(Prepared::Mark {
+                        failed: true,
+                        reason,
+                    });
+                }
+                docworker::PdfOutcome::Failed(reason) => {
+                    stopped = Some((cursor, reason));
+                    break;
+                }
+                docworker::PdfOutcome::Stopped => return Err(()),
+                docworker::PdfOutcome::Later(why) => {
+                    self.park(path, &format!("{why}; left for the next sync"));
+                    return Err(());
+                }
+            }
+        }
+        // What the workers read is the file as it was hashed only if the open file is still as it was.
+        if !read::unchanged(&file, identity) {
+            self.again.push(path.to_owned());
+            return Err(());
+        }
+        Ok(stretch::prepare_pdf(
+            path,
+            title.as_deref(),
+            read_pages,
+            total,
+            stopped,
+        ))
     }
 
     /// The text of a document that has a reader, from a worker that is given the open file, cut as any document is. `Err`

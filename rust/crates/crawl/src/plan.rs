@@ -784,7 +784,7 @@ impl<'p> RootRun<'p> {
         let class = if self.is_code() {
             kinds::classify_code(name, &[], || false)
         } else {
-            kinds::classify(name, &[], false, || false)
+            self.classify_main(name)
         };
         let kind = match class {
             Classification::Index(kind) => kind,
@@ -812,6 +812,20 @@ impl<'p> RootRun<'p> {
         NameVerdict::Candidate(kind)
     }
 
+    /// What a main folder does with a name: the engine's table (`kinds::classify`), which leaves PDFs out (Swift knows
+    /// them by their type, not their extension), and PDFs when `pdf` is among the types chosen.
+    fn classify_main(&self, name: &str) -> Classification {
+        match kinds::classify(name, &[], false, || false) {
+            Classification::Ignore
+                if kinds::extension_of(name) == crate::config::PDF_TYPE
+                    && self.main_types.contains(crate::config::PDF_TYPE) =>
+            {
+                Classification::Index(kinds::FileKind::Pdf)
+            }
+            other => other,
+        }
+    }
+
     /// Whether a file named `name` would be read if no filter of the person's left it out: the engine reads its type and
     /// the chosen types allow it.
     pub fn would_read(&self, name: &str) -> bool {
@@ -824,10 +838,8 @@ impl<'p> RootRun<'p> {
                 Classification::Index(_)
             ) && self.root.types.allows(name)
         } else {
-            matches!(
-                kinds::classify(name, &[], false, || false),
-                Classification::Index(_)
-            ) && self.main_types.contains(&kinds::extension_of(name))
+            matches!(self.classify_main(name), Classification::Index(_))
+                && self.main_types.contains(&kinds::extension_of(name))
         }
     }
 

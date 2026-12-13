@@ -13,6 +13,9 @@ pub struct Options {
     /// The Rust engine, `search-anything-engine` (default: beside the helper, where the installers put it; `--engine`).
     /// It owns code and plain text; a program that isn't there is said so and the Swift helper goes on alone.
     pub engine: PathBuf,
+    /// The folder with PDFium, which the Rust engine is told (`--pdfium`) to read PDFs with: in the Mac app `Contents/Frameworks`,
+    /// beside the helpers elsewhere, in a dev run `Vendor/pdfium/lib` of the repository (scripts/fetch-pdfium.sh).
+    pub pdfium: PathBuf,
     /// The index folder: `--index`, else this app's own (places.rs). Every helper is told it, so none can fall back to
     /// DigUp's.
     pub index: PathBuf,
@@ -71,6 +74,7 @@ impl Options {
         let mut options = Options {
             helper: default_helper(),
             engine: default_engine(),
+            pdfium: default_pdfium(),
             index: PathBuf::new(),
             index_given: false,
             models: Models { folder: PathBuf::new(), borrowed: false },
@@ -98,6 +102,7 @@ impl Options {
             match arg.as_str() {
                 "--helper" => options.helper = value()?.into(),
                 "--engine" => options.engine = value()?.into(),
+                "--pdfium" => options.pdfium = value()?.into(),
                 "--index" => index = Some(value()?.into()),
                 "--models" => models = Some(value()?.into()),
                 // Separated as PATH is: ":" here, ";" on Windows.
@@ -183,6 +188,26 @@ fn default_engine() -> PathBuf {
         .unwrap_or_else(|| folder.join(name))
 }
 
+/// Where PDFium is: the Mac app's `Contents/Frameworks` (this program is in `Contents/MacOS`), the folder of the helpers
+/// where the Linux and Windows packages put it, else a dev build's `Vendor/pdfium/lib`, found by walking up from this
+/// program. When it is nowhere the app's folder is named anyway: the engine then says PDFium isn't there, and a PDF waits.
+fn default_pdfium() -> PathBuf {
+    let name = pdfium_file_name();
+    let Some(folder) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else {
+        return PathBuf::from("Frameworks");
+    };
+    let installed = [folder.join("../Frameworks"), folder.join("helper"), folder.join("../lib/DigUp/helper"), folder.clone()];
+    if let Some(found) = installed.iter().find(|dir| dir.join(name).is_file()) {
+        return found.clone();
+    }
+    folder.ancestors().take(6).map(|up| up.join("Vendor/pdfium/lib")).find(|dir| dir.join(name).is_file())
+        .unwrap_or_else(|| folder.join("../Frameworks"))
+}
+
+fn pdfium_file_name() -> &'static str {
+    if cfg!(windows) { "pdfium.dll" } else if cfg!(target_os = "macos") { "libpdfium.dylib" } else { "libpdfium.so" }
+}
+
 /// The folder the Rust engine's indexes are in: below the app's own index folder, never beside it, so that no file is
 /// in both engines' hands.
 pub fn text_index(index: &std::path::Path) -> PathBuf {
@@ -199,6 +224,12 @@ mod tests {
         let options = parse(Os::Mac, &["--engine", "/x/engine"]).unwrap();
         assert_eq!(options.engine, PathBuf::from("/x/engine"));
         assert_ne!(parse(Os::Mac, &[]).unwrap().engine, parse(Os::Mac, &[]).unwrap().helper);
+    }
+
+    #[test]
+    fn pdfium_may_be_named_and_the_default_names_a_folder_either_way() {
+        assert_eq!(parse(Os::Mac, &["--pdfium", "/x/lib"]).unwrap().pdfium, PathBuf::from("/x/lib"));
+        assert!(!parse(Os::Mac, &[]).unwrap().pdfium.as_os_str().is_empty());
     }
 
     #[test]

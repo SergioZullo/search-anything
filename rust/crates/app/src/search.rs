@@ -832,6 +832,9 @@ impl Searcher {
                 (None, _) => "name",
                 (Some(_), "code") if info.path.ends_with(".ipynb") => "cells",
                 (Some(_), "code") => "lines",
+                // A PDF's stretch is a page. Swift's `page_image` (a picture of the page was embedded) is not made: see
+                // DECISIONS, the Rust engine embeds the page's words.
+                (Some(_), "pdf") => "page",
                 (Some(_), _) => "chunk",
             };
             let mut snippet = keyword.and_then(|(_, w)| {
@@ -863,9 +866,10 @@ impl Searcher {
                 z: semantic.map(|s| s.0),
                 cosine: semantic.map(|s| s.1),
                 keyword_rank: keyword.map(|(r, _)| r),
-                // Code: the first line. A document: the number of the chunk, counting from 1, as the original keeps it.
+                // Code: the first line. A PDF: the page (stored as the stretch's first line, since pages can be skipped).
+                // A document: the number of the chunk, counting from 1, as the original keeps it.
                 loc: stretch.as_ref().map(|s| {
-                    if is_code_stretch {
+                    if is_code_stretch || info.kind == "pdf" {
                         f64::from(s.first_line)
                     } else {
                         f64::from(s.ordinal) + 1.0
@@ -1099,6 +1103,8 @@ fn fill_info(
         if let (Some(repo), _) = engine::cut::place_of(&hit.path, home) {
             hit.info.insert("repo".into(), repo);
         }
+    } else if hit.kind == "pdf" {
+        hit.info.insert("pages".into(), stretches.to_string());
     } else {
         hit.info.insert("chunks".into(), stretches.to_string());
     }

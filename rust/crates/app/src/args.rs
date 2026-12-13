@@ -28,6 +28,7 @@ const VALUED: &[&str] = &[
     "--roots",
     "--threads",
     "--max-restarts",
+    "--pdfium",
 ];
 /// Options that may repeat.
 const REPEATED: &[&str] = &[

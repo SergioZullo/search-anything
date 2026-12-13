@@ -19,7 +19,8 @@ commands:
   count           what a crawl would keep, as JSON
   estimate        files to index and a rough time, as JSON
 folders: words after the command are folders; --code-root, --config <json|file>, --limits <json|file>
-every command needs --index; the model comes from --models or DIGUP_MODELS";
+every command needs --index; the model comes from --models or DIGUP_MODELS; --pdfium <folder> says where PDFium is
+(default: Vendor/pdfium/lib above the program)";
 
 fn run() -> Result<i32> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +34,10 @@ fn run() -> Result<i32> {
         return Ok(app::docworker::serve(rest));
     }
     let args = Args::parse(rest)?;
+    // Where PDFium is, for the workers that read PDFs (`docworker`).
+    if let Some(dir) = args.value("--pdfium") {
+        app::docworker::set_pdfium_dir(dir.into());
+    }
     let sink: Arc<dyn Sink> = Arc::new(Stdout::default());
     match command.as_str() {
         "index-service" => {

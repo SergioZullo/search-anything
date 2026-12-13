@@ -23,6 +23,14 @@
 //! past [`WALL_LIMIT`], less memory left than the cap, a SIGKILL that was not ours, no program to start) is `Later`: the
 //! file stays pending and is read at a later sync.
 //!
+//! **PDFs** go through the same worker, in a mode of its own: `extract pdf <milliseconds> <pdfium> <from> <to>`, the pages
+//! `from..to` (0-based) of the file given as stdin, answered as one frame tagged `P` ([`PdfPages`]). A PDF is read in steps of
+//! [`pdf::PDF_STEP`] pages, one worker for each, so that the processor limit holds a step and not the whole file (a page
+//! read by Apple Vision takes up to 0.8 s: 30 of them are 24 s, so a step may use 30 s and 2 s a page, at most 90 s: see
+//! [`pdf_cpu_limit`]); it is looked at every [`PDF_POLL`] (10 ms) and held to [`PDF_MEMORY_CAP`] (256 MiB), which with the
+//! frame the parent holds ([`PDF_PARENT_HOLD`]) and the overshoot ([`PDF_OVERSHOOT`]) keeps the whole process under 400 MB. The indexer keeps the steps in memory and stores them
+//! together, in one commit, so a file is never half stored; what a later step that fails costs is in `Indexer::read_pdf`.
+//!
 //! Every queue and buffer here has a size written beside it: the file (never held by the parent; the worker's buffer is
 //! 64 KiB, and the zip reader's own limits hold what it takes), the frame (a header of 5 bytes, then a body of at most
 //! [`MAX_TEXT_BYTES`], or [`MAX_ERROR_BYTES`] for an error, in one `Vec` of exactly that length, read by one thread),
@@ -77,6 +85,70 @@ const BASE_NEED: u64 = 8 << 20;
 /// that and treats more as a worker that is not speaking our protocol.
 pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
+/// The most memory a PDF's worker may use. A scan read by Apple Vision peaked at 85 MB (`/usr/bin/time -l`, 2026-12-13,
+/// the one-page Scan of the testbed, release build; Vision is most of it) and a worker that renders a page at the
+/// 2000-pixel limit holds up to 44 MB of bitmaps besides (`pdf::MAX_BITMAP_BYTES`): 256 MiB is well above both.
+///
+/// It is also what fits the whole process under its 400 MB limit, which an earlier 320 MiB did not: while the worker
+/// lives the process holds its own use (66 MB at most with the encoder let go, measured on the text bomb 2026-12-13),
+/// the frame it hears and the strings made of it ([`PDF_PARENT_HOLD`], 36 MiB at most), and the worker can pass its cap
+/// by what it allocates between two looks ([`PDF_OVERSHOOT`], measured on the bomb). 66 + 36 + 256 + the overshoot stays
+/// under 400 MiB (see `pdf_memory_cap`, which takes the rest from a limit that is lower or an own use that is higher).
+/// The audit's text bomb (21 KB, 20 million letters on one page) took PDFium 6.6 GB.
+pub const PDF_MEMORY_CAP: u64 = 256 << 20;
+
+/// How often a PDF's worker is looked at: five times as often as a document's ([`POLL`]), since the bomb allocates about
+/// 1.5 GB a second and every 50 ms it is not looked at is about 75 MB past the cap. A look costs one system call.
+pub const PDF_POLL: Duration = Duration::from_millis(10);
+
+/// The most a PDF's worker was seen to be over [`PDF_MEMORY_CAP`] (peak footprint, looked at every 2 ms, killed by a
+/// look every [`PDF_POLL`]) on the text bomb: see the test `the_bomb_is_killed_before_it_passes_its_cap_by_more_than_the_overshoot`
+/// for the measurement. Seven runs on 2026-12-13 (Apple silicon, release engine, the test run at utility priority) passed the
+/// cap by 2, 2, 6, 9, 10, 12 and 16 MiB; 32 MiB is twice the worst, which is as far as 66 + 36 + 256 + 32 = 390 MiB leaves
+/// room under 400.
+pub const PDF_OVERSHOOT: u64 = 32 << 20;
+
+/// What the process holds while a PDF's worker lives, beyond its own use before it: the frame it hears (at most
+/// [`MAX_PDF_FRAME_BYTES`]) and the strings that are made of it, which the parent has one of each of at the same time.
+pub const PDF_PARENT_HOLD: u64 = 2 * (MAX_PDF_FRAME_BYTES as u64);
+
+/// How much memory a PDF's worker may use for a process held to `limit_bytes` that uses `own_bytes` now: what is left of
+/// the limit after the frame it will hold ([`PDF_PARENT_HOLD`]) and the overshoot ([`PDF_OVERSHOOT`]), at most
+/// [`PDF_MEMORY_CAP`]. As for [`memory_cap`], a kill at less than the whole cap is not a verdict.
+pub fn pdf_memory_cap(limit_bytes: u64, own_bytes: Option<u64>) -> u64 {
+    match own_bytes {
+        Some(own) => limit_bytes
+            .saturating_sub(own)
+            .saturating_sub(PDF_PARENT_HOLD + PDF_OVERSHOOT)
+            .min(PDF_MEMORY_CAP),
+        None => PDF_MEMORY_CAP,
+    }
+}
+
+/// What a PDF worker needs beside the file: rendered pages (the largest, 2000 pixels, takes 44 MB at its peak). Vision
+/// is added where it exists ([`VISION_NEED`]).
+const PDF_RENDER_NEED: u64 = 48 << 20;
+
+/// What Apple Vision adds to a worker that reads one page with it: measured about 120 MB beyond the same worker without
+/// it (2026-12-13). It is counted for every PDF where Vision exists, since nothing says before the first page is read
+/// whether one of its pages is a picture.
+const VISION_NEED: u64 = 128 << 20;
+
+/// The most text a PDF may leave behind in this process, over all its steps: the same 32 MiB the text of any document is
+/// cut at ([`MAX_TEXT_BYTES`]). Real books are a tenth of it (5,000 dense pages of 3 KB are 15 MB). A PDF that passes it
+/// keeps the pages before and says where it stopped.
+pub const MAX_PDF_TEXT_BYTES: usize = 32 << 20;
+
+/// The largest PDF that is read: PDFium asks for the blocks of the file it needs, and the parent hashes it through a
+/// buffer, so the size costs nothing; 2 GiB is a sanity bound as for a zip. Swift has none.
+pub const MAX_PDF_FILE_BYTES: u64 = 2 << 30;
+
+/// The most bytes of one PDF frame: the crate stops a call after the page that passed `pdf::MAX_CALL_TEXT_BYTES`
+/// (16 MiB), so at most that and two more pages of `pdf::MAX_PAGE_TEXT_BYTES` (a page's text and its glyph-order text),
+/// the title (1 KiB) and 13 bytes for each of at most 200 pages, in a buffer of exactly the length the header gives.
+pub const MAX_PDF_FRAME_BYTES: usize =
+    pdf::MAX_CALL_TEXT_BYTES + 2 * pdf::MAX_PAGE_TEXT_BYTES + (8 << 10);
+
 /// The most of a reader's error that is kept (its words are a sentence).
 pub const MAX_ERROR_BYTES: usize = 4096;
 
@@ -96,6 +168,7 @@ const READ_BUFFER: usize = 64 << 10;
 /// The size limit for a file of this type.
 pub fn file_limit(extension: &str) -> u64 {
     match extension {
+        "pdf" => MAX_PDF_FILE_BYTES,
         "html" | "htm" | "rtf" => MAX_WHOLE_FILE_BYTES,
         _ => MAX_ZIP_FILE_BYTES,
     }
@@ -185,9 +258,14 @@ pub enum Outcome {
 /// least: a caller that has less room than the file needs ([`is_short_of_room`]) defers the file and does not start a
 /// worker that would take the process past its limit.
 pub fn memory_cap(limit_bytes: u64, own_bytes: Option<u64>) -> u64 {
+    memory_cap_of(limit_bytes, own_bytes, MEMORY_CAP)
+}
+
+/// [`memory_cap`] for a worker whose whole cap is `whole` (a PDF's is [`PDF_MEMORY_CAP`]).
+pub fn memory_cap_of(limit_bytes: u64, own_bytes: Option<u64>, whole: u64) -> u64 {
     match own_bytes {
-        Some(own) => limit_bytes.saturating_sub(own).min(MEMORY_CAP),
-        None => MEMORY_CAP,
+        Some(own) => limit_bytes.saturating_sub(own).min(whole),
+        None => whole,
     }
 }
 
@@ -228,6 +306,30 @@ pub fn need_of(extension: &str, file: &std::fs::File) -> u64 {
     let _ = at.seek(SeekFrom::Start(0));
     need.saturating_add(BASE_NEED).min(MEMORY_CAP)
 }
+
+/// The room a PDF's step needs in a process held to its limit: what the worker is expected to take, at most
+/// [`PDF_MEMORY_CAP`] (the worker, a rendered page and, on the Mac, Apple Vision; the file's size is not in it: PDFium reads
+/// the blocks it needs), and what the process holds while it lives ([`PDF_PARENT_HOLD`]) and may be passed by
+/// ([`PDF_OVERSHOOT`]).
+pub fn pdf_need() -> u64 {
+    let vision = if pdf::ocr_available() { VISION_NEED } else { 0 };
+    (BASE_NEED + PDF_RENDER_NEED + vision).min(PDF_MEMORY_CAP) + PDF_PARENT_HOLD + PDF_OVERSHOOT
+}
+
+/// The processor time a worker may use to read `pages` pages of a PDF, which a document's [`CPU_LIMIT`] (30 s for the
+/// file) does not suit: `base` (a document's) and two seconds a page, at most [`PDF_CPU_MAX`] (or `base` if that is
+/// more). A page read by Apple Vision takes 0.68 s (the Scan of the testbed, 2026-12-13, release build, Apple silicon) to
+/// 0.8 s (the audit's figure for a slower page) of processor time with its render: two seconds is 2.5
+/// times the larger, and with the 30 s of `base` a full step of 30 scanned pages may use 90 s, 3.75 times the 24 s it
+/// takes, so a slower Mac does not fail a sound scanned book for good. What loops without end is still cut: at the
+/// most in 90 s of processor time, which the wall clock ([`WALL_LIMIT`], 300 s) leaves room for.
+pub fn pdf_cpu_limit(base: Duration, pages: usize) -> Duration {
+    let per_page = Duration::from_secs(2);
+    (base + per_page * u32::try_from(pages).unwrap_or(u32::MAX)).min(PDF_CPU_MAX.max(base))
+}
+
+/// The most processor time a step of a PDF may use ([`pdf_cpu_limit`]).
+pub const PDF_CPU_MAX: Duration = Duration::from_secs(90);
 
 /// The words stored for a file whose worker used more processor time than allowed.
 pub fn took_too_long(time: Duration) -> String {
@@ -284,20 +386,48 @@ pub fn run(
     memory: u64,
     cancel: &dyn Fn() -> bool,
 ) -> Outcome {
+    let args = [extension.to_owned()];
+    match supervise(config, &args, input, memory, MEMORY_CAP, POLL, cancel) {
+        Supervised::Frame(tag, body) => {
+            decode(tag, body).unwrap_or_else(|| Outcome::Failed(STOPPED_WORDS.into()))
+        }
+        Supervised::Verdict(outcome) => outcome,
+    }
+}
+
+/// What came of a worker: the frame it answered with, or what is to be said of the file instead.
+enum Supervised {
+    Frame(u8, Vec<u8>),
+    Verdict(Outcome),
+}
+
+/// Starts the worker (`extract <args>`), gives it `input` as its stdin and holds it to the limits. `whole` is the
+/// memory cap at which a kill is a verdict about the file.
+fn supervise(
+    config: &Config,
+    args: &[String],
+    input: std::fs::File,
+    memory: u64,
+    whole: u64,
+    poll: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> Supervised {
     let deadline = config.wall + SELF_DEADLINE_SLACK;
     let mut command = Command::new(&config.program);
     command
         .arg(COMMAND)
-        .arg(extension)
+        .arg(&args[0])
         .arg(deadline.as_millis().to_string())
+        .args(&args[1..])
         .envs(config.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    let later = |why: String| Supervised::Verdict(Outcome::Later(why));
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return Outcome::Later(format!(
+            return later(format!(
                 "couldn't start the reader ({}): {e}",
                 config.program.display()
             ));
@@ -305,7 +435,7 @@ pub fn run(
     };
     let Some(stdout) = child.stdout.take() else {
         end(&mut child);
-        return Outcome::Later("couldn't start the reader: no pipe".into());
+        return later("couldn't start the reader: no pipe".into());
     };
     let pid = child.id();
     let started = Instant::now();
@@ -317,7 +447,7 @@ pub fn run(
         });
         let mut why: Option<Why> = None;
         let heard = loop {
-            match rx.recv_timeout(POLL) {
+            match rx.recv_timeout(poll) {
                 Ok(heard) => break heard,
                 Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) => {
@@ -345,35 +475,36 @@ pub fn run(
         let status = finish(&mut child, why.is_some());
         (heard, why, status)
     });
+    let verdict = |outcome: Outcome| Supervised::Verdict(outcome);
     match why {
-        Some(Why::Cpu) => return Outcome::Failed(took_too_long(config.cpu)),
-        Some(Why::Memory) if memory >= MEMORY_CAP => {
-            return Outcome::Failed(needed_too_much(memory));
+        Some(Why::Cpu) => return verdict(Outcome::Failed(took_too_long(config.cpu))),
+        Some(Why::Memory) if memory >= whole => {
+            return verdict(Outcome::Failed(needed_too_much(memory)));
         }
         Some(Why::Memory) => {
-            return Outcome::Later(format!(
+            return later(format!(
                 "needed more than the {} MB that were free to read",
                 memory >> 20
             ));
         }
         Some(Why::Wall) => {
-            return Outcome::Later(format!(
+            return later(format!(
                 "the reader was still going after {} seconds",
                 config.wall.as_secs()
             ));
         }
-        Some(Why::Stop) => return Outcome::Stopped,
+        Some(Why::Stop) => return verdict(Outcome::Stopped),
         None => {}
     }
     match (heard, status) {
         (Some(Heard::Frame(tag, body)), Some(status)) if status.success() => {
-            decode(tag, body).unwrap_or_else(|| Outcome::Failed(STOPPED_WORDS.into()))
+            Supervised::Frame(tag, body)
         }
         (Some(Heard::Nonsense), Some(status)) if status.success() => {
-            Outcome::Failed(STOPPED_WORDS.into())
+            verdict(Outcome::Failed(STOPPED_WORDS.into()))
         }
-        (_, Some(status)) => ended_badly(status),
-        (_, None) => Outcome::Later("the reader could not be waited for".into()),
+        (_, Some(status)) => verdict(ended_badly(status)),
+        (_, None) => later("the reader could not be waited for".into()),
     }
 }
 
@@ -403,10 +534,10 @@ fn hear(mut from: impl Read) -> Option<Heard> {
     let mut head = [0u8; HEAD];
     from.read_exact(&mut head).ok()?;
     let len = usize::try_from(u32::from_le_bytes([head[1], head[2], head[3], head[4]])).ok()?;
-    let most = if head[0] == b'E' {
-        MAX_ERROR_BYTES
-    } else {
-        MAX_TEXT_BYTES
+    let most = match head[0] {
+        b'E' => MAX_ERROR_BYTES,
+        b'P' => MAX_PDF_FRAME_BYTES,
+        _ => MAX_TEXT_BYTES,
     };
     if len > most {
         return Some(Heard::Nonsense);
@@ -486,6 +617,235 @@ fn frame(tag: u8, text: &str, most: usize) -> Vec<u8> {
     out
 }
 
+// ----- PDFs ----------------------------------------------------------------------------------------------------------
+
+/// Where PDFium is, as the engine was told (`--pdfium`, see [`set_pdfium_dir`]).
+static PDFIUM_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The folder (or file) the PDFium library is loaded from, given on the command line. Set once, when the program starts;
+/// a second call is ignored.
+pub fn set_pdfium_dir(dir: PathBuf) {
+    let _ = PDFIUM_DIR.set(dir);
+}
+
+/// Where PDFium is: what [`set_pdfium_dir`] was given, else (a program built and run in this repository) `Vendor/pdfium/lib`
+/// found by walking up from the program, as the shell finds its engine. None when there is none: a PDF then waits.
+pub fn pdfium_dir() -> Option<PathBuf> {
+    if let Some(dir) = PDFIUM_DIR.get() {
+        return Some(dir.clone());
+    }
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|up| up.join("Vendor/pdfium/lib"))
+        .find(|lib| lib.join(pdf::library_file_name()).is_file())
+}
+
+/// One page as the worker read it. `text` is what is stored for the page, for keywords and for the meaning: the text
+/// layer, or Vision's reading of the page when that was longer, or (a text layer in glyph order, Bengali) the layer as it
+/// is, which is the one case the words stored are not words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfPage {
+    /// From 1.
+    pub number: u32,
+    /// The page's words.
+    pub text: String,
+    /// The page was read as a picture: a scan, or a page that is mostly one.
+    pub image: bool,
+    /// `text` is Vision's reading.
+    pub ocr: bool,
+    /// `text` is a layer in glyph order.
+    pub garbled: bool,
+}
+
+/// What a worker read of one step of a PDF.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PdfPages {
+    /// Pages in the file.
+    pub total: u32,
+    /// The /Title, if the file has one that is not empty.
+    pub title: Option<String>,
+    /// The pages, in order; a page that would not load or render is not among them.
+    pub pages: Vec<PdfPage>,
+    /// 0-based page the worker stopped before because it had handed over enough text; the step goes on from there.
+    pub next: Option<u32>,
+}
+
+/// What came of one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfOutcome {
+    /// What the step read.
+    Pages(PdfPages),
+    /// A verdict about the file, as for [`Outcome::Failed`].
+    Failed(String),
+    /// Nothing is known about the file, as for [`Outcome::Later`].
+    Later(String),
+    /// The indexer was told to stop.
+    Stopped,
+}
+
+/// Reads pages `from..to` (0-based, at most [`pdf::PDF_STEP`] of them: the processor limit is made for a step) of `input`,
+/// the open PDF, in a worker, held as [`run`] holds one but with [`PDF_MEMORY_CAP`] as the whole cap. `pdfium` is where
+/// the library is.
+pub fn run_pdf(
+    config: &Config,
+    input: std::fs::File,
+    pdfium: &std::path::Path,
+    pages: std::ops::Range<usize>,
+    memory: u64,
+    cancel: &dyn Fn() -> bool,
+) -> PdfOutcome {
+    let args = [
+        "pdf".to_owned(),
+        pdfium.display().to_string(),
+        pages.start.to_string(),
+        pages.end.to_string(),
+    ];
+    // The processor limit is for the step: more pages, more time (see `pdf_cpu_limit`).
+    let config = Config {
+        cpu: pdf_cpu_limit(config.cpu, pages.len()),
+        ..config.clone()
+    };
+    match supervise(
+        &config,
+        &args,
+        input,
+        memory,
+        PDF_MEMORY_CAP,
+        PDF_POLL,
+        cancel,
+    ) {
+        Supervised::Frame(b'P', body) => decode_pdf(&body)
+            .map(PdfOutcome::Pages)
+            .unwrap_or_else(|| PdfOutcome::Failed(STOPPED_WORDS.into())),
+        Supervised::Frame(tag, body) => match decode(tag, body) {
+            Some(Outcome::Failed(words)) => PdfOutcome::Failed(words),
+            _ => PdfOutcome::Failed(STOPPED_WORDS.into()),
+        },
+        Supervised::Verdict(Outcome::Failed(words)) => PdfOutcome::Failed(words),
+        Supervised::Verdict(Outcome::Later(words)) => PdfOutcome::Later(words),
+        Supervised::Verdict(Outcome::Stopped) => PdfOutcome::Stopped,
+        Supervised::Verdict(Outcome::Text(_)) => PdfOutcome::Failed(STOPPED_WORDS.into()),
+    }
+}
+
+const NO_NEXT: u32 = u32::MAX;
+
+/// The frame body of a step: `total`, `next` (or [`NO_NEXT`]), the title (length, bytes), the pages (count, then for each
+/// its number, a byte of flags, the text's length and bytes), all numbers 4 bytes little endian.
+fn encode_pdf(read: &PdfPages) -> Vec<u8> {
+    let mut out = Vec::new();
+    let put = |out: &mut Vec<u8>, n: usize| {
+        out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes())
+    };
+    out.extend_from_slice(&read.total.to_le_bytes());
+    out.extend_from_slice(&read.next.unwrap_or(NO_NEXT).to_le_bytes());
+    let title = read.title.as_deref().unwrap_or("");
+    put(&mut out, title.len());
+    out.extend_from_slice(title.as_bytes());
+    put(&mut out, read.pages.len());
+    for page in &read.pages {
+        out.extend_from_slice(&page.number.to_le_bytes());
+        out.push(u8::from(page.image) | u8::from(page.ocr) << 1 | u8::from(page.garbled) << 2);
+        put(&mut out, page.text.len());
+        out.extend_from_slice(page.text.as_bytes());
+    }
+    out
+}
+
+/// A cursor over a frame body that says `None` instead of reading past its end.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+    fn number(&mut self) -> Option<u32> {
+        self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+    fn text(&mut self) -> Option<String> {
+        let len = usize::try_from(self.number()?).ok()?;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+}
+
+/// What [`encode_pdf`] wrote, or `None` for anything else: a worker that does not speak our protocol is not believed.
+fn decode_pdf(body: &[u8]) -> Option<PdfPages> {
+    let mut at = Cursor(body);
+    let total = at.number()?;
+    let next = at.number()?;
+    let title = at.text()?;
+    let count = usize::try_from(at.number()?).ok()?;
+    // A page takes at least 9 bytes: a count that the body could not hold is nonsense, and must not size a `Vec`.
+    if count > body.len() / 9 {
+        return None;
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let number = at.number()?;
+        let flags = *at.take(1)?.first()?;
+        pages.push(PdfPage {
+            number,
+            image: flags & 1 != 0,
+            ocr: flags & 2 != 0,
+            garbled: flags & 4 != 0,
+            text: at.text()?,
+        });
+    }
+    at.0.is_empty().then_some(PdfPages {
+        total,
+        title: (!title.is_empty()).then_some(title),
+        pages,
+        next: (next != NO_NEXT).then_some(next),
+    })
+}
+
+/// The worker's side of a PDF: reads the pages `from..to` of `file` and answers with one frame. `None` for a library
+/// that would not load (the machine's trouble, not the file's: no frame, exit 1).
+fn serve_pdf(file: std::fs::File, library: &str, from: usize, to: usize) -> Option<Vec<u8>> {
+    let reader = match pdf::PdfReader::load(std::path::Path::new(library)) {
+        Ok(reader) => reader,
+        Err(_) => return None,
+    };
+    let mut read = PdfPages::default();
+    let mut request = pdf::Request::new(from..to);
+    request.ocr = true;
+    let outcome = reader.read_pages_of(file, &request, |page| {
+        let garbled = page.garbled.is_some();
+        read.pages.push(PdfPage {
+            number: u32::try_from(page.number).unwrap_or(u32::MAX),
+            image: page.image.is_some(),
+            ocr: page.ocr,
+            garbled,
+            text: page.garbled.unwrap_or(page.text),
+        });
+    });
+    match outcome {
+        Ok(outcome) => {
+            read.total = u32::try_from(outcome.total).unwrap_or(u32::MAX);
+            read.title = outcome.title;
+            read.next = match outcome.stopped {
+                Some(pdf::Stopped::TextLimit { next }) => u32::try_from(next).ok(),
+                None => None,
+            };
+            let body = encode_pdf(&read);
+            if body.len() > MAX_PDF_FRAME_BYTES {
+                return Some(error_frame("unreadable: more text than is read"));
+            }
+            let mut out = Vec::with_capacity(HEAD + body.len());
+            out.push(b'P');
+            out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&body);
+            Some(out)
+        }
+        Err(pdf::PdfError::Library(_)) => None,
+        Err(error) => Some(error_frame(&error.to_string())),
+    }
+}
+
 // ----- the worker --------------------------------------------------------------------------------------------------
 
 /// The worker: `extract <extension> <milliseconds>`. Takes the document as its stdin (a regular file, open; anything else
@@ -509,8 +869,21 @@ pub fn serve(args: &[String]) -> i32 {
         args.first(),
         args.get(1).and_then(|ms| ms.parse::<u64>().ok()),
     ) else {
-        eprintln!("usage: extract <extension> <milliseconds>");
+        eprintln!("usage: extract <extension> <milliseconds> [pdf: <pdfium> <from> <to>]");
         return 2;
+    };
+    // A PDF's worker is also told where the library is and which pages (0-based, from..to).
+    let pdf_job = if extension == "pdf" {
+        let number = |at: usize| args.get(at).and_then(|n| n.parse::<usize>().ok());
+        match (args.get(2), number(3), number(4)) {
+            (Some(library), Some(from), Some(to)) => Some((library.clone(), from, to)),
+            _ => {
+                eprintln!("usage: extract pdf <milliseconds> <pdfium> <from> <to>");
+                return 2;
+            }
+        }
+    } else {
+        None
     };
     let parent = std::os::unix::process::parent_id();
     let deadline = Duration::from_millis(milliseconds);
@@ -535,6 +908,16 @@ pub fn serve(args: &[String]) -> i32 {
         return 1;
     };
     let file = std::fs::File::from(owned);
+    if let Some((library, from, to)) = pdf_job {
+        return match file.metadata() {
+            Ok(meta) if meta.is_file() => match serve_pdf(file, &library, from, to) {
+                Some(frame) => write_frame(&frame),
+                None => 1,
+            },
+            Ok(_) => write_frame(&error_frame("unreadable: not a regular file")),
+            Err(_) => 1,
+        };
+    }
     let frame = match file.metadata() {
         Ok(meta) if meta.is_file() => {
             #[cfg(debug_assertions)]
@@ -797,6 +1180,118 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    fn page(number: u32, text: &str) -> PdfPage {
+        PdfPage {
+            number,
+            text: text.into(),
+            image: false,
+            ocr: false,
+            garbled: false,
+        }
+    }
+
+    #[test]
+    fn a_pdf_step_survives_the_frame() {
+        let read = PdfPages {
+            total: 120,
+            title: Some("Harbour log".into()),
+            pages: vec![
+                page(1, "one"),
+                PdfPage {
+                    image: true,
+                    ocr: true,
+                    ..page(3, "three \u{e9}")
+                },
+                PdfPage {
+                    garbled: true,
+                    ..page(4, "")
+                },
+            ],
+            next: Some(4),
+        };
+        assert_eq!(decode_pdf(&encode_pdf(&read)), Some(read));
+        let bare = PdfPages::default();
+        assert_eq!(decode_pdf(&encode_pdf(&bare)), Some(bare));
+    }
+
+    #[test]
+    fn a_pdf_frame_that_is_cut_padded_or_lies_about_its_pages_is_not_believed() {
+        let body = encode_pdf(&PdfPages {
+            total: 2,
+            pages: vec![page(1, "one"), page(2, "two")],
+            ..PdfPages::default()
+        });
+        assert!(decode_pdf(&body[..body.len() - 1]).is_none());
+        assert!(decode_pdf(&[body.clone(), vec![0]].concat()).is_none());
+        // A count of four billion pages in a body of 20 bytes must not size anything.
+        let mut lying = body.clone();
+        lying[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_pdf(&lying).is_none());
+        // Text that is not text.
+        let mut bad = encode_pdf(&PdfPages {
+            pages: vec![page(1, "x")],
+            ..PdfPages::default()
+        });
+        let last = bad.len() - 1;
+        bad[last] = 0xFF;
+        assert!(decode_pdf(&bad).is_none());
+    }
+
+    #[test]
+    fn a_pdf_frame_may_be_as_big_as_the_crates_call_and_no_bigger() {
+        const { assert!(pdf::MAX_CALL_TEXT_BYTES + 2 * pdf::MAX_PAGE_TEXT_BYTES < MAX_PDF_FRAME_BYTES) };
+        const { assert!(MAX_PDF_FRAME_BYTES < 2 * pdf::MAX_CALL_TEXT_BYTES) };
+        let mut head = vec![b'P'];
+        head.extend_from_slice(&(MAX_PDF_FRAME_BYTES as u32 + 1).to_le_bytes());
+        assert!(matches!(hear(&head[..]), Some(Heard::Nonsense)));
+    }
+
+    #[test]
+    fn a_pdfs_processor_time_grows_with_its_step_up_to_a_most_and_is_at_least_two_and_a_half_times_the_measured_cost()
+     {
+        let base = CPU_LIMIT;
+        assert_eq!(pdf_cpu_limit(base, 1), Duration::from_secs(32));
+        assert_eq!(pdf_cpu_limit(base, 30), PDF_CPU_MAX);
+        assert_eq!(pdf_cpu_limit(base, 500), PDF_CPU_MAX);
+        // A limit already higher than the most is not lowered.
+        assert_eq!(
+            pdf_cpu_limit(Duration::from_secs(120), 30),
+            Duration::from_secs(120)
+        );
+        // 0.8 s a page (Vision and the render, measured) with a margin of at least 2.5, for the steps there are.
+        for pages in 1..=pdf::PDF_STEP {
+            let need = Duration::from_millis(800) * pages as u32;
+            assert!(
+                pdf_cpu_limit(base, pages) >= need.mul_f64(2.5),
+                "{pages} pages"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pdf_needs_the_worker_a_rendered_page_and_vision_where_it_is_and_stays_under_its_cap() {
+        let need = pdf_need();
+        let held = PDF_PARENT_HOLD + PDF_OVERSHOOT;
+        assert!(need >= BASE_NEED + PDF_RENDER_NEED + held);
+        let vision_need = BASE_NEED + PDF_RENDER_NEED + VISION_NEED + held;
+        assert_eq!(need >= vision_need, pdf::ocr_available());
+        assert!(need <= PDF_MEMORY_CAP + held);
+        // A process held to 400 MiB with the 66 MB it was seen to use (the encoder let go) has room for the whole cap, the
+        // frame it holds and the overshoot, and it is not past the limit with them: the worker's cap plus those fits.
+        let own = 66 << 20;
+        assert_eq!(pdf_memory_cap(400 << 20, Some(own)), PDF_MEMORY_CAP);
+        assert!(own + PDF_PARENT_HOLD + PDF_MEMORY_CAP + PDF_OVERSHOOT <= 400 << 20);
+        // With less room the cap is what is left after the frame and the overshoot, never more than the cap.
+        assert_eq!(
+            pdf_memory_cap(400 << 20, Some(200 << 20)),
+            (200 << 20) - held
+        );
+        assert_eq!(pdf_memory_cap(100 << 20, Some(200 << 20)), 0);
+        assert_eq!(pdf_memory_cap(400 << 20, None), PDF_MEMORY_CAP);
+        // A step's polls are the cheap ones, and the bomb allocates what it does in fewer than one of the documents'.
+        assert!(PDF_POLL < POLL);
     }
 
     #[test]

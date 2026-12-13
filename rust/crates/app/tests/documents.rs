@@ -885,9 +885,10 @@ fn the_worker_reads_a_document_through_its_pipes() {
 #[test]
 fn a_worker_asked_for_a_type_it_does_not_read_says_so_and_does_not_fail() {
     let config = worker(false);
-    let (_keep, input) = file_of(b"%PDF");
-    let outcome = docworker::run(&config, "pdf", input, docworker::MEMORY_CAP, &|| false);
-    assert_eq!(outcome, Outcome::Failed("unsupported type: pdf".into()));
+    // (A PDF is read by its own mode of the worker, `docworker::run_pdf`, so it is not the example any more.)
+    let (_keep, input) = file_of(b"x");
+    let outcome = docworker::run(&config, "xyz", input, docworker::MEMORY_CAP, &|| false);
+    assert_eq!(outcome, Outcome::Failed("unsupported type: xyz".into()));
 }
 
 #[cfg(debug_assertions)]

@@ -212,6 +212,7 @@ def mac_swift_guard():
 def write_mac(out):
     mac_swift_guard()
     llama = VENDOR / "llama.cpp"
+    pdfium = VENDOR / "pdfium"
     parts = [
         "Search Anything for the Mac includes code from these projects, under their own licenses. Thank you.",
         "",
@@ -223,13 +224,19 @@ def write_mac(out):
         "and at the current one).",
         "",
         "The Swift helper (digup) links Apple's own frameworks and SQLite from macOS, and no other library; the Rust "
-        "engine and the app's window are built from the crates listed last.",
+        "engine loads PDFium (Contents/Frameworks) to read PDFs when the person chooses it for them; the Rust engine "
+        "and the app's window are built from the crates listed last.",
         "",
         section("DigUp", need(ROOT / "LICENSE")),
         section("llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), the embedding runtime, with one small "
                 "change in scripts/llama.cpp-no-logits.patch, linked into both helpers",
                 need(llama / "LICENSE"),
                 *[f"{path.name}:\n\n{read(path)}" for path in sorted((llama / "licenses").glob("*")) if path.is_file()]),
+        section("PDFium (https://pdfium.googlesource.com/pdfium/), built by Benoit Blanchon's pdfium-binaries "
+                "(https://github.com/bblanchon/pdfium-binaries), loaded by the Rust engine to read PDFs (libpdfium.dylib "
+                "in Contents/Frameworks); it includes the libraries whose licenses follow",
+                need(pdfium / "LICENSE"),
+                *[f"{path.name}:\n\n{read(path)}" for path in sorted((pdfium / "licenses").glob("*")) if path.is_file()]),
         rust_section("mac"),
     ]
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")

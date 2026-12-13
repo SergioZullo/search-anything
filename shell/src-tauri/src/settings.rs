@@ -63,6 +63,10 @@ pub struct Settings {
     /// gives them back to the original engine. In the settings file as `documentsEngine`. No control for it yet; it would
     /// sit in Settings → Folders, beside the file types to leave out, and call `set_documents_engine`.
     pub documents_engine: DocumentsEngine,
+    /// Which engine reads PDFs: "swift" (the default: the original engine, which also embeds the pictures of pages) or
+    /// "rust" (the Rust engine reads their words, with the Mac's OCR for scans). In the settings file as `pdfEngine`. No
+    /// control for it yet; it would sit beside `documentsEngine` and call `set_pdf_engine`.
+    pub pdf_engine: PdfEngine,
     /// What indexing may use (memory, speed, threads, when the person is active, low power, battery), as the governor
     /// names them. The hours stay in `index_hours` above; the engine is given them from there.
     pub limits: governor::Limits,
@@ -75,6 +79,15 @@ pub enum DocumentsEngine {
     #[default]
     Rust,
     Swift,
+}
+
+/// Who reads PDFs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfEngine {
+    #[default]
+    Swift,
+    Rust,
 }
 
 /// `crawl::CodeTypes` with a default of its own (all), so that a settings file without it loads.

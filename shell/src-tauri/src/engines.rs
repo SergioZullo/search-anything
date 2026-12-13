@@ -18,30 +18,54 @@ impl Engine {
     }
 }
 
-use crate::settings::DocumentsEngine;
+use crate::settings::{DocumentsEngine, PdfEngine};
 use serde_json::Value;
 
 // MARK: Who owns a file
 
+/// What the person chose for the types that have a Rust reader and a Swift one: Office files, web pages and rich text
+/// (`documentsEngine`) and PDFs (`pdfEngine`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Owners {
+    pub documents: DocumentsEngine,
+    pub pdf: PdfEngine,
+}
+
+impl Owners {
+    pub fn of(settings: &Settings) -> Owners {
+        Owners { documents: settings.documents_engine, pdf: settings.pdf_engine }
+    }
+}
+
 /// The plain text types are the Rust engine's, in main folders, and so are the document types its readers cover
-/// (`crawl::DOCUMENT_TYPES`) unless the person gave documents back to the Swift engine. Everything else a main folder gives
-/// (PDF, `.doc`, pictures, sound, video) is the Swift engine's, until it is ported. Code is the Rust engine's, in code folders.
-pub fn rust_owns_extension(extension: &str, documents: DocumentsEngine) -> bool {
+/// (`crawl::DOCUMENT_TYPES`) unless the person gave documents back to the Swift engine, and PDFs when the person chose the
+/// Rust engine for them. Everything else a main folder gives (`.doc`, pictures, sound, video, and PDFs by default) is the
+/// Swift engine's, until it is ported. Code is the Rust engine's, in code folders.
+pub fn rust_owns_extension(extension: &str, owners: Owners) -> bool {
     let extension = extension.trim_start_matches('.').to_lowercase();
     crawl::PLAIN_TEXT_TYPES.contains(&extension.as_str())
-        || (documents == DocumentsEngine::Rust && crawl::DOCUMENT_TYPES.contains(&extension.as_str()))
+        || (owners.documents == DocumentsEngine::Rust && crawl::DOCUMENT_TYPES.contains(&extension.as_str()))
+        || (owners.pdf == PdfEngine::Rust && extension == crawl::PDF_TYPE)
+}
+
+/// The types the Rust engine reads besides plain text, as the person chose.
+pub fn rust_types(owners: Owners) -> Vec<&'static str> {
+    let documents: &[&str] = if owners.documents == DocumentsEngine::Rust { crawl::DOCUMENT_TYPES } else { &[] };
+    let pdf: &[&str] = if owners.pdf == PdfEngine::Rust { &[crawl::PDF_TYPE] } else { &[] };
+    documents.iter().chain(pdf).copied().collect()
 }
 
 /// What the Swift engine is told to leave to the Rust one: `--exclude-ext` for each.
-pub fn left_to_rust(documents: DocumentsEngine) -> Vec<String> {
-    let documents_types: &[&str] = if documents == DocumentsEngine::Rust { crawl::DOCUMENT_TYPES } else { &[] };
-    crawl::PLAIN_TEXT_TYPES.iter().chain(documents_types).map(|extension| (*extension).to_string()).collect()
+pub fn left_to_rust(owners: Owners) -> Vec<String> {
+    crawl::PLAIN_TEXT_TYPES.iter().copied().chain(rust_types(owners)).map(str::to_string).collect()
 }
 
 /// What the Rust engine is told to leave to the Swift one (hits it may still hold from before the person's choice, until
-/// it has pruned them): the document types, when the Swift engine reads them.
-pub fn left_to_swift(documents: DocumentsEngine) -> Vec<String> {
-    if documents == DocumentsEngine::Swift { crawl::DOCUMENT_TYPES.iter().map(|extension| (*extension).to_string()).collect() } else { Vec::new() }
+/// it has pruned them): the document types, when the Swift engine reads them, and PDFs by default.
+pub fn left_to_swift(owners: Owners) -> Vec<String> {
+    let documents: &[&str] = if owners.documents == DocumentsEngine::Swift { crawl::DOCUMENT_TYPES } else { &[] };
+    let pdf: &[&str] = if owners.pdf == PdfEngine::Swift { &[crawl::PDF_TYPE] } else { &[] };
+    documents.iter().chain(pdf).map(|extension| (*extension).to_string()).collect()
 }
 
 // MARK: Whose turn it is to index
@@ -187,11 +211,7 @@ pub fn rust_config(settings: &Settings, main: &[String], code: &[String]) -> cra
     // Folders skipped inside a main folder go in `main_excluded`, not as `/relative/` lines (those would be read against
     // every chosen folder). The crawl keeps the ones inside a main folder. The Swift engine gets the same list as `--exclude`.
     let mut config = crawl::Config {
-        main_types: crawl::PLAIN_TEXT_TYPES
-            .iter()
-            .chain(if settings.documents_engine == DocumentsEngine::Rust { crawl::DOCUMENT_TYPES } else { &[] })
-            .map(|extension| (*extension).to_string())
-            .collect(),
+        main_types: crawl::PLAIN_TEXT_TYPES.iter().copied().chain(rust_types(Owners::of(settings))).map(str::to_string).collect(),
         main: main.iter().map(PathBuf::from).collect(),
         main_excluded: settings.skipped.iter().map(PathBuf::from).collect(),
         excluded_patterns: patterns,
@@ -307,7 +327,7 @@ pub fn left_out_folders(lines: &[String], roots: &[PathBuf]) -> Vec<String> {
 /// what the list leaves out and the folders no engine walks (hidden ones, `node_modules`…). Over-careful on purpose: a `.json`
 /// counts, and the Swift engine will read nothing of it. The look is bounded (`LOOK_FOLDERS`, `LOOK_TIME`); when it can't
 /// finish the answer is yes.
-pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf], documents: DocumentsEngine) -> bool {
+pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf], owners: Owners) -> bool {
     let plan = app_list_plan(lines, roots, Vec::new());
     let (started, mut looked) = (Instant::now(), 0usize);
     let mut waiting: std::collections::VecDeque<PathBuf> = roots.iter().cloned().collect();
@@ -330,7 +350,7 @@ pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf], documents: Do
                 }
             } else if kind.is_file() {
                 let Some(extension) = crate::settings::extension_of(&name) else { continue };
-                if !rust_owns_extension(&extension, documents) && !left_out_by_list(&plan, &path) {
+                if !rust_owns_extension(&extension, owners) && !left_out_by_list(&plan, &path) {
                     return true;
                 }
             }
@@ -361,7 +381,7 @@ pub fn swift_index_arguments(settings: &Settings, main: &[String], prune: bool, 
     for folder in settings.skipped.iter().chain(listed_folders) {
         args.extend(["--exclude".to_string(), folder.clone()]);
     }
-    let mut types = left_to_rust(settings.documents_engine);
+    let mut types = left_to_rust(Owners::of(settings));
     types.extend(settings.skip_types.iter().cloned());
     types.extend(extension_lines(&ignore_lines(settings)));
     types.sort();
@@ -385,8 +405,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const RUST: DocumentsEngine = DocumentsEngine::Rust;
-    const SWIFT: DocumentsEngine = DocumentsEngine::Swift;
+    const RUST: Owners = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Swift };
+    const SWIFT: Owners = Owners { documents: DocumentsEngine::Swift, pdf: PdfEngine::Swift };
+    const PDF_RUST: Owners = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Rust };
 
     #[test]
     fn plain_text_and_the_documents_with_readers_are_the_rust_engines_and_the_rest_are_not() {
@@ -396,6 +417,22 @@ mod tests {
         for extension in ["pdf", "doc", "png", "mp3", "mov", "cs"] {
             assert!(!rust_owns_extension(extension, RUST), "{extension}");
         }
+    }
+
+    #[test]
+    fn pdfs_are_the_swift_engines_until_the_person_chooses_the_rust_one_and_then_the_rust_engines_alone() {
+        assert!(!rust_owns_extension("pdf", RUST) && !rust_owns_extension("PDF", SWIFT));
+        assert!(rust_owns_extension("pdf", PDF_RUST) && rust_owns_extension(".PDF", PDF_RUST));
+        assert!(!rust_owns_extension("doc", PDF_RUST), "only PDFs move");
+        assert!(left_to_rust(PDF_RUST).contains(&"pdf".to_string()) && !left_to_rust(RUST).contains(&"pdf".to_string()));
+        assert!(left_to_swift(RUST).contains(&"pdf".to_string()) && !left_to_swift(PDF_RUST).contains(&"pdf".to_string()));
+        let rust = Settings { pdf_engine: PdfEngine::Rust, ..Settings::default() };
+        assert!(rust_config(&rust, &["/docs".to_string()], &[]).main_types.contains(&"pdf".to_string()));
+        assert!(!rust_config(&Settings::default(), &["/docs".to_string()], &[]).main_types.contains(&"pdf".to_string()));
+        let args = swift_index_arguments(&rust, &["/docs".to_string()], false, &[]);
+        assert!(args.windows(2).any(|pair| pair == ["--exclude-ext", "pdf"]), "{args:?}");
+        let args = swift_index_arguments(&Settings::default(), &["/docs".to_string()], false, &[]);
+        assert!(!args.windows(2).any(|pair| pair == ["--exclude-ext", "pdf"]), "{args:?}");
     }
 
     #[test]
@@ -409,7 +446,7 @@ mod tests {
         assert!(!left_to_rust(SWIFT).contains(&"docx".to_string()));
         assert!(left_to_rust(RUST).contains(&"docx".to_string()));
         assert!(left_to_swift(SWIFT).contains(&"docx".to_string()));
-        assert!(left_to_swift(RUST).is_empty());
+        assert_eq!(left_to_swift(RUST), vec!["pdf".to_string()], "only PDFs are left to Swift while it owns them");
     }
 
     /// The Swift engine's document types are the original's `Rules.docExtensions`: read from its source, so that the day
@@ -579,7 +616,7 @@ mod tests {
 
     #[test]
     fn documents_engine_swift_routes_the_types_back_to_both_engines_plans() {
-        let settings = Settings { documents_engine: SWIFT, ..Settings::default() };
+        let settings = Settings { documents_engine: SWIFT.documents, ..Settings::default() };
         let args = swift_index_arguments(&settings, &["/docs".to_string()], false, &[]);
         assert!(args.windows(2).any(|pair| pair == ["--exclude-ext", "txt"]), "plain text stays with Rust: {args:?}");
         for extension in ["docx", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
@@ -597,8 +634,10 @@ mod tests {
 
     #[test]
     fn the_setting_is_read_from_the_settings_file_and_defaults_to_rust() {
-        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().documents_engine, RUST);
-        assert_eq!(serde_json::from_str::<Settings>(r#"{"documentsEngine":"swift"}"#).unwrap().documents_engine, SWIFT);
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().documents_engine, RUST.documents);
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().pdf_engine, PdfEngine::Swift, "PDFs stay with Swift until the person tries the Rust reader");
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"documentsEngine":"swift"}"#).unwrap().documents_engine, SWIFT.documents);
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"pdfEngine":"rust"}"#).unwrap().pdf_engine, PdfEngine::Rust);
     }
 
     #[test]

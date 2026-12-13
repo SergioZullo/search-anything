@@ -21,6 +21,8 @@ path = "src/main.rs"
 engine = { path = "../engine" }
 # The words of Office files, web pages and rich text. Run only in a worker process (`docworker`).
 docs = { path = "../docs" }
+# The pages of a PDF, with Apple Vision's reading of the ones that are pictures. Run only in a worker process (`docworker`).
+pdf = { path = "../pdf" }
 crawl = { path = "../crawl" }
 store = { path = "../store" }
 governor = { path = "../governor" }

@@ -54,9 +54,13 @@ fn home_from_env() -> Option<PathBuf> {
 /// The plain text types of `engine::kinds::DOC_EXTENSIONS`.
 pub const PLAIN_TEXT_TYPES: &[&str] = &["txt", "text", "md", "markdown", "typ"];
 
+/// PDFs, which the Rust engine reads when `pdf` is in `main_types` (the shell's `pdfEngine`, "swift" by default). Not in
+/// [`DOCUMENT_TYPES`]: those follow `documentsEngine`, and PDFs have a setting of their own.
+pub const PDF_TYPE: &str = "pdf";
+
 /// The types the `docs` crate reads, in main folders: Office and OpenDocument files, web pages and rich text. A main
 /// folder gives them to the Rust engine only when asked to (`Config::main_types`); until then, and wherever the person
-/// chose the Swift engine for documents, they are the Swift engine's. `doc` and `pdf` are not here: they stay with it.
+/// chose the Swift engine for documents, they are the Swift engine's. `doc` is not here: it stays with it. `pdf` is [`PDF_TYPE`].
 pub const DOCUMENT_TYPES: &[&str] = &[
     "xlsx", "pptx", "ods", "odp", "html", "htm", "docx", "odt", "rtf",
 ];

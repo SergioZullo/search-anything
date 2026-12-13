@@ -1,0 +1,30 @@
+[package]
+name = "pdf"
+description = "Reads a PDF as the Swift engine does: text per page, which pages are images, and on the Mac the page's OCR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Bound to the 8086 build with the `pdfium_8125` API set; how that was checked is written at the top of src/library.rs.
+# `thread_safe` serialises every call a second time inside the crate; our own lock (library.rs) is the one that matters.
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8125", "thread_safe"] }
+# Page text is NFC before `PageTextProblem` looks at it, as Swift's precomposedStringWithCanonicalMapping does.
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSString", "NSError", "NSObject", "NSEnumerator"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace", "CGBitmapContext"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRequest", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-graphics"] }
+
+[dev-dependencies]
+# The oracle example reads the Swift engine's JSON.
+serde_json = "1"

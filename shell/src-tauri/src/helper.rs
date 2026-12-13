@@ -28,6 +28,8 @@ pub struct Helper {
     models: PathBuf,
     /// The model runs on the processor (Settings): `DIGUP_DEVICE=cpu`.
     processor_only: bool,
+    /// Where PDFium is, told to the Rust engine (`--pdfium`) for the workers that read PDFs. The Swift helper has its own.
+    pdfium: Option<PathBuf>,
 }
 
 impl Helper {
@@ -39,11 +41,11 @@ impl Helper {
     /// An engine's helper. The Rust engine keeps its indexes in `text/` below the app's index folder, so the two never
     /// share a file; both are always told `--index` and where the model is.
     pub fn for_engine(options: &Options, engine: Engine, processor_only: bool) -> Helper {
-        let (program, index) = match engine {
-            Engine::Swift => (options.helper.clone(), options.index.clone()),
-            Engine::Rust => (options.engine.clone(), crate::options::text_index(&options.index)),
+        let (program, index, pdfium) = match engine {
+            Engine::Swift => (options.helper.clone(), options.index.clone(), None),
+            Engine::Rust => (options.engine.clone(), crate::options::text_index(&options.index), Some(options.pdfium.clone())),
         };
-        Helper { program, index, models: options.models.folder.clone(), processor_only }
+        Helper { program, index, models: options.models.folder.clone(), processor_only, pdfium }
     }
 
     pub fn program(&self) -> &std::path::Path {
@@ -55,6 +57,9 @@ impl Helper {
         let mut args = args.into_iter();
         let mut all: Vec<String> = args.next().into_iter().collect();
         all.extend(["--index".to_string(), self.index.display().to_string()]);
+        if let Some(pdfium) = &self.pdfium {
+            all.extend(["--pdfium".to_string(), pdfium.display().to_string()]);
+        }
         all.extend(args);
         all
     }
@@ -596,6 +601,7 @@ mod tests {
             index: "/data/index".into(),
             models: "/data/Models".into(),
             processor_only,
+            pdfium: None,
         }
     }
 
@@ -636,7 +642,13 @@ mod tests {
         let rust = Helper::for_engine(&options, Engine::Rust, false);
         let launch = rust.launch(strings(&["index-service", "--supervise"]), "log".into(), false);
         assert_eq!(launch.program, PathBuf::from("/h/engine"));
-        assert_eq!(launch.args, strings(&["index-service", "--index", "/data/index/text", "--supervise"]));
+        // The engine is also told where PDFium is (the default is beside the program, in the app's Frameworks).
+        assert_eq!(launch.args[..3], strings(&["index-service", "--index", "/data/index/text"])[..]);
+        assert_eq!(launch.args[3], "--pdfium");
+        assert_eq!(launch.args[5..], strings(&["--supervise"])[..]);
+        let named = Options::parse(["--index", "/i", "--models", "/m", "--pdfium", "/p"].map(String::from), crate::places::Os::Mac, &crate::places::Env::default()).unwrap();
+        let told = Helper::for_engine(&named, Engine::Rust, false).launch(strings(&["search-service"]), "log".into(), false);
+        assert_eq!(told.args, strings(&["search-service", "--index", "/i/text", "--pdfium", "/p"]));
         let swift = Helper::for_engine(&options, Engine::Swift, false).launch(strings(&["index-service"]), "log".into(), false);
         assert_eq!(swift.program, PathBuf::from("/h/digup"));
         assert_eq!(swift.args, strings(&["index-service", "--index", "/data/index"]));

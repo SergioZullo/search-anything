@@ -33,18 +33,25 @@ pub struct Folders {
     pub ignore: Vec<String>,
     /// Who reads the document types the Rust engine has readers for.
     pub documents: crate::settings::DocumentsEngine,
+    /// Who reads PDFs.
+    pub pdf: crate::settings::PdfEngine,
     /// Some code folder has descriptions on: code searches ask for the re-rank they allow.
     pub purpose: bool,
 }
 
 impl Folders {
+    /// Who reads what, as the person chose.
+    pub fn owners(&self) -> engines::Owners {
+        engines::Owners { documents: self.documents, pdf: self.pdf }
+    }
+
     /// The `folders` request each searcher understands (the Swift one wants no code folders).
     pub fn request(&self, engine: Engine) -> Value {
         let mut types = self.types.clone();
         if engine == Engine::Swift {
-            types.extend(engines::left_to_rust(self.documents));
+            types.extend(engines::left_to_rust(self.owners()));
         } else {
-            types.extend(engines::left_to_swift(self.documents));
+            types.extend(engines::left_to_swift(self.owners()));
         }
         let code = engine == Engine::Rust;
         json!({"op": "folders", "roots": self.roots, "skipped": self.skipped, "types": types,
@@ -140,6 +147,13 @@ impl Searchers {
                     Engine::Rust => self.rust.ask(request).await,
                     Engine::Swift => self.swift.ask(request).await,
                 }
+            }
+            // A page of a PDF the Rust engine reads has no picture to show: it reads the page's words and renders nothing, and
+            // sending the question to the Swift engine would start its 800 MB searcher for a preview. The panel and the
+            // window take the refusal as "no picture" and show the page's words (the passage) as they do for any hit
+            // without one.
+            "render" if request["kind"] == "pdf" && self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pdf == crate::settings::PdfEngine::Rust => {
+                Err("the Rust engine keeps no pictures of pages".to_string())
             }
             // Pictures, pages and video are the Swift engine's.
             "render" => self.swift.ask(request).await,

@@ -672,6 +672,22 @@ fn main_folders_give_plain_text_only() {
 }
 
 #[test]
+fn a_main_folder_gives_pdfs_only_when_pdf_is_a_chosen_type() {
+    let tree = Tree::new();
+    for file in ["a.pdf", "b.PDF", "n.md", "c.pdfx"] {
+        tree.write(file, "x");
+    }
+    let without = crawl(&main_config(&tree.root()));
+    assert_eq!(kept(&without, &tree.root()), set(&["n.md"]));
+    // As before this type existed: a PDF is not a type this engine reads, it is not even counted as skipped.
+    assert_eq!(without.skipped.get("read by the other engine"), None);
+    let mut config = main_config(&tree.root());
+    config.main_types.push(crate::PDF_TYPE.to_owned());
+    let with = crawl(&config);
+    assert_eq!(kept(&with, &tree.root()), set(&["a.pdf", "b.PDF", "n.md"]));
+}
+
+#[test]
 fn main_folders_skip_developer_folders_and_noindex() {
     let tree = Tree::new();
     for file in [

@@ -4,8 +4,9 @@
 //! pages, rich text: `crawl::DOCUMENT_TYPES`) comes from `docworker`, and arrives in [`prepare_text`].
 
 use crate::docchunk;
+use crate::docworker;
 use engine::kinds::{self, FileKind};
-use engine::{cut, query, text};
+use engine::{cut, query, swift, text};
 
 /// Most stretches one file may have: what one commit of the store takes (`store::MAX_BATCH_STRETCHES`). A document
 /// past it keeps its first ones and says so, as the Swift engine does at 5,000.
@@ -19,8 +20,26 @@ pub const READER_VERSION: u32 = 1;
 
 /// Whether the text of this file comes from a worker (a document type with a reader), not from its bytes as they are.
 pub fn needs_reader(kind: FileKind, path: &str) -> bool {
-    kind == FileKind::Doc && crawl::DOCUMENT_TYPES.contains(&kinds::extension_of(path).as_str())
+    (kind == FileKind::Doc && crawl::DOCUMENT_TYPES.contains(&kinds::extension_of(path).as_str()))
+        || is_pdf(kind, path)
 }
+
+/// Whether this is a PDF, which the worker reads page by page (`Indexer::read_pdf`) and not as one text.
+pub fn is_pdf(kind: FileKind, path: &str) -> bool {
+    kind == FileKind::Pdf && kinds::extension_of(path) == crawl::PDF_TYPE
+}
+
+/// The version of the PDF reader's output (the `pdf` crate and how pages become stretches), part of the content key of
+/// every PDF, as [`READER_VERSION`] is for documents.
+pub const PDF_READER_VERSION: u32 = 1;
+
+/// What the encoder is given of a page: its first 4,000 characters (Swift `text.prefix(4000)`: characters as Swift counts
+/// them, grapheme clusters). The whole page is stored, for keywords.
+pub const PDF_PROMPT_CHARS: usize = 4000;
+
+/// The variant that tells a PDF's stretches from a document's: the meaning stage reads it to cut what it encodes
+/// ([`PDF_PROMPT_CHARS`]).
+pub const PDF_VARIANT_PREFIX: &str = "pdf:";
 
 /// One stretch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +91,7 @@ pub fn variant(kind: FileKind, path: &str) -> String {
             format!("code:{shape}:{source}")
         }
         FileKind::Doc if needs_reader(kind, path) => format!("doc:reader{READER_VERSION}"),
+        FileKind::Pdf => format!("{PDF_VARIANT_PREFIX}reader{PDF_READER_VERSION}"),
         _ => "doc".to_owned(),
     }
 }
@@ -172,6 +192,97 @@ pub fn prepare_text(path: &str, text: &str) -> Prepared {
     cut_document(path, text)
 }
 
+/// What the pages a worker read are as stretches: one for each page that has words, `first = last =` its page number
+/// (pages can be skipped, so the place is the page and not the count), the whole text of the page for keywords, and a
+/// prompt for the encoder when the page has prose (Swift `hasProse`) or is a text layer in glyph order (Swift embeds those
+/// as they are). The title is the PDF's own, else the file's name without its extension, as Swift's.
+///
+/// `total` is the file's pages; `read_to` is how many (from 1) were read, and `stopped` why the reading stopped before the
+/// end, which is said as Swift says it ("read to page N, not after: ...").
+pub fn prepare_pdf(
+    path: &str,
+    title: Option<&str>,
+    pages: Vec<docworker::PdfPage>,
+    total: usize,
+    stopped: Option<(usize, String)>,
+) -> Prepared {
+    let title = match title {
+        Some(title) if !title.is_empty() => title.to_owned(),
+        _ => file_title(path),
+    };
+    let (mut images, mut ocr, mut wordless) = (0usize, 0usize, 0usize);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut cut_at = None;
+    for page in pages {
+        if page.text.trim().is_empty() {
+            continue;
+        }
+        if pieces.len() >= MAX_STRETCHES {
+            cut_at = Some(pieces.len());
+            break;
+        }
+        images += usize::from(page.image);
+        ocr += usize::from(page.ocr);
+        let prompt = (page.garbled || text::has_prose(&page.text)).then(|| {
+            query::prompts::document(Some(&title), swift::prefix(&page.text, PDF_PROMPT_CHARS))
+        });
+        wordless += usize::from(prompt.is_none());
+        pieces.push(Piece {
+            first: page.number,
+            last: page.number,
+            prompt,
+            text: page.text,
+        });
+    }
+    if pieces.is_empty() {
+        return match stopped {
+            Some((_, why)) => Prepared::Mark {
+                failed: true,
+                reason: why,
+            },
+            None => Prepared::Mark {
+                failed: false,
+                reason: "no text".into(),
+            },
+        };
+    }
+    let mut note = format!("{} pages with text of {total}", pieces.len());
+    if images > 0 {
+        note.push_str(&format!(", {images} read as pictures"));
+    }
+    if ocr > 0 {
+        note.push_str(&format!(", {ocr} by OCR"));
+    }
+    if wordless > 0 {
+        note.push_str(&format!(", {wordless} for keywords only"));
+    }
+    let detail = match (stopped, cut_at) {
+        (Some((read_to, why)), _) => Some(format!("read to page {read_to}, not after: {why}")),
+        (None, Some(kept)) => Some(format!("the first {kept} pages with text of {total}")),
+        (None, None) if total > pdf::MAX_PAGES => {
+            Some(format!("the first {} of {total} pages", pdf::MAX_PAGES))
+        }
+        (None, None) => None,
+    };
+    Prepared::Content {
+        title,
+        pieces,
+        note,
+        detail,
+    }
+}
+
+/// The file's name without its extension.
+fn file_title(path: &str) -> String {
+    let name = engine::swift::path::last_component(path);
+    let ext = engine::swift::path::extension(path);
+    if ext.is_empty() {
+        name.to_owned()
+    } else {
+        name[..name.len() - ext.len() - 1].to_owned()
+    }
+}
+
 fn cut_document(path: &str, body: &str) -> Prepared {
     let all = docchunk::chunks(body, docchunk::SIZE, docchunk::OVERLAP, MAX_STRETCHES + 1);
     if all.is_empty() {
@@ -181,15 +292,7 @@ fn cut_document(path: &str, body: &str) -> Prepared {
         };
     }
     let cut_short = all.len() > MAX_STRETCHES;
-    let title = {
-        let name = engine::swift::path::last_component(path);
-        let ext = engine::swift::path::extension(path);
-        if ext.is_empty() {
-            name.to_owned()
-        } else {
-            name[..name.len() - ext.len() - 1].to_owned()
-        }
-    };
+    let title = file_title(path);
     let pieces: Vec<Piece> = all
         .into_iter()
         .take(MAX_STRETCHES)
@@ -292,6 +395,136 @@ mod tests {
             "/",
         );
         assert!(matches!(p, Prepared::Mark { failed: false, .. }));
+    }
+
+    fn page(number: u32, text: &str) -> docworker::PdfPage {
+        docworker::PdfPage {
+            number,
+            text: text.into(),
+            image: false,
+            ocr: false,
+            garbled: false,
+        }
+    }
+
+    const PROSE: &str = "The harbour lights were lit at dusk and the boats came in slowly";
+
+    #[test]
+    fn a_pdfs_pages_are_stretches_at_their_page_numbers_with_the_whole_text_and_a_cut_prompt() {
+        let long = PROSE.repeat(100);
+        let prepared = prepare_pdf(
+            "/n/Harbour log.pdf",
+            None,
+            vec![page(1, PROSE), page(3, &long), page(4, "1 2 3 4 5 6 7 8")],
+            4,
+            None,
+        );
+        let Prepared::Content {
+            title,
+            pieces,
+            note,
+            detail,
+        } = prepared
+        else {
+            panic!("{prepared:?}");
+        };
+        assert_eq!(title, "Harbour log");
+        assert_eq!(
+            pieces.iter().map(|p| (p.first, p.last)).collect::<Vec<_>>(),
+            [(1, 1), (3, 3), (4, 4)]
+        );
+        assert_eq!(pieces[1].text, long);
+        let prompt = pieces[1].prompt.clone().unwrap();
+        assert_eq!(
+            prompt.chars().count(),
+            "title: Harbour log | text: ".chars().count() + 4000
+        );
+        assert!(pieces[2].prompt.is_none());
+        assert_eq!(note, "3 pages with text of 4, 1 for keywords only");
+        assert_eq!(detail, None);
+    }
+
+    #[test]
+    fn the_pdfs_own_title_is_used_and_an_empty_one_is_not() {
+        let with = |title: Option<&str>| match prepare_pdf(
+            "/n/a.pdf",
+            title,
+            vec![page(1, PROSE)],
+            1,
+            None,
+        ) {
+            Prepared::Content { title, .. } => title,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(with(Some("Annual notes")), "Annual notes");
+        assert_eq!(with(Some("")), "a");
+        assert_eq!(with(None), "a");
+    }
+
+    #[test]
+    fn a_page_in_glyph_order_is_encoded_as_it_is_and_a_page_without_words_is_not_kept() {
+        let garbled = docworker::PdfPage {
+            garbled: true,
+            image: true,
+            ..page(2, "\u{9c7}\u{995}")
+        };
+        let Prepared::Content { pieces, .. } =
+            prepare_pdf("/n/a.pdf", None, vec![page(1, "  \n "), garbled], 2, None)
+        else {
+            panic!()
+        };
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].first, 2);
+        assert!(pieces[0].prompt.is_some());
+    }
+
+    #[test]
+    fn a_pdf_that_stopped_says_where_and_why_and_one_without_text_is_left_out() {
+        let Prepared::Content { detail, .. } = prepare_pdf(
+            "/n/a.pdf",
+            None,
+            vec![page(1, PROSE)],
+            90,
+            Some((30, "took more than 30 seconds to read".into())),
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            detail.as_deref(),
+            Some("read to page 30, not after: took more than 30 seconds to read")
+        );
+        assert!(matches!(
+            prepare_pdf("/n/a.pdf", None, vec![page(1, "")], 1, None),
+            Prepared::Mark { failed: false, .. }
+        ));
+        assert!(matches!(
+            prepare_pdf("/n/a.pdf", None, Vec::new(), 90, Some((0, "x".into()))),
+            Prepared::Mark { failed: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_pdf_with_more_pages_than_one_commit_keeps_the_first_ones_and_says_so() {
+        let pages = (1..=MAX_STRETCHES as u32 + 5)
+            .map(|n| page(n, PROSE))
+            .collect();
+        let Prepared::Content { pieces, detail, .. } =
+            prepare_pdf("/n/a.pdf", None, pages, 4101, None)
+        else {
+            panic!()
+        };
+        assert_eq!(pieces.len(), MAX_STRETCHES);
+        assert_eq!(
+            detail.as_deref(),
+            Some("the first 4096 pages with text of 4101")
+        );
+    }
+
+    #[test]
+    fn a_pdf_has_a_variant_of_its_own() {
+        assert_eq!(variant(FileKind::Pdf, "/a/b.pdf"), "pdf:reader1");
+        assert!(needs_reader(FileKind::Pdf, "/a/b.pdf"));
+        assert!(!needs_reader(FileKind::Pdf, "/a/b.PDFX"));
     }
 
     #[test]

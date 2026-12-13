@@ -699,6 +699,16 @@ function bigView(hit) {
     return view;
   }
   const what = renderOf(hit);
+  // A page that can't be drawn (a PDF the Rust engine keeps no pictures of) is shown as its stored words.
+  const showPassage = () => {
+    view.replaceChildren();
+    view.classList.add("text");
+    view.append(textView(hit, true));
+  };
+  if (!what && hit.kind === "pdf") {
+    showPassage();
+    return view;
+  }
   if (!what) {
     const placeholder = element("div", "placeholder");
     placeholder.innerHTML = ICONS[hit.kind] || ICONS.doc;
@@ -712,7 +722,8 @@ function bigView(hit) {
     image.src = fileURL(hit.path);
   } else {
     const pixels = Math.round(Math.max(innerWidth, innerHeight) * (window.devicePixelRatio || 1));
-    rendered(hit.path, what[0], what[1], pixels).then((file) => { image.src = fileURL(file); }).catch(() => {});
+    rendered(hit.path, what[0], what[1], pixels).then((file) => { image.src = fileURL(file); })
+      .catch(() => { if (hit.kind === "pdf") showPassage(); });
   }
   image.ondblclick = () => { closeBig(); open(hit); };
   view.append(image);

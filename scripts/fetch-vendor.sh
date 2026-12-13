@@ -1,8 +1,10 @@
 #!/bin/bash
 # Linux and Windows: the C libraries the engine needs where Apple's frameworks aren't there, at pinned versions, laid out
 # in Vendor/ (out of git) as Package.swift expects: SQLite with FTS5 (storage), stb (images), miniz (docx/odt, xlsx/pptx/ods/odp), PDFium
-# (PDF text and page renders; prebuilt by bblanchon/pdfium-binaries). macOS needs none of this. Does nothing when the
-# pinned set is already there. Needs curl, tar and python3 (to unzip); on Windows, Git for Windows' bash.
+# (PDF text and page renders; prebuilt by bblanchon/pdfium-binaries). macOS needs the first three from nowhere (the system
+# has them) but does need PDFium: the Rust engine's PDF reader loads it (its tests, and the app bundle, which
+# scripts/package-mac.sh gets it into). `fetch-vendor.sh pdfium` (or scripts/fetch-pdfium.sh) fetches PDFium alone. Does
+# nothing when the pinned set is already there. Needs curl, tar and python3 (to unzip); on Windows, Git for Windows' bash.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SQLITE_ZIP=2026/sqlite-amalgamation-3540000.zip       # SQLite 3.54.0
@@ -23,8 +25,17 @@ esac
 PYTHON=python3
 python3 -c 'import zipfile' 2>/dev/null || PYTHON=python
 PINS=$("$PYTHON" -c 'import hashlib; print(hashlib.sha256(open("scripts/vendor-checksums.json", "rb").read()).hexdigest())')
+# `pdfium` alone fetches only PDFium (scripts/fetch-pdfium.sh): its own stamp, inside the folder it replaces.
+ONLY="${1:-}"
+case "$ONLY" in
+  ""|pdfium) ;;
+  *) echo "usage: fetch-vendor.sh [pdfium]"; exit 2 ;;
+esac
 STAMP="verified-v1 $PDFIUM sqlite $SQLITE_ZIP stb $STB_COMMIT miniz $MINIZ_VERSION pdfium $PDFIUM_TAG $PINS"
-if [[ "$(cat Vendor/VENDOR 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
+PDFIUM_STAMP="verified-v1 $PDFIUM pdfium $PDFIUM_TAG $PINS"
+if [[ "$ONLY" == "pdfium" ]]; then
+  if [[ "$(cat Vendor/pdfium/VENDOR 2>/dev/null)" == "$PDFIUM_STAMP" || "$(cat Vendor/VENDOR 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
+elif [[ "$(cat Vendor/VENDOR 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 mkdir -p Vendor
@@ -45,6 +56,7 @@ PY
 }
 unzip_py() { "$PYTHON" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"; }
 
+fetch_others() {
 echo "SQLite ($SQLITE_ZIP)"
 download sqlite.zip "https://sqlite.org/$SQLITE_ZIP"
 unzip_py "$T/sqlite.zip" "$T/sqlite"
@@ -72,6 +84,8 @@ download miniz.zip "https://github.com/richgel999/miniz/releases/download/$MINIZ
 unzip_py "$T/miniz.zip" "$T/miniz"
 rm -rf Vendor/miniz && mkdir -p Vendor/miniz/include
 cp "$T"/miniz/miniz.c Vendor/miniz/ && cp "$T"/miniz/*.h Vendor/miniz/include/ && cp "$T"/miniz/LICENSE Vendor/miniz/
+}
+if [[ "$ONLY" != "pdfium" ]]; then fetch_others; fi
 
 echo "PDFium ($PDFIUM_TAG, $PDFIUM)"
 download "$PDFIUM.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_TAG/\//%2F}/$PDFIUM.tgz"
@@ -81,5 +95,10 @@ if [[ -f Vendor/pdfium/lib/pdfium.dll.lib ]]; then cp Vendor/pdfium/lib/pdfium.d
 ls Vendor/pdfium/lib
 
 rm -rf "$T"
+if [[ "$ONLY" == "pdfium" ]]; then
+  echo "$PDFIUM_STAMP" > Vendor/pdfium/VENDOR
+  echo "Fetched into Vendor/: pdfium"
+  exit 0
+fi
 echo "$STAMP" > Vendor/VENDOR
 echo "Fetched into Vendor/: sqlite, stb, miniz, pdfium"

@@ -227,10 +227,21 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         }
         for o in owed {
             let index = load.items.len();
+            // A PDF's page is stored whole, for keywords, and encoded as its first 4,000 characters, as Swift does
+            // (`text.prefix(4000)`). The cut is made here and not where the page is read, because what the encoder is
+            // given is made from what the index holds, after any restart.
+            let pdf = o.variant.starts_with(crate::stretch::PDF_VARIANT_PREFIX);
             let prompts: Vec<String> = o
                 .stretches
                 .iter()
-                .map(|s| query::prompts::document(o.title.as_deref(), &s.text))
+                .map(|s| {
+                    let text = if pdf {
+                        engine::swift::prefix(&s.text, crate::stretch::PDF_PROMPT_CHARS)
+                    } else {
+                        &s.text
+                    };
+                    query::prompts::document(o.title.as_deref(), text)
+                })
                 .collect();
             for p in 0..prompts.len() {
                 load.queue.push_back((index, p));
