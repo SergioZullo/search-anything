@@ -544,6 +544,9 @@ fn open_privacy_settings(app: AppHandle, folder: String) -> Result<(), String> {
 #[tauri::command]
 fn setup_info(shell: State<'_, Arc<Shell>>) -> Value {
     let offered: Vec<PathBuf> = shell.options.offered.clone().unwrap_or_default();
+    // One lock at a time (code_folders takes the settings' lock too).
+    let code_folders = shell.code_folders();
+    let code_skipped = shell.settings.lock().unwrap().code_skipped.clone();
     json!({
         "offered": offered.iter().map(|folder| folder.display().to_string()).collect::<Vec<_>>(),
         "chosen": shell.folders(),
@@ -551,7 +554,7 @@ fn setup_info(shell: State<'_, Arc<Shell>>) -> Value {
         // Code folders are added in Settings, never suggested at first launch, so none are offered here unless a dev
         // run gives some.
         "codeOffered": if shell.is_set_up() { Vec::new() } else { offered_code(&shell) },
-        "saved": saved_code_json(shell.code_folders(), shell.settings.lock().unwrap().code_skipped.clone()),
+        "saved": saved_code_json(code_folders, code_skipped),
         "setUp": shell.is_set_up(),
         "hotkey": shell.hotkey_text(),
         "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
