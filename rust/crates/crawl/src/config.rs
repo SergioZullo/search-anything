@@ -62,11 +62,11 @@ pub const PLAIN_TEXT_TYPES: &[&str] = &["txt", "text", "md", "markdown", "typ"];
 /// [`DOCUMENT_TYPES`]: those follow `documentsEngine`, and PDFs have a setting of their own.
 pub const PDF_TYPE: &str = "pdf";
 
-/// The types the `docs` crate reads, in main folders: Office and OpenDocument files, web pages and rich text. A main
-/// folder gives them to the Rust engine only when asked to (`Config::main_types`); until then, and wherever the person
-/// chose the Swift engine for documents, they are the Swift engine's. `doc` is not here: it stays with it. `pdf` is [`PDF_TYPE`].
+/// The types the `docs` crate reads, in main folders: Office and OpenDocument files, web pages, rich text and Word
+/// 97-2003 files. A main folder gives them to the Rust engine only when asked to (`Config::main_types`); until then, and
+/// wherever the person chose the Swift engine for documents, they are the Swift engine's. `pdf` is [`PDF_TYPE`].
 pub const DOCUMENT_TYPES: &[&str] = &[
-    "xlsx", "pptx", "ods", "odp", "html", "htm", "docx", "odt", "rtf",
+    "xlsx", "pptx", "ods", "odp", "html", "htm", "docx", "doc", "odt", "rtf",
 ];
 
 impl Default for Config {

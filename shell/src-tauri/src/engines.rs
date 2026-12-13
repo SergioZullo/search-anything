@@ -39,8 +39,9 @@ impl Owners {
 
 /// The plain text types are the Rust engine's, in main folders, and so are the document types its readers cover
 /// (`crawl::DOCUMENT_TYPES`) unless the person gave documents back to the Swift engine, and PDFs unless the person gave them
-/// to the Swift engine. Everything else a main folder gives (`.doc`, pictures, sound, video, and PDFs given to Swift) is the
-/// Swift engine's, until it is ported. Code is the Rust engine's, in code folders.
+/// to the Swift engine. Everything else a main folder gives (pictures, sound, video, and PDFs given to Swift) is the Swift
+/// engine's, until it is ported. `.doc` is a document type like the others: since 2026-12-13 the Rust engine reads it, and
+/// the Swift engine reads it only when `documentsEngine` is `swift`. Code is the Rust engine's, in code folders.
 pub fn rust_owns_extension(extension: &str, owners: Owners) -> bool {
     let extension = extension.trim_start_matches('.').to_lowercase();
     crawl::PLAIN_TEXT_TYPES.contains(&extension.as_str())
@@ -412,10 +413,10 @@ mod tests {
 
     #[test]
     fn plain_text_and_the_documents_with_readers_are_the_rust_engines_and_the_rest_are_not() {
-        for extension in ["txt", "MD", ".markdown", "text", "typ", "docx", "XLSX", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+        for extension in ["txt", "MD", ".markdown", "text", "typ", "docx", "DOC", ".doc", "XLSX", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
             assert!(rust_owns_extension(extension, RUST), "{extension}");
         }
-        for extension in ["pdf", "doc", "png", "mp3", "mov", "cs"] {
+        for extension in ["pdf", "png", "mp3", "mov", "cs"] {
             assert!(!rust_owns_extension(extension, RUST), "{extension}");
         }
     }
@@ -424,7 +425,7 @@ mod tests {
     fn pdfs_are_the_rust_engines_unless_the_person_gives_them_to_swift_and_then_the_swift_engines_alone() {
         assert!(!rust_owns_extension("pdf", RUST) && !rust_owns_extension("PDF", SWIFT));
         assert!(rust_owns_extension("pdf", PDF_RUST) && rust_owns_extension(".PDF", PDF_RUST));
-        assert!(!rust_owns_extension("doc", PDF_RUST), "only PDFs move");
+        assert!(rust_owns_extension("doc", PDF_RUST) && rust_owns_extension("doc", RUST), "`.doc` follows `documentsEngine`, not `pdfEngine`");
         assert!(left_to_rust(PDF_RUST).contains(&"pdf".to_string()) && !left_to_rust(RUST).contains(&"pdf".to_string()));
         assert!(left_to_swift(RUST).contains(&"pdf".to_string()) && !left_to_swift(PDF_RUST).contains(&"pdf".to_string()));
         let rust = Settings { pdf_engine: PdfEngine::Rust, ..Settings::default() };
@@ -439,15 +440,15 @@ mod tests {
 
     #[test]
     fn documents_engine_swift_gives_the_document_types_back_and_keeps_plain_text() {
-        for extension in ["docx", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+        for extension in ["docx", "doc", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
             assert!(!rust_owns_extension(extension, SWIFT), "{extension}");
         }
         for extension in ["txt", "md", "text", "markdown", "typ"] {
             assert!(rust_owns_extension(extension, SWIFT), "{extension}");
         }
-        assert!(!left_to_rust(SWIFT).contains(&"docx".to_string()));
-        assert!(left_to_rust(RUST).contains(&"docx".to_string()));
-        assert!(left_to_swift(SWIFT).contains(&"docx".to_string()));
+        assert!(!left_to_rust(SWIFT).contains(&"docx".to_string()) && !left_to_rust(SWIFT).contains(&"doc".to_string()));
+        assert!(left_to_rust(RUST).contains(&"docx".to_string()) && left_to_rust(RUST).contains(&"doc".to_string()));
+        assert!(left_to_swift(SWIFT).contains(&"docx".to_string()) && left_to_swift(SWIFT).contains(&"doc".to_string()));
         assert_eq!(left_to_swift(RUST), vec!["pdf".to_string()], "only PDFs are left to Swift while it owns them");
     }
 
@@ -477,8 +478,8 @@ mod tests {
                 assert!(swift_documents.contains(extension), "{extension} is owned by Rust but is no document type");
             }
         }
-        // `doc` and the PDF stay with Swift whichever is chosen.
-        assert!(!rust_owns_extension("doc", RUST));
+        // `doc` follows `documentsEngine` like the other document types: the Rust engine's with `rust`, Swift's with `swift`.
+        assert!(rust_owns_extension("doc", RUST) && !rust_owns_extension("doc", SWIFT));
     }
 
     fn event(name: &str) -> Value {
@@ -621,7 +622,7 @@ mod tests {
         let settings = Settings { documents_engine: SWIFT.documents, ..Settings::default() };
         let args = swift_index_arguments(&settings, &["/docs".to_string()], false, &[]);
         assert!(args.windows(2).any(|pair| pair == ["--exclude-ext", "txt"]), "plain text stays with Rust: {args:?}");
-        for extension in ["docx", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+        for extension in ["docx", "doc", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
             assert!(!args.windows(2).any(|pair| pair[0] == "--exclude-ext" && pair[1] == extension), "{extension} must not be left out for Swift: {args:?}");
         }
         let config = rust_config(&settings, &["/docs".to_string()], &[]);
@@ -631,7 +632,9 @@ mod tests {
         for extension in crawl::DOCUMENT_TYPES {
             assert!(rust.main_types.contains(&(*extension).to_string()), "{extension}");
         }
-        assert!(!rust.main_types.contains(&"doc".to_string()) && rust.main_types.contains(&"pdf".to_string()));
+        assert!(rust.main_types.contains(&"doc".to_string()) && rust.main_types.contains(&"pdf".to_string()));
+        let args = swift_index_arguments(&Settings::default(), &["/docs".to_string()], false, &[]);
+        assert!(args.windows(2).any(|pair| pair == ["--exclude-ext", "doc"]), "the Swift engine leaves `.doc` to Rust by default: {args:?}");
     }
 
     #[test]

@@ -3,17 +3,19 @@
 //! ported bugs included; the differences are listed in `docs/DOCUMENTS-PORT.md` and in the comments here.
 //!
 //! No foreign code, no process, no files: bytes in, text or a [`DocError`] out, so the caller can run it in a worker it can
-//! kill. Types: xlsx pptx ods odp (`office`), docx odt (`word`), rtf (`rtf`), html htm (`html`).
+//! kill. Types: xlsx pptx ods odp (`office`), docx odt (`word`), rtf (`rtf`), html htm (`html`), doc (`doc`).
 //!
 //! What a hostile file can cost is bounded (see `limits`): inflated bytes per zip entry and in total, the number of
 //! zip entries and of parts read, and the text collected. Nothing here recurses on the file's structure.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
+mod doc;
 mod error;
 mod html;
 mod limits;
 mod office;
+mod ole;
 mod rtf;
 mod text;
 mod word;
@@ -21,14 +23,16 @@ mod xml;
 mod zip;
 
 #[cfg(test)]
+mod doc_tests;
+#[cfg(test)]
 mod tests;
 
 pub use error::DocError;
 
 /// The text of a document, `extension` being its file name's extension (any case, no dot) and `data` its bytes.
 ///
-/// `doc` is answered as Swift's portable path answers it: `unreadable: legacy Word (.doc) files aren't read on this
-/// system`. Any other type is `DocError::Unsupported`.
+/// `doc` is a Word 97-2003 file, read by `doc.rs` (the Swift engine reads it only with Cocoa, on the Mac). Any other type is
+/// `DocError::Unsupported`.
 pub fn text(extension: &str, data: &[u8]) -> Result<String, DocError> {
     text_with(extension, data, limits::Limits::DEFAULT)
 }
@@ -88,10 +92,45 @@ fn text_from<R: Read + Seek>(
             let data = whole(&mut reader, size, &limits)?;
             html::plain_text(&text::read_text(&data))
         }
-        "doc" => Err(DocError::unreadable(
-            "legacy Word (.doc) files aren't read on this system",
-        )),
+        "doc" => {
+            // A file named `.doc` that is really something else (RTF, a web page and a docx are what Word and other programs
+            // save under that name) is read as what it is.
+            if let Some(real) = sniff(&mut reader, size) {
+                return text_from(real, reader, size, limits);
+            }
+            if size > limits.max_doc_file_bytes {
+                return Err(DocError::unreadable(format!(
+                    "{} MB, more than is read",
+                    size >> 20
+                )));
+            }
+            doc::text(reader, size, limits)
+        }
         other => Err(DocError::Unsupported(other.to_owned())),
+    }
+}
+
+/// What a file named `.doc` really is, from its first bytes: `rtf` (`{\rtf`), `docx` (a zip, `PK` and two more bytes; the reader
+/// says if it has no `word/document.xml`) or `html` (the first byte that is not white space is `<`). `None`: a compound file
+/// or anything else, for the Word reader to say. At most 512 bytes are read; the reader is left at the start.
+fn sniff<R: Read + Seek>(reader: &mut R, size: u64) -> Option<&'static str> {
+    let mut head = Vec::with_capacity(512);
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader
+        .by_ref()
+        .take(size.min(512))
+        .read_to_end(&mut head)
+        .ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let first = head.iter().find(|b| !b.is_ascii_whitespace());
+    if head.starts_with(b"{\\rtf") {
+        Some("rtf")
+    } else if head.starts_with(b"PK\x03\x04") {
+        Some("docx")
+    } else if first == Some(&b'<') {
+        Some("html")
+    } else {
+        None
     }
 }
 

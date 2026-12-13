@@ -48,6 +48,31 @@ pub(crate) struct Limits {
     /// is millions of copies of it). Past this a row stops collecting cells. Equal to the output cap: a row that long is
     /// all the output there will be anyway.
     pub max_row_bytes: usize,
+    /// The size of a Word 97-2003 `.doc` file that is opened. The OLE container's allocation table and directory are held
+    /// whole while the file is open (4 bytes per 512-byte sector, and a directory entry, about 130 bytes in memory, for
+    /// every 128 bytes of directory), so a hostile file made only of directory sectors costs about its own size; the text
+    /// itself is read from the stream in 64 KiB pieces. Real documents with pictures run to a few tens of MB, and the
+    /// biggest the owner keeps are about 100 MB. Measured 2026-12-13, see `rust/DECISIONS.md`. Swift: no limit.
+    pub max_doc_file_bytes: u64,
+    /// The most of the piece table (`Clx`) that is read, in bytes. Each piece costs 12 bytes of it; Word writes one per
+    /// edit of a fast-saved file, so a real file has hundreds, and one that is rewritten a thousand times a few thousand.
+    pub max_doc_clx_bytes: u64,
+    /// The most pieces a document may have (`(clx - 4) / 12`, checked before one is read): 500,000 is 6 MB of table, far
+    /// past any file Word writes (it ends a fast save by rewriting the file as one piece long before this).
+    pub max_doc_pieces: u64,
+    /// The most characters of a document's main text that are looked at, kept or dropped (field codes, pictures' anchors and
+    /// other marks are looked at and not kept, so the output cap alone doesn't bound the work). Four times the output cap:
+    /// a document that is mostly marks can't make the reader scan more than 80 MB of the stream.
+    pub max_doc_chars: u64,
+    /// How deep fields may nest (`{ IF { MERGEFIELD } }`): one bit of state each. Real documents nest a handful (a table of
+    /// contents with page-number fields inside hyperlinks is three). Beginnings past 256 are counted and not tracked: the
+    /// text is read, and their ends and separators are matched to them, never to the fields around them.
+    pub max_doc_field_depth: usize,
+    /// The most all the reads of the text stream may add up to (a read is at least one page, and at most 64 KiB, for a piece
+    /// that is not in the one before). Text read in order costs its own size once, at most twice `max_doc_chars` (80 MB);
+    /// 256 MiB is three times that, and a file of 500,000 pieces scattered over the stream would ask for 2 GiB and is
+    /// refused (`pieces too scattered`) after about 0.1 s.
+    pub max_doc_read_bytes: u64,
 }
 
 impl Limits {
@@ -62,6 +87,12 @@ impl Limits {
         max_text_input: 48 << 20,
         max_output_bytes: 10_000_000,
         max_row_bytes: 10_000_000,
+        max_doc_file_bytes: 128 << 20,
+        max_doc_clx_bytes: 8 << 20,
+        max_doc_pieces: 500_000,
+        max_doc_chars: 40_000_000,
+        max_doc_field_depth: 256,
+        max_doc_read_bytes: 256 << 20,
     };
 }
 

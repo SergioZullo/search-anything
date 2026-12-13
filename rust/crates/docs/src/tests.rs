@@ -13,7 +13,7 @@ use crate::{DocError, text, text_with};
 
 // MARK: Fixtures
 
-fn zip_of(parts: &[(&str, &str)], deflate: bool) -> Vec<u8> {
+pub(crate) fn zip_of(parts: &[(&str, &str)], deflate: bool) -> Vec<u8> {
     let method = if deflate {
         CompressionMethod::Deflated
     } else {
@@ -633,11 +633,7 @@ fn missing_word_parts_and_encrypted_docx_are_unreadable() {
 }
 
 #[test]
-fn legacy_word_and_other_types_are_refused() {
-    assert_eq!(
-        failure("doc", b"x").as_deref(),
-        Some("unreadable: legacy Word (.doc) files aren't read on this system")
-    );
+fn other_types_are_refused() {
     assert_eq!(
         text("pdf", b"x"),
         Err(DocError::Unsupported("pdf".to_owned()))
