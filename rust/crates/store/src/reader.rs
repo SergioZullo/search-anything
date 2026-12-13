@@ -159,7 +159,22 @@ impl Reader {
                 dead.set(db::row_of(row).map_err(Retry::Fail)?);
             }
         }
-        let vectors = VectorMap::open(&file, &path, rows, dead).map_err(Retry::Fail)?;
+        // The rows of descriptions, which every scan leaves out of its statistics (DECISIONS 16). One read of the partial
+        // index over them, one bit a row: as many as there are described documents, and no arithmetic.
+        let mut apart = RowMask::empty(rows_len);
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT vec_row FROM stretches WHERE first_line = 0 AND vec_row IS NOT NULL",
+                )
+                .map_err(|e| Retry::Fail(e.into()))?;
+            let mut it = stmt.query([]).map_err(|e| Retry::Fail(e.into()))?;
+            while let Some(r) = it.next().map_err(|e| Retry::Fail(e.into()))? {
+                let row = r.get::<_, i64>(0).map_err(|e| Retry::Fail(e.into()))?;
+                apart.set(db::row_of(row).map_err(Retry::Fail)?);
+            }
+        }
+        let vectors = VectorMap::open(&file, &path, rows, dead, apart).map_err(Retry::Fail)?;
         Ok(Snapshot {
             tx,
             generation,
@@ -433,13 +448,19 @@ impl Snapshot<'_> {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Whether a stretch is a model's description of its document.
-    pub fn is_description_stretch(&self, id: i64) -> Result<bool> {
-        Ok(self
-            .tx
-            .prepare_cached("SELECT first_line = 0 FROM stretches WHERE id = ?1")?
-            .query_row([id], |r| r.get::<_, bool>(0))
-            .optional()?
-            .unwrap_or(false))
+    /// Of the stretches `ids`, those that are a model's description of their document.
+    pub fn description_stretches(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let mut out = std::collections::HashSet::new();
+        for part in ids.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let mut stmt = self.tx.prepare(&format!(
+                "SELECT id FROM stretches WHERE first_line = 0 AND id IN ({marks})"
+            ))?;
+            let found = stmt.query_map(rusqlite::params_from_iter(part), |r| r.get::<_, i64>(0))?;
+            for id in found {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
     }
 }

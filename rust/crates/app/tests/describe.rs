@@ -427,31 +427,48 @@ fn a_document_is_found_by_the_meaning_of_its_description() {
     assert!(top.z.unwrap() > 2.0, "{top:?}");
 }
 
-/// A library of `Sailing log.txt` (described as being about yachts and lighthouses) and some filler, described and indexed.
-fn sailing_library(env: &Env) -> PathBuf {
-    let sailing = env.write("Sailing log.txt", &prose("sailing log"));
+/// What the fake model writes of `Harbour.txt`: it has "tide", which the page also says, and words the page never has.
+const HARBOUR_ABOUT: &str = "A record of yachts, tide and lighthouses at sea.";
+
+/// A library of `Harbour.txt` (a page about a tide table, described by `HARBOUR_ABOUT`) and 40 fillers, described and
+/// indexed. The file's name has none of the words the tests search for, so that a hit is never "name".
+fn harbour_library(env: &Env) -> PathBuf {
+    // The word is said once, in a long page, and twice as much to the point in the short description.
+    let page = format!("{}The tide came in late. ", prose("harbour notes"));
+    let harbour = env.write("Harbour.txt", &page);
     for n in 0..40 {
         env.write(&format!("filler{n}.txt"), &prose(&format!("filler{n}")));
     }
     let (mut source, _lm) = FakeDescribeSource::new();
-    source.answers = vec![(
-        "Sailing log".into(),
-        "A record of yachts and lighthouses at sea.".into(),
-    )];
+    source.answers = vec![("Harbour".into(), HARBOUR_ABOUT.into())];
     let (mut service, ..) = open(env, true, Some(source));
     service.serve().unwrap();
-    sailing
+    harbour
+}
+
+/// The query vector that is the description's own, as the encoder was given it.
+fn harbour_vector() -> Vec<f32> {
+    vector_of(&engine::query::prompts::document(
+        Some("Harbour"),
+        HARBOUR_ABOUT,
+    ))
+}
+
+fn boxed(v: &[f32]) -> Box<[f32; 768]> {
+    let mut vector = Box::new([0f32; 768]);
+    vector.copy_from_slice(v);
+    vector
 }
 
 #[test]
 fn a_file_hit_by_its_page_and_its_description_keeps_the_page() {
     let env = Env::new();
-    let sailing = sailing_library(&env);
+    let harbour = harbour_library(&env);
     let mut searcher = Searcher::open(&env.main_index()).unwrap();
-    // "sailing" is in the page and "yachts" only in the description: a word in both is found in both.
-    let found = searcher.search(&Query::new("sailing log", false)).unwrap();
+    // "tide" is in the page and in the description: the words find both, and the page is what the hit shows.
+    let found = searcher.search(&Query::new("tide", false)).unwrap();
     let hit = &found.hits[0];
-    assert_eq!(hit.path, sailing.to_string_lossy());
+    assert_eq!(hit.path, harbour.to_string_lossy());
     assert_eq!(hit.segment, "chunk", "{hit:?}");
     assert!(
         !hit.excerpt.as_deref().unwrap().contains("yachts"),
@@ -462,65 +479,97 @@ fn a_file_hit_by_its_page_and_its_description_keeps_the_page() {
 #[test]
 fn a_strong_description_does_not_take_the_place_of_the_page_that_has_the_words() {
     let env = Env::new();
-    let sailing = sailing_library(&env);
+    let harbour = harbour_library(&env);
     // The description's own vector (z far above the bar) and a word that is in the page.
-    let prompt = engine::query::prompts::document(
-        Some("Sailing log"),
-        "A record of yachts and lighthouses at sea.",
-    );
-    let mut vector = Box::new([0f32; 768]);
-    vector.copy_from_slice(&vector_of(&prompt));
-    let mut q = Query::new("sailing", false);
-    q.vector = Some(vector);
+    let mut q = Query::new("tide", false);
+    q.vector = Some(boxed(&harbour_vector()));
     let mut searcher = Searcher::open(&env.main_index()).unwrap();
     let hit = searcher.search(&q).unwrap().hits[0].clone();
-    assert_eq!(hit.path, sailing.to_string_lossy());
+    assert_eq!(hit.path, harbour.to_string_lossy());
     assert_eq!(hit.segment, "chunk", "{hit:?}");
 }
 
 #[test]
 fn a_description_that_holds_only_some_of_the_words_finds_nothing() {
     let env = Env::new();
-    sailing_library(&env);
+    harbour_library(&env);
     let mut searcher = Searcher::open(&env.main_index()).unwrap();
     // One of two words is in the description and neither is in a page.
     let found = searcher
         .search(&Query::new("lighthouses zebra", false))
         .unwrap();
     assert!(found.hits.is_empty(), "{:?}", found.hits);
-    // Both are: found, as before.
+}
+
+#[test]
+fn a_description_alone_answers_a_query_the_page_never_says() {
+    let env = Env::new();
+    let harbour = harbour_library(&env);
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    // By words: both are in the description and neither in the page or the name.
     let found = searcher
         .search(&Query::new("yachts lighthouses", false))
         .unwrap();
+    assert_eq!(found.hits.len(), 1, "{:?}", found.hits);
+    assert_eq!(found.hits[0].path, harbour.to_string_lossy());
     assert_eq!(found.hits[0].segment, "description");
+    // By meaning: the description's own vector, with words nobody has.
+    let mut q = Query::new("a seafaring diary", false);
+    q.vector = Some(boxed(&harbour_vector()));
+    let found = searcher.search(&q).unwrap();
+    assert_eq!(found.hits[0].path, harbour.to_string_lossy());
+    assert_eq!(found.hits[0].segment, "description");
+    assert!(
+        found.hits[0].z.unwrap() >= 2.0 + app::search::DESCRIPTION_Z_MARGIN,
+        "{:?}",
+        found.hits[0]
+    );
 }
 
 #[test]
 fn a_description_that_stands_out_only_a_little_finds_nothing() {
     let env = Env::new();
-    sailing_library(&env);
-    // A vector that is 0.12 of the description and the rest something else: z of about 3, over the gate of 2 and
-    // under the bar of a description.
-    let prompt = engine::query::prompts::document(
-        Some("Sailing log"),
-        "A record of yachts and lighthouses at sea.",
-    );
-    let wanted = vector_of(&prompt);
+    harbour_library(&env);
+    // A vector that is a little of the description and the rest something else.
+    let wanted = harbour_vector();
     let other = vector_of("something unrelated to anything here");
     let mut mixed: Vec<f32> = wanted
         .iter()
         .zip(&other)
-        .map(|(w, o)| 0.12 * w + 0.99 * o)
+        .map(|(w, o)| 0.03 * w + 0.99 * o)
         .collect();
     let norm = mixed.iter().map(|x| x * x).sum::<f32>().sqrt();
     for x in &mut mixed {
         *x /= norm;
     }
-    let mut vector = Box::new([0f32; 768]);
-    vector.copy_from_slice(&mixed);
-    let mut q = Query::new("a record of boats", false);
-    q.vector = Some(vector);
     let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    // The description's z as the search measures it: against the pages' scale.
+    let mut reader = store::Reader::open(&env.main_index(), &app::identity::fingerprint()).unwrap();
+    let snap = reader.snapshot().unwrap();
+    let hits = snap.keyword_search("yachts", 5).unwrap();
+    let store::Target::Stretch { id: stretch, .. } = hits[0].target else {
+        panic!("a stretch")
+    };
+    let row = snap.stretch(stretch).unwrap().unwrap().vec_row.unwrap() as usize;
+    let nearest = snap
+        .vectors()
+        .nearest(&mixed.as_slice().try_into().unwrap(), 1000, 1, None)
+        .unwrap();
+    let scale = engine::rank::Scale::from_sums(
+        nearest.stats.count,
+        nearest.stats.sum,
+        nearest.stats.sum_sq,
+    );
+    let score = nearest.hits.iter().find(|h| h.row == row).unwrap().score;
+    let z = scale.z(score);
+    drop(snap);
+    assert!(
+        z > 2.5 && z < 2.0 + app::search::DESCRIPTION_Z_MARGIN - 0.5,
+        "the test's vector must be in the band between the gate and the bar: z {z}"
+    );
+    // With the gate as it is, it is not a hit.
+    let mut q = Query::new("a record of boats", false);
+    q.vector = Some(boxed(&mixed));
     let found = searcher.search(&q).unwrap();
     assert!(
         found.hits.iter().all(|h| h.segment != "description"),

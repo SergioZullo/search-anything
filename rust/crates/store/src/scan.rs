@@ -114,7 +114,8 @@ impl ScoreStats {
 pub struct Nearest {
     /// Best first.
     pub hits: Vec<Hit>,
-    /// Over every live row, whatever the filter says.
+    /// Over every live row, whatever the filter says, except the rows of descriptions (a model's guess of a document,
+    /// not part of what the pages' scores are measured against; see [`VectorMap::is_apart`]). They can still be hits.
     pub stats: ScoreStats,
 }
 
@@ -123,6 +124,8 @@ pub struct VectorMap {
     map: Option<memmap2::Mmap>,
     rows: usize,
     dead: RowMask,
+    /// The rows of descriptions: scored and returned like any row, but left out of the statistics.
+    apart: RowMask,
 }
 
 impl VectorMap {
@@ -146,7 +149,13 @@ impl VectorMap {
     }
 
     /// Maps the first `rows` rows of `file`, the ones SQLite says are committed, and nothing after them.
-    pub(crate) fn open(file: &File, path: &Path, rows: u64, dead: RowMask) -> Result<Self> {
+    pub(crate) fn open(
+        file: &File,
+        path: &Path,
+        rows: u64,
+        dead: RowMask,
+        apart: RowMask,
+    ) -> Result<Self> {
         let bytes = vecfile::bytes_for(rows);
         let size = file
             .metadata()
@@ -167,6 +176,7 @@ impl VectorMap {
                 map: None,
                 rows: 0,
                 dead,
+                apart,
             });
         }
         // SAFETY: the map is read-only and covers exactly the committed prefix of the file (`bytes` <= `size`, checked
@@ -185,6 +195,7 @@ impl VectorMap {
             map: Some(map),
             rows,
             dead,
+            apart,
         };
         // Alignment and length are checked once here, so `halves` can't fail later.
         if bytemuck::try_cast_slice::<u8, f16>(me.body()).is_err() {
@@ -216,6 +227,11 @@ impl VectorMap {
     /// Rows that belong to a stretch.
     pub fn live_rows(&self) -> usize {
         self.rows - self.dead.count().min(self.rows)
+    }
+
+    /// Whether a row holds a description: kept out of the statistics of every scan.
+    pub fn is_apart(&self, row: usize) -> bool {
+        self.apart.get(row)
     }
 
     pub fn is_live(&self, row: usize) -> bool {
@@ -288,7 +304,14 @@ impl VectorMap {
         let halves = self.halves();
         let scan = |from_block: usize, to_block: usize| {
             scan_blocks(
-                halves, self.rows, &self.dead, filter, query, k, from_block, to_block,
+                halves,
+                self.rows,
+                (&self.dead, &self.apart),
+                filter,
+                query,
+                k,
+                from_block,
+                to_block,
             )
         };
         let parts: Vec<Part> = if threads == 1 {
@@ -336,7 +359,7 @@ struct Part {
 fn scan_blocks(
     halves: &[f16],
     rows: usize,
-    dead: &RowMask,
+    (dead, apart): (&RowMask, &RowMask),
     filter: Option<&RowMask>,
     query: &[f32; DIM],
     k: usize,
@@ -355,9 +378,11 @@ fn scan_blocks(
             }
             let mut score = dot(&halves[row * DIM..(row + 1) * DIM], query, &mut scratch);
             if score.is_finite() {
-                stats.count += 1;
-                stats.sum += f64::from(score);
-                stats.sum_sq += f64::from(score) * f64::from(score);
+                if !apart.get(row) {
+                    stats.count += 1;
+                    stats.sum += f64::from(score);
+                    stats.sum_sq += f64::from(score) * f64::from(score);
+                }
             } else {
                 // Not a number (a damaged row): last of all, and not part of the distribution.
                 score = f32::NEG_INFINITY;

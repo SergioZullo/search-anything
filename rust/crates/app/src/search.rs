@@ -621,47 +621,25 @@ impl Searcher {
             && vectors.live_rows() > 0
         {
             let total = vectors.rows();
-            // The scale is the pages' own: a description's vector is left out of the sums, so that having descriptions
-            // never moves a page's z (DECISIONS 16). They are one a document, so reading them is cheap.
-            let (mut d_count, mut d_sum, mut d_sum_sq) = (0u64, 0f64, 0f64);
-            for row in view.all_description_rows()? {
-                let row = row as usize;
-                if !vectors.is_live(row) {
-                    continue;
-                }
-                let Some(half) = vectors.row(row) else {
-                    continue;
-                };
-                let cosine: f32 = half
-                    .iter()
-                    .zip(vector.iter())
-                    .map(|(h, q)| f32::from(*h) * q)
-                    .sum();
-                d_count += 1;
-                d_sum += f64::from(cosine);
-                d_sum_sq += f64::from(cosine) * f64::from(cosine);
-            }
+            // The scale is the pages' own: the scan leaves a description's vector out of its sums, so that having
+            // descriptions never moves a page's z (DECISIONS 16). Nothing is computed here for that: the rows of
+            // descriptions are a bit each in the snapshot, one a described document.
             let mut k = 1024usize.min(total);
             loop {
                 let found = vectors.try_nearest(vector, k, self.threads, None)?;
                 let stats = found.stats;
-                let sc = Scale::from_sums(
-                    stats.count.saturating_sub(d_count),
-                    stats.sum - d_sum,
-                    stats.sum_sq - d_sum_sq,
-                );
+                let sc = Scale::from_sums(stats.count, stats.sum, stats.sum_sq);
                 scale = Some(sc);
                 let rows: Vec<u64> = found.hits.iter().map(|h| h.row as u64).collect();
                 let contents = view.contents_of_rows(&rows)?;
                 best.clear();
                 best_desc.clear();
-                let descriptions = view.description_rows(&rows)?;
                 for hit in &found.hits {
                     let Some(content) = contents.get(&(hit.row as u64)) else {
                         continue;
                     };
                     let z = sc.z(hit.score);
-                    let is_desc = descriptions.contains(&(hit.row as u64));
+                    let is_desc = vectors.is_apart(hit.row);
                     for file in files_for(&snapshot, *content)? {
                         let into = if is_desc { &mut best_desc } else { &mut best };
                         if into.get(&file).is_none_or(|b| z > b.0) && allowed(&snapshot, file)? {
@@ -706,7 +684,17 @@ impl Searcher {
         if !patterns.is_empty() {
             let expression = patterns.join(" OR ");
             let mut seen: HashSet<i64> = HashSet::new();
-            'rows: for hit in snapshot.keyword_search(&expression, 1000)? {
+            let found = snapshot.keyword_search(&expression, 1000)?;
+            // Which of the (at most 1000) stretch hits are descriptions: one query for all of them.
+            let stretch_ids: Vec<i64> = found
+                .iter()
+                .filter_map(|h| match h.target {
+                    Target::Stretch { id, .. } => Some(id),
+                    Target::Name { .. } => None,
+                })
+                .collect();
+            let descriptions = snapshot.description_stretches(&stretch_ids)?;
+            'rows: for hit in found {
                 let candidates: Vec<(i64, Option<i64>)> = match hit.target {
                     Target::Name { file } => vec![(file, None)],
                     Target::Stretch { id, content } => files_for(&snapshot, content)?
@@ -723,9 +711,7 @@ impl Searcher {
                     }
                     // A description never takes the place of the file's own words: it waits, and is looked at only
                     // for a file with none.
-                    if let Some(id) = stretch
-                        && snapshot.is_description_stretch(id)?
-                    {
+                    if stretch.is_some_and(|id| descriptions.contains(&id)) {
                         if !seen.contains(&file) && !described.iter().any(|w| w.file == file) {
                             described.push(Word {
                                 file,
@@ -788,13 +774,11 @@ impl Searcher {
                     continue;
                 };
                 let mut top: Option<(f64, f64, usize)> = None;
-                let rows_here = view.rows_of_content(content)?;
-                let descriptions = view.description_rows(&rows_here)?;
-                for row in rows_here {
-                    if descriptions.contains(&row) {
+                for row in view.rows_of_content(content)? {
+                    let row = row as usize;
+                    if vectors.is_apart(row) {
                         continue;
                     }
-                    let row = row as usize;
                     let Some(half) = vectors.row(row) else {
                         continue;
                     };
