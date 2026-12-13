@@ -222,12 +222,13 @@ impl Status {
             unfinished: count(&format!("{prefix}unfinished")),
         };
         // The Rust engine's `sync` and `idle` carry both indexes' counts, the code ones as `code_files` and the like,
-        // whichever index the event is about; the unprefixed ones are the text index's. The Swift engine's carry one set.
-        if event["code_files"].is_u64() {
+        // whichever index the event is about; the unprefixed ones are the text index's. An index whose count failed has no
+        // keys in the event (service.rs `counts`): its last good numbers stand, not zeros.
+        if event["files"].is_u64() {
             part.main = read("");
+        }
+        if event["code_files"].is_u64() {
             part.code = read("code_");
-        } else if event["files"].is_u64() {
-            *(if code { &mut part.code } else { &mut part.main }) = read("");
         }
         let counts = if code { &mut part.code } else { &mut part.main };
         if matches!(name, "sync" | "scanning") {
@@ -317,6 +318,11 @@ impl Status {
             }
             _ => {}
         }
+        // Set-aside files that are read leave the count with the last of the waiting ones, not only with the next sync.
+        let part = self.part(engine);
+        if part.main.pending + part.code.pending == 0 {
+            part.parked = 0;
+        }
         self.recompute();
     }
 
@@ -403,7 +409,7 @@ impl Status {
             // Every file read and the pass not over yet: the next stage hasn't said so. Not "100%" while work is left.
             Activity::Indexing { done, total } if total > 0 && done >= total => "Finishing up…".into(),
             Activity::Indexing { done, total } => format!("Indexing {}% · {} of {}", percent(done, total), number(done), number(total)),
-            Activity::Adding { stage, done, total } => stage.line(running_percent(done, total), self.pending == 0),
+            Activity::Adding { stage, done, total } => stage.line(running_percent(done, total), self.pending == 0 && self.unfinished == 0),
             Activity::Finishing { done, total, files } => {
                 let which = if files > 0 { format!("{} long {}", number(files), plural(files, "file", "files")) } else { "long files".into() };
                 format!("Reading the rest of {which} · {}%", percent(done, total))
@@ -482,16 +488,30 @@ impl Status {
             Activity::Indexing { done, total } if total > 0 && done < total => {
                 return Some(format!("Still indexing ({}%): some files aren't in yet", percent(done, total)));
             }
-            Activity::Adding { stage, done, total } => return Some(stage.caveat(running_percent(done, total))),
+            Activity::Adding { stage, done, total } => {
+                // Files not read yet are still said, beside what the stage lacks.
+                let caveat = stage.caveat(running_percent(done, total));
+                return Some(self.not_read(true).map_or(caveat.clone(), |left| format!("{caveat}; {left}")));
+            }
             _ => {}
         }
-        (self.pending > 0).then(|| {
-            let left = format!("{} {} indexed yet", number(self.pending), plural(self.pending, "file isn't", "files aren't"));
-            match self.parked.min(self.pending) {
-                0 => left,
-                parked => format!("{left}; {} tried again at the next check", number(parked)),
+        self.not_read(false)
+    }
+
+    /// Files that are waiting or half read, as the right side of the footer says them.
+    fn not_read(&self, with_unfinished: bool) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.pending > 0 {
+            let mut left = format!("{} {} indexed yet", number(self.pending), plural(self.pending, "file isn't", "files aren't"));
+            if self.parked.min(self.pending) > 0 {
+                left = format!("{left} ({} tried again at the next check)", number(self.parked.min(self.pending)));
             }
-        })
+            parts.push(left);
+        }
+        if with_unfinished && self.unfinished > 0 {
+            parts.push(format!("{} long {} not read to the end", number(self.unfinished), plural(self.unfinished, "file is", "files are")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     /// What the pages show: the line, the progress, the caveat, and the counts.
@@ -674,7 +694,7 @@ mod tests {
     fn the_rust_engines_code_and_text_counts_both_count() {
         let mut status = Status::default();
         rust(&mut status, json!({"event": "idle", "files": 7, "searchable": 7, "pending": 0, "unfinished": 0, "code": false}));
-        rust(&mut status, json!({"event": "idle", "files": 100, "searchable": 90, "pending": 10, "unfinished": 0, "code": true}));
+        rust(&mut status, json!({"event": "idle", "code_files": 100, "code_searchable": 90, "code_pending": 10, "code_unfinished": 0, "code": true}));
         assert_eq!((status.files, status.searchable, status.pending), (107, 97, 10));
     }
 
@@ -773,7 +793,9 @@ mod tests {
             assert!(!caveat.clone().unwrap_or_default().contains("100%"), "{caveat:?}");
             assert!(status.progress(ready).is_none_or(|p| p < 1.0), "{:?}", status.progress(ready));
         } else {
-            assert_eq!(caveat.as_ref().filter(|c| c.starts_with("Still") || c.contains("added")), None, "{line} / {caveat:?}");
+            // Nothing under way: no stage left running, and no caveat that tells of one.
+            assert_ne!(status.snapshot(true, ready)["activity"], "adding", "{line}");
+            assert_eq!(caveat.as_ref().filter(|c| c.starts_with("Still") || c.contains("added") || c.contains("in yet")), None, "{line} / {caveat:?}");
         }
         (line, caveat)
     }
@@ -787,9 +809,11 @@ mod tests {
         status.set_enabled(Engine::Swift, false);
         rust(&mut status, json!({"event": "sync", "new": 2305, "files": 2305, "pending": 2305, "searchable": 0, "code": false,
                                   "code_files": 0, "code_pending": 0, "code_searchable": 0}));
-        rust(&mut status, json!({"event": "file", "done": 2305, "total": 2305, "state": "done"}));
-        // The real run says each file; here the counts the helper gives at its next report stand for them.
-        rust(&mut status, json!({"event": "counts", "files": 2305, "searchable": 2305, "pending": 0, "code_files": 0}));
+        // The real run: one `file` event for each, the last one at 2305 of 2305, then the meaning stage.
+        for done in 1..=2305 {
+            rust(&mut status, json!({"event": "file", "done": done, "total": 2305, "state": "done"}));
+        }
+        assert_eq!((status.pending, status.searchable), (0, 2305));
         let (line, caveat) = story(&status, &ready);
         assert_eq!(line, "Finishing up…");
         assert_eq!(caveat, None, "every file is read: nothing 'isn't in yet' on the words' side");
@@ -834,7 +858,7 @@ mod tests {
         rust(&mut status, json!({"event": "idle", "files": 10, "pending": 2, "searchable": 8, "code": false, "code_files": 0}));
         let (line, caveat) = story(&status, &ready);
         assert_eq!(line, "2 files waiting · 2 tried again at the next check");
-        assert_eq!(caveat.as_deref(), Some("2 files aren't indexed yet; 2 tried again at the next check"));
+        assert_eq!(caveat.as_deref(), Some("2 files aren't indexed yet (2 tried again at the next check)"));
         rust(&mut status, json!({"event": "sync", "new": 0, "files": 10, "pending": 2, "searchable": 8, "code": false, "code_files": 0}));
         assert_eq!(status.parked, 0);
         assert_eq!(story(&status, &ready).0, "2 files waiting to be indexed");
@@ -898,10 +922,98 @@ mod tests {
         let adding = status.snapshot(true, &ready);
         assert_eq!(adding["activity"], "adding");
         assert_eq!(adding["badge"], "Adding meaning");
-        assert_eq!(adding["caveat"], "Meaning isn't added to some files yet (63%)");
+        assert_eq!(adding["caveat"], "Meaning isn't added to some files yet (63%); 2 files aren't indexed yet (2 tried again at the next check)");
         assert_eq!(adding["progress"], 0.63);
         assert_eq!(adding["indexing"], Value::Null);
         assert!(!adding["line"].as_str().unwrap_or_default().contains("100%"));
+    }
+
+    #[test]
+    fn a_count_that_failed_leaves_the_last_good_numbers_and_never_text_counts_in_the_code_index() {
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 7, "searchable": 7, "pending": 0, "code_files": 40, "code_searchable": 39, "code_pending": 1}));
+        assert_eq!((status.files, status.pending), (47, 1));
+        // The code index's count failed: its keys are not in the event.
+        rust(&mut status, json!({"event": "sync", "code": true, "new": 0, "files": 8, "searchable": 8, "pending": 0, "unfinished": 0, "meaning_waiting": 0}));
+        assert_eq!((status.files, status.searchable, status.pending), (48, 47, 1), "code stays 40 files, 1 waiting");
+        // The text index's count failed.
+        rust(&mut status, json!({"event": "sync", "code": false, "new": 0, "code_files": 41, "code_searchable": 41, "code_pending": 0}));
+        assert_eq!((status.files, status.searchable, status.pending), (49, 49, 0), "text stays 8 files");
+    }
+
+    #[test]
+    fn the_caveat_while_a_stage_runs_still_says_files_that_are_not_in() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 10, "searchable": 6, "pending": 3, "unfinished": 1, "code_files": 0}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "done": 0, "total": 0}));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 63, "waiting": 37, "code": false}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "Adding meaning · 63%", "not 'Words ready': files wait and one is half read");
+        assert_eq!(caveat.as_deref(), Some("Meaning isn't added to some files yet (63%); 3 files aren't indexed yet (1 tried again at the next check); 1 long file is not read to the end"));
+        // The Swift backlog counts too.
+        let mut both = Status::default();
+        both.apply(&json!({"event": "idle", "files": 5, "searchable": 2, "pending": 3, "unfinished": 0}));
+        rust(&mut both, json!({"event": "meaning", "state": "progress", "done": 1, "waiting": 9, "code": false}));
+        assert_eq!(story(&both, &ready).1.as_deref(), Some("Meaning isn't added to some files yet (10%); 3 files aren't indexed yet"));
+    }
+
+    #[test]
+    fn set_aside_files_that_are_read_leave_the_count_before_the_next_sync() {
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "sync", "new": 1, "files": 1, "pending": 1, "searchable": 0, "code_files": 0}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "done": 0, "total": 1}));
+        assert_eq!(status.parked, 1);
+        rust(&mut status, json!({"event": "idle", "files": 1, "pending": 0, "searchable": 1, "code_files": 0}));
+        assert_eq!(status.parked, 0);
+    }
+
+    #[test]
+    fn a_failed_meaning_for_one_file_does_not_start_or_end_the_stage() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 0}));
+        rust(&mut status, json!({"event": "meaning", "state": "failed", "path": "/a.txt", "note": "refused", "code": false}));
+        assert_eq!(story(&status, &ready).0, "5 files indexed");
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 1, "waiting": 3, "code": false}));
+        rust(&mut status, json!({"event": "meaning", "state": "failed", "path": "/a.txt", "note": "refused", "code": false}));
+        assert_eq!(story(&status, &ready).0, "Words ready · adding meaning 25%");
+    }
+
+    #[test]
+    fn an_interrupted_stage_is_cleared_by_the_next_idle_and_a_restart_exit_keeps_it() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 0}));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 1, "waiting": 3, "code": false}));
+        // Exit 75 and 76 are answered with a new process: the work goes on, no error.
+        for code in [75, 76] {
+            rust(&mut status, json!({"event": "exit", "status": code}));
+            assert_eq!(status.snapshot(true, &ready)["activity"], "adding", "{code}");
+            assert!(!matches!(status.activity, Activity::Failed(_)));
+        }
+        // No `meaning done`: the stage was interrupted (a sync, a stop). The idle that follows ends it.
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 0}));
+        assert_eq!(story(&status, &ready), ("5 files indexed".to_string(), None));
+        // A helper that ends while a stage runs ends it too.
+        rust(&mut status, json!({"event": "structure", "done": 1, "waiting": 3, "complete": false, "code": true}));
+        rust(&mut status, json!({"event": "exit", "status": 0}));
+        assert_eq!(story(&status, &ready).1, None);
+    }
+
+    #[test]
+    fn a_describe_report_without_counts_ends_nothing_and_starts_nothing() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 0}));
+        rust(&mut status, json!({"event": "describe", "described": 0, "marked": 0, "wrote": 0, "done": null, "waiting": null}));
+        assert_eq!(story(&status, &ready), ("5 files indexed".to_string(), None));
     }
 
     #[test]

@@ -554,10 +554,12 @@ function renderProgress() {
     note = "RayDex times its model on this computer once, to tell how long indexing takes here.";
   } else if (state.activity === "indexing" && state.indexing) {
     const { done: count, total } = state.indexing;
-    label = "Reading your files";
-    fraction = total ? count / total : 0;
-    const seconds = timeLeft();
-    time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
+    // Every file read and the pass not over: the footer's words, and a bar that isn't full.
+    const over = total > 0 && count >= total;
+    label = over ? (state.line || "Finishing up…") : "Reading your files";
+    fraction = total ? Math.min(0.99, count / total) : 0;
+    const seconds = over ? null : timeLeft();
+    time = over ? "" : `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
     note = "You can search right away: results fill in as RayDex reads your files, newest first.";
   } else if (state.activity === "finishing" && progress.rest) {
     const { done: count, total, files } = progress.rest;
