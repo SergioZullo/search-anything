@@ -16,12 +16,18 @@ path = "src/lib.rs"
 name = "search-anything-engine"
 path = "src/main.rs"
 
+# The PDF reader: the only program that loads PDFium, so the only one signed with the entitlement for it.
+[[bin]]
+name = "search-anything-pdf"
+path = "src/pdf_main.rs"
+
 [dependencies]
 # The program's parts.
 engine = { path = "../engine" }
 # The words of Office files, web pages and rich text. Run only in a worker process (`docworker`).
 docs = { path = "../docs" }
-# The pages of a PDF, with Apple Vision's reading of the ones that are pictures. Run only in a worker process (`docworker`).
+# The pages of a PDF, with Apple Vision's reading of the ones that are pictures. Only the PDF reader (`src/pdf_main.rs`) uses
+# it, so that the engine does not link it and never loads PDFium; the engine's tests use it to check the numbers it keeps.
 pdf = { path = "../pdf" }
 crawl = { path = "../crawl" }
 store = { path = "../store" }

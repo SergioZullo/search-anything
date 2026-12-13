@@ -23,13 +23,17 @@
 //! past [`WALL_LIMIT`], less memory left than the cap, a SIGKILL that was not ours, no program to start) is `Later`: the
 //! file stays pending and is read at a later sync.
 //!
-//! **PDFs** go through the same worker, in a mode of its own: `extract pdf <milliseconds> <pdfium> <from> <to>`, the pages
-//! `from..to` (0-based) of the file given as stdin, answered as one frame tagged `P` ([`PdfPages`]). A PDF is read in steps of
-//! [`pdf::PDF_STEP`] pages, one worker for each, so that the processor limit holds a step and not the whole file (a page
+//! **PDFs** go through a worker of the same kind that is a program of its own, [`PDF_READER`] (`search-anything-pdf`, next
+//! to the engine): `search-anything-pdf <milliseconds> <pdfium> <from> <to>`, the pages `from..to` (0-based) of the file
+//! given as stdin, answered as one frame tagged `P` ([`PdfPages`]). It is the only program that loads PDFium, so that it
+//! alone is signed with the entitlement that allows it (`scripts/pdf.entitlements`) and the engine, which does not link the
+//! `pdf` crate, is signed with none. A PDF is read in steps of
+//! [`PDF_STEP`] pages, one worker for each, so that the processor limit holds a step and not the whole file (a page
 //! read by Apple Vision takes up to 0.8 s: 30 of them are 24 s, so a step may use 30 s and 2 s a page, at most 90 s: see
 //! [`pdf_cpu_limit`]); it is looked at every [`PDF_POLL`] (10 ms) and held to [`PDF_MEMORY_CAP`] (256 MiB), which with the
 //! frame the parent holds ([`PDF_PARENT_HOLD`]) and the overshoot ([`PDF_OVERSHOOT`]) keeps the whole process under 400 MB. The indexer keeps the steps in memory and stores them
 //! together, in one commit, so a file is never half stored; what a later step that fails costs is in `Indexer::read_pdf`.
+//! Without the reader program a PDF waits ([`Config::pdf_reader`]).
 //!
 //! Every queue and buffer here has a size written beside it: the file (never held by the parent; the worker's buffer is
 //! 64 KiB, and the zip reader's own limits hold what it takes), the frame (a header of 5 bytes, then a body of at most
@@ -46,6 +50,43 @@ use std::time::{Duration, Instant};
 
 /// The hidden command of the engine that is the worker.
 pub const COMMAND: &str = "extract";
+
+/// The PDF reader's file name, in the folder of the engine. It is a program of its own, and the only one that loads
+/// PDFium: macOS's library validation refuses a library whose Team ID differs from the program's, a local signing identity
+/// has none, and so the program that loads PDFium has to be exempt (`scripts/pdf.entitlements`) and the engine, which
+/// runs the index and the model and reads the person's files, must not be.
+pub const PDF_READER: &str = "search-anything-pdf";
+
+/// Where the PDF reader is for an engine at `engine`: next to it. A path that is not there makes a PDF wait.
+pub fn pdf_reader_beside(engine: &std::path::Path) -> PathBuf {
+    engine
+        .parent()
+        .map(|folder| folder.join(PDF_READER))
+        .unwrap_or_default()
+}
+
+// The reader's numbers that the engine needs, written here because this program does not link the `pdf` crate (that is
+// the point of the reader being a program of its own). `tests/pdfs.rs` checks that they are the crate's.
+/// Pages of a step of a PDF (`pdf::PDF_STEP`).
+pub const PDF_STEP: usize = 30;
+/// A PDF's pages past this are left out (`pdf::MAX_PAGES`).
+pub const PDF_MAX_PAGES: usize = 5_000;
+/// The most text the reader hands over in one step before it stops (`pdf::MAX_CALL_TEXT_BYTES`).
+pub const PDF_CALL_TEXT_BYTES: usize = 16 << 20;
+/// The most text of one page (`pdf::MAX_PAGE_TEXT_BYTES`).
+pub const PDF_PAGE_TEXT_BYTES: usize = 1 << 20;
+/// The file name of the PDFium library on this system (`pdf::library_file_name`).
+pub const PDFIUM_FILE: &str = if cfg!(target_os = "windows") {
+    "pdfium.dll"
+} else if cfg!(target_os = "macos") {
+    "libpdfium.dylib"
+} else {
+    "libpdfium.so"
+};
+/// Whether pages that are pictures are read by Apple Vision (`pdf::ocr_available`): on every Mac the app runs on.
+pub const fn vision_available() -> bool {
+    cfg!(target_os = "macos")
+}
 
 /// How much processor time (user and system) a worker may use. Measured on 2026-12-13 (release build, Apple silicon):
 /// the slowest file the readers can be given within their own limits, a docx whose one part inflates to 63 MiB (the entry
@@ -146,8 +187,7 @@ pub const MAX_PDF_FILE_BYTES: u64 = 2 << 30;
 /// The most bytes of one PDF frame: the crate stops a call after the page that passed `pdf::MAX_CALL_TEXT_BYTES`
 /// (16 MiB), so at most that and two more pages of `pdf::MAX_PAGE_TEXT_BYTES` (a page's text and its glyph-order text),
 /// the title (1 KiB) and 13 bytes for each of at most 200 pages, in a buffer of exactly the length the header gives.
-pub const MAX_PDF_FRAME_BYTES: usize =
-    pdf::MAX_CALL_TEXT_BYTES + 2 * pdf::MAX_PAGE_TEXT_BYTES + (8 << 10);
+pub const MAX_PDF_FRAME_BYTES: usize = PDF_CALL_TEXT_BYTES + 2 * PDF_PAGE_TEXT_BYTES + (8 << 10);
 
 /// The most of a reader's error that is kept (its words are a sentence).
 pub const MAX_ERROR_BYTES: usize = 4096;
@@ -214,6 +254,9 @@ pub const MUTATE_MARK: &[u8] = b"RAYDEX-TEST-MUTATE";
 pub struct Config {
     /// The engine's own program. In a test binary `current_exe` is the test harness, so a test names the engine.
     pub program: PathBuf,
+    /// The PDF reader, `search-anything-pdf`: a program of its own that is the only one that loads PDFium, so that the
+    /// engine can be signed without the right to load any library ([`PDF_READER`]). A test names the one cargo built.
+    pub pdf_reader: PathBuf,
     /// How much processor time a worker may use ([`CPU_LIMIT`]): past it is a verdict.
     pub cpu: Duration,
     /// How long a worker may live by the clock ([`WALL_LIMIT`]): past it the file waits.
@@ -228,6 +271,7 @@ impl Config {
     pub fn this_program() -> Config {
         Config {
             program: std::env::current_exe().unwrap_or_default(),
+            pdf_reader: pdf_reader_beside(&std::env::current_exe().unwrap_or_default()),
             cpu: CPU_LIMIT,
             wall: WALL_LIMIT,
             env: Vec::new(),
@@ -312,7 +356,7 @@ pub fn need_of(extension: &str, file: &std::fs::File) -> u64 {
 /// the blocks it needs), and what the process holds while it lives ([`PDF_PARENT_HOLD`]) and may be passed by
 /// ([`PDF_OVERSHOOT`]).
 pub fn pdf_need() -> u64 {
-    let vision = if pdf::ocr_available() { VISION_NEED } else { 0 };
+    let vision = if vision_available() { VISION_NEED } else { 0 };
     (BASE_NEED + PDF_RENDER_NEED + vision).min(PDF_MEMORY_CAP) + PDF_PARENT_HOLD + PDF_OVERSHOOT
 }
 
@@ -386,8 +430,20 @@ pub fn run(
     memory: u64,
     cancel: &dyn Fn() -> bool,
 ) -> Outcome {
-    let args = [extension.to_owned()];
-    match supervise(config, &args, input, memory, MEMORY_CAP, POLL, cancel) {
+    let before = [COMMAND.to_owned(), extension.to_owned()];
+    match supervise(
+        config,
+        &Launch {
+            program: &config.program,
+            before: &before,
+            after: &[],
+        },
+        input,
+        memory,
+        MEMORY_CAP,
+        POLL,
+        cancel,
+    ) {
         Supervised::Frame(tag, body) => {
             decode(tag, body).unwrap_or_else(|| Outcome::Failed(STOPPED_WORDS.into()))
         }
@@ -401,11 +457,20 @@ enum Supervised {
     Verdict(Outcome),
 }
 
-/// Starts the worker (`extract <args>`), gives it `input` as its stdin and holds it to the limits. `whole` is the
-/// memory cap at which a kill is a verdict about the file.
+/// What is started: a program, and the arguments it is given before and after its own deadline.
+struct Launch<'a> {
+    program: &'a std::path::Path,
+    before: &'a [String],
+    after: &'a [String],
+}
+
+/// Starts the program with the arguments `before`, the worker's own deadline in milliseconds and the arguments `after`
+/// (the document's worker is `search-anything-engine extract <extension> <ms>`, the PDF reader is
+/// `search-anything-pdf <ms> <pdfium> <from> <to>`), gives it `input` as its stdin and holds it to the limits. `whole`
+/// is the memory cap at which a kill is a verdict about the file.
 fn supervise(
     config: &Config,
-    args: &[String],
+    launch: &Launch,
     input: std::fs::File,
     memory: u64,
     whole: u64,
@@ -413,12 +478,11 @@ fn supervise(
     cancel: &dyn Fn() -> bool,
 ) -> Supervised {
     let deadline = config.wall + SELF_DEADLINE_SLACK;
-    let mut command = Command::new(&config.program);
+    let mut command = Command::new(launch.program);
     command
-        .arg(COMMAND)
-        .arg(&args[0])
+        .args(launch.before)
         .arg(deadline.as_millis().to_string())
-        .args(&args[1..])
+        .args(launch.after)
         .envs(config.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
@@ -429,7 +493,7 @@ fn supervise(
         Err(e) => {
             return later(format!(
                 "couldn't start the reader ({}): {e}",
-                config.program.display()
+                launch.program.display()
             ));
         }
     };
@@ -599,7 +663,8 @@ fn encode(answer: &Result<String, docs::DocError>) -> Vec<u8> {
     }
 }
 
-fn error_frame(words: &str) -> Vec<u8> {
+/// An error frame: `E` and the reader's words about the file.
+pub fn error_frame(words: &str) -> Vec<u8> {
     frame(b'E', words, MAX_ERROR_BYTES)
 }
 
@@ -639,7 +704,7 @@ pub fn pdfium_dir() -> Option<PathBuf> {
         .skip(1)
         .take(6)
         .map(|up| up.join("Vendor/pdfium/lib"))
-        .find(|lib| lib.join(pdf::library_file_name()).is_file())
+        .find(|lib| lib.join(PDFIUM_FILE).is_file())
 }
 
 /// One page as the worker read it. `text` is what is stored for the page, for keywords and for the meaning: the text
@@ -685,7 +750,7 @@ pub enum PdfOutcome {
     Stopped,
 }
 
-/// Reads pages `from..to` (0-based, at most [`pdf::PDF_STEP`] of them: the processor limit is made for a step) of `input`,
+/// Reads pages `from..to` (0-based, at most [`PDF_STEP`] of them: the processor limit is made for a step) of `input`,
 /// the open PDF, in a worker, held as [`run`] holds one but with [`PDF_MEMORY_CAP`] as the whole cap. `pdfium` is where
 /// the library is.
 pub fn run_pdf(
@@ -696,8 +761,7 @@ pub fn run_pdf(
     memory: u64,
     cancel: &dyn Fn() -> bool,
 ) -> PdfOutcome {
-    let args = [
-        "pdf".to_owned(),
+    let after = [
         pdfium.display().to_string(),
         pages.start.to_string(),
         pages.end.to_string(),
@@ -707,9 +771,20 @@ pub fn run_pdf(
         cpu: pdf_cpu_limit(config.cpu, pages.len()),
         ..config.clone()
     };
+    // The reader is its own program, not the engine: it is the only one that loads PDFium (see `pdf_reader_beside`).
+    if !config.pdf_reader.is_file() {
+        return PdfOutcome::Later(format!(
+            "the PDF reader is not installed ({}); left for the next sync",
+            config.pdf_reader.display()
+        ));
+    }
     match supervise(
         &config,
-        &args,
+        &Launch {
+            program: &config.pdf_reader,
+            before: &[],
+            after: &after,
+        },
         input,
         memory,
         PDF_MEMORY_CAP,
@@ -803,47 +878,18 @@ fn decode_pdf(body: &[u8]) -> Option<PdfPages> {
     })
 }
 
-/// The worker's side of a PDF: reads the pages `from..to` of `file` and answers with one frame. `None` for a library
-/// that would not load (the machine's trouble, not the file's: no frame, exit 1).
-fn serve_pdf(file: std::fs::File, library: &str, from: usize, to: usize) -> Option<Vec<u8>> {
-    let reader = match pdf::PdfReader::load(std::path::Path::new(library)) {
-        Ok(reader) => reader,
-        Err(_) => return None,
-    };
-    let mut read = PdfPages::default();
-    let mut request = pdf::Request::new(from..to);
-    request.ocr = true;
-    let outcome = reader.read_pages_of(file, &request, |page| {
-        let garbled = page.garbled.is_some();
-        read.pages.push(PdfPage {
-            number: u32::try_from(page.number).unwrap_or(u32::MAX),
-            image: page.image.is_some(),
-            ocr: page.ocr,
-            garbled,
-            text: page.garbled.unwrap_or(page.text),
-        });
-    });
-    match outcome {
-        Ok(outcome) => {
-            read.total = u32::try_from(outcome.total).unwrap_or(u32::MAX);
-            read.title = outcome.title;
-            read.next = match outcome.stopped {
-                Some(pdf::Stopped::TextLimit { next }) => u32::try_from(next).ok(),
-                None => None,
-            };
-            let body = encode_pdf(&read);
-            if body.len() > MAX_PDF_FRAME_BYTES {
-                return Some(error_frame("unreadable: more text than is read"));
-            }
-            let mut out = Vec::with_capacity(HEAD + body.len());
-            out.push(b'P');
-            out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_le_bytes());
-            out.extend_from_slice(&body);
-            Some(out)
-        }
-        Err(pdf::PdfError::Library(_)) => None,
-        Err(error) => Some(error_frame(&error.to_string())),
+/// The PDF reader's answer for what it read: one frame tagged `P`, or an error frame when the text is more than a frame
+/// holds. The PDF reader (`search-anything-pdf`) writes it.
+pub fn pdf_frame(read: &PdfPages) -> Vec<u8> {
+    let body = encode_pdf(read);
+    if body.len() > MAX_PDF_FRAME_BYTES {
+        return error_frame("unreadable: more text than is read");
     }
+    let mut out = Vec::with_capacity(HEAD + body.len());
+    out.push(b'P');
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
 }
 
 // ----- the worker --------------------------------------------------------------------------------------------------
@@ -869,55 +915,12 @@ pub fn serve(args: &[String]) -> i32 {
         args.first(),
         args.get(1).and_then(|ms| ms.parse::<u64>().ok()),
     ) else {
-        eprintln!("usage: extract <extension> <milliseconds> [pdf: <pdfium> <from> <to>]");
+        eprintln!("usage: extract <extension> <milliseconds>");
         return 2;
     };
-    // A PDF's worker is also told where the library is and which pages (0-based, from..to).
-    let pdf_job = if extension == "pdf" {
-        let number = |at: usize| args.get(at).and_then(|n| n.parse::<usize>().ok());
-        match (args.get(2), number(3), number(4)) {
-            (Some(library), Some(from), Some(to)) => Some((library.clone(), from, to)),
-            _ => {
-                eprintln!("usage: extract pdf <milliseconds> <pdfium> <from> <to>");
-                return 2;
-            }
-        }
-    } else {
-        None
-    };
-    let parent = std::os::unix::process::parent_id();
-    let deadline = Duration::from_millis(milliseconds);
-    let watching = std::thread::Builder::new()
-        .name("watch-parent".into())
-        .spawn(move || {
-            let began = Instant::now();
-            loop {
-                std::thread::sleep(PARENT_LOOK);
-                if std::os::unix::process::parent_id() != parent || began.elapsed() >= deadline {
-                    std::process::exit(EXIT_ORPHAN);
-                }
-            }
-        });
-    if watching.is_err() {
-        return 1;
-    }
-    // The system may refuse; the worker then reads at the QoS it was started with, which is also the parent's clamp.
-    let _ = governor::lower_priority(governor::Scope::ThreadUtility);
-    // The file is the worker's stdin, already open: a copy of the descriptor, not a file opened by name.
-    let Ok(owned) = std::io::stdin().as_fd().try_clone_to_owned() else {
+    let Some(file) = take_stdin_as_worker(Duration::from_millis(milliseconds)) else {
         return 1;
     };
-    let file = std::fs::File::from(owned);
-    if let Some((library, from, to)) = pdf_job {
-        return match file.metadata() {
-            Ok(meta) if meta.is_file() => match serve_pdf(file, &library, from, to) {
-                Some(frame) => write_frame(&frame),
-                None => 1,
-            },
-            Ok(_) => write_frame(&error_frame("unreadable: not a regular file")),
-            Err(_) => 1,
-        };
-    }
     let frame = match file.metadata() {
         Ok(meta) if meta.is_file() => {
             #[cfg(debug_assertions)]
@@ -937,7 +940,35 @@ pub fn serve(args: &[String]) -> i32 {
     write_frame(&frame)
 }
 
-fn write_frame(frame: &[u8]) -> i32 {
+/// What every worker does first, whatever it reads (the engine's `extract` and the PDF reader): lives only as long as its
+/// parent does and `deadline` (a thread looks at the parent's pid every 250 ms, and ends the process with [`EXIT_ORPHAN`]
+/// when it changes or the deadline has passed), runs at the QoS class utility, and takes its stdin, the document already
+/// open, as a file (a copy of the descriptor, not a file opened by name). None: the system refused a thread or the
+/// descriptor, which is not the file's doing.
+pub fn take_stdin_as_worker(deadline: Duration) -> Option<std::fs::File> {
+    let parent = std::os::unix::process::parent_id();
+    let watching = std::thread::Builder::new()
+        .name("watch-parent".into())
+        .spawn(move || {
+            let began = Instant::now();
+            loop {
+                std::thread::sleep(PARENT_LOOK);
+                if std::os::unix::process::parent_id() != parent || began.elapsed() >= deadline {
+                    std::process::exit(EXIT_ORPHAN);
+                }
+            }
+        });
+    if watching.is_err() {
+        return None;
+    }
+    // The system may refuse; the worker then reads at the QoS it was started with, which is also the parent's clamp.
+    let _ = governor::lower_priority(governor::Scope::ThreadUtility);
+    let owned = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+    Some(std::fs::File::from(owned))
+}
+
+/// Writes a frame to stdout and returns the exit code of a worker that did: 0, or 1 when the write failed.
+pub fn write_frame(frame: &[u8]) -> i32 {
     let mut out = std::io::stdout().lock();
     if out.write_all(frame).and_then(|()| out.flush()).is_err() {
         return 1;
@@ -1192,6 +1223,29 @@ mod tests {
         }
     }
 
+    /// The engine does not link the `pdf` crate, so it writes down the numbers it needs of it. The crate is still built for
+    /// the PDF reader, so this is where they are held to it.
+    #[test]
+    fn the_numbers_the_engine_keeps_of_the_pdf_crate_are_the_crates() {
+        assert_eq!(PDF_STEP, pdf::PDF_STEP);
+        assert_eq!(PDF_MAX_PAGES, pdf::MAX_PAGES);
+        assert_eq!(PDF_CALL_TEXT_BYTES, pdf::MAX_CALL_TEXT_BYTES);
+        assert_eq!(PDF_PAGE_TEXT_BYTES, pdf::MAX_PAGE_TEXT_BYTES);
+        assert_eq!(vision_available(), pdf::ocr_available());
+        assert_eq!(
+            std::ffi::OsString::from(PDFIUM_FILE),
+            pdf::library_file_name()
+        );
+    }
+
+    #[test]
+    fn the_pdf_reader_is_looked_for_next_to_the_engine() {
+        assert_eq!(
+            pdf_reader_beside(std::path::Path::new("/app/helper/search-anything-engine")),
+            PathBuf::from("/app/helper/search-anything-pdf")
+        );
+    }
+
     #[test]
     fn a_pdf_step_survives_the_frame() {
         let read = PdfPages {
@@ -1241,8 +1295,8 @@ mod tests {
 
     #[test]
     fn a_pdf_frame_may_be_as_big_as_the_crates_call_and_no_bigger() {
-        const { assert!(pdf::MAX_CALL_TEXT_BYTES + 2 * pdf::MAX_PAGE_TEXT_BYTES < MAX_PDF_FRAME_BYTES) };
-        const { assert!(MAX_PDF_FRAME_BYTES < 2 * pdf::MAX_CALL_TEXT_BYTES) };
+        const { assert!(PDF_CALL_TEXT_BYTES + 2 * PDF_PAGE_TEXT_BYTES < MAX_PDF_FRAME_BYTES) };
+        const { assert!(MAX_PDF_FRAME_BYTES < 2 * PDF_CALL_TEXT_BYTES) };
         let mut head = vec![b'P'];
         head.extend_from_slice(&(MAX_PDF_FRAME_BYTES as u32 + 1).to_le_bytes());
         assert!(matches!(hear(&head[..]), Some(Heard::Nonsense)));
@@ -1261,7 +1315,7 @@ mod tests {
             Duration::from_secs(120)
         );
         // 0.8 s a page (Vision and the render, measured) with a margin of at least 2.5, for the steps there are.
-        for pages in 1..=pdf::PDF_STEP {
+        for pages in 1..=PDF_STEP {
             let need = Duration::from_millis(800) * pages as u32;
             assert!(
                 pdf_cpu_limit(base, pages) >= need.mul_f64(2.5),
@@ -1276,7 +1330,7 @@ mod tests {
         let held = PDF_PARENT_HOLD + PDF_OVERSHOOT;
         assert!(need >= BASE_NEED + PDF_RENDER_NEED + held);
         let vision_need = BASE_NEED + PDF_RENDER_NEED + VISION_NEED + held;
-        assert_eq!(need >= vision_need, pdf::ocr_available());
+        assert_eq!(need >= vision_need, vision_available());
         assert!(need <= PDF_MEMORY_CAP + held);
         // A process held to 400 MiB with the 66 MB it was seen to use (the encoder let go) has room for the whole cap, the
         // frame it holds and the overshoot, and it is not past the limit with them: the worker's cap plus those fits.

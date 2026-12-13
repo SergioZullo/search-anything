@@ -56,6 +56,12 @@ leaves of its limit; a file that needs more than is left waits), and ends with i
 batch: `failed` with a short reason only for what the file itself makes a reader do (too much processor time, the whole
 memory cap, a crash), and pending, to be read later, for what the machine did.
 
+A PDF (when the Rust engine owns them, the shell's `pdfEngine` setting) is read the same way, by a second program next to the
+engine, `search-anything-pdf` (`search-anything-pdf <ms> <pdfium> <from> <to>`: the open file as standard input, one frame of
+the pages on standard output, 30 pages a step). It is the only program that loads PDFium, and so the only one signed with
+`scripts/pdf.entitlements` (library validation off, which a local signing identity needs to load a library of its own bundle);
+the engine is signed with no entitlements and does not link the PDF crate.
+
 Separate processes are kept on purpose. A crash while reading a strange file can't take the app down, and when the
 process ends all of its memory, the model's included, goes back to the system.
 
@@ -69,7 +75,8 @@ process ends all of its memory, the model's included, goes back to the system.
 | `crawl` | walks the folders, applies the filters, says what changed | only reading macOS's "not downloaded" flag |
 | `store` | the index: SQLite and the vector file | only mapping the vector file |
 | `governor` | decides when work may happen and when it must rest | only asking the system about memory, power and heat |
-| `search-anything-engine` | the program: commands and JSON lines | no |
+| `pdf` | a PDF's pages through PDFium, and Apple Vision for the ones that are pictures; linked by the PDF reader only | only the Apple Vision calls |
+| `search-anything-engine` | the program: commands and JSON lines, and the PDF reader (`search-anything-pdf`) | no |
 
 A llama context may only be used by one thread. The types say so: they are neither `Send` nor `Sync`, and the compiler holds
 the rest of the code to it.

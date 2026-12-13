@@ -1,5 +1,4 @@
-//! PDFs through the whole words and meaning stages, each read by a worker process (the engine's own binary, started as
-//! `extract pdf`), in steps of 30 pages. The fixtures are written here by hand. They need PDFium (scripts/fetch-pdfium.sh):
+//! PDFs through the whole words and meaning stages, each read by a worker process (`search-anything-pdf`, the PDF reader), in steps of 30 pages. The fixtures are written here by hand. They need PDFium (scripts/fetch-pdfium.sh):
 //! without it a test skips, with the reason printed, as the tests that need the model do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: a failure is the report
 
@@ -16,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const ENGINE: &str = env!("CARGO_BIN_EXE_search-anything-engine");
+const PDF_READER: &str = env!("CARGO_BIN_EXE_search-anything-pdf");
 
 /// Whether PDFium is where the engine looks for it; if not, the reason is printed and the test returns.
 fn available() -> bool {
@@ -204,6 +204,7 @@ impl Folder {
 fn worker() -> docworker::Config {
     docworker::Config {
         program: ENGINE.into(),
+        pdf_reader: PDF_READER.into(),
         cpu: docworker::CPU_LIMIT,
         wall: docworker::WALL_LIMIT,
         env: Vec::new(),
@@ -359,7 +360,7 @@ fn a_page_over_4000_characters_is_embedded_as_its_first_4000_characters_after_a_
     assert_eq!(texts[0].chars().count() - prefix.chars().count(), 4000);
 }
 
-/// What the bomb's worker reaches over its cap: the worker is started as the indexer starts it (`extract pdf`, the bomb's
+/// What the bomb's worker reaches over its cap: the worker is started as the indexer starts it (`search-anything-pdf`, the bomb's
 /// page, the file as stdin), its footprint is looked at every 2 ms for the peak, and it is killed by a look every
 /// `PDF_POLL`, as `docworker` kills one. Peak footprint, not resident size (which the first measurement of this was).
 #[test]
@@ -371,8 +372,8 @@ fn the_bomb_is_killed_before_it_passes_its_cap_by_more_than_the_overshoot() {
     folder.write("bomb.pdf", &bomb_page_pdf(0));
     let library = docworker::pdfium_dir().unwrap();
     let file = std::fs::File::open(folder.docs().join("bomb.pdf")).unwrap();
-    let mut child = std::process::Command::new(ENGINE)
-        .args(["extract", "pdf", "300000"])
+    let mut child = std::process::Command::new(PDF_READER)
+        .arg("300000")
         .arg(&library)
         .args(["0", "1"])
         .stdin(std::process::Stdio::from(file))
@@ -466,14 +467,25 @@ fn a_pdf_that_does_not_open_fails_with_the_readers_words() {
 }
 
 #[test]
-fn without_the_library_a_pdf_waits_and_is_not_called_unreadable() {
+fn without_the_pdf_reader_a_pdf_waits_and_is_not_called_unreadable() {
     let folder = Folder::new();
     folder.write("a.pdf", &pdf(&[prose("a", 4)], None));
-    let (mut indexer, _sink, _source) = indexer(&folder, 100 << 20);
-    indexer.settings.docs.program = Path::new("/nonexistent/engine").to_path_buf();
+    let (mut indexer, sink, _source) = indexer(&folder, 100 << 20);
+    indexer.settings.docs.pdf_reader = Path::new("/nonexistent/search-anything-pdf").to_path_buf();
     assert_eq!(must_finish(indexer.run()), RunEnd::Done);
     drop(indexer);
-    assert!(line_of(&dump_of(&folder), "a.pdf").contains(" pdf pending "));
+    let dump = dump_of(&folder);
+    let line = line_of(&dump, "a.pdf");
+    assert!(line.contains(" pdf pending "), "{line}");
+    let note = sink
+        .named("file")
+        .into_iter()
+        .find_map(|e| e["note"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(
+        note,
+        "the PDF reader is not installed; left for the next sync"
+    );
 }
 
 #[test]

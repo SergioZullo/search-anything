@@ -1067,7 +1067,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         self.read_pdf(path, identity)
     }
 
-    /// A PDF, read by workers in steps of `pdf::PDF_STEP` pages, each of which is handed the open file (opened once, as for any
+    /// A PDF, read by workers in steps of `docworker::PDF_STEP` pages, each of which is handed the open file (opened once, as for any
     /// document) and held to the limits of `docworker` for itself. The steps stay in memory (at most
     /// `docworker::MAX_PDF_TEXT_BYTES` of text) and become one content, committed in one transaction with the file's
     /// link: a PDF is never half stored, and an interruption (a stop, a worker that could not start, a file that
@@ -1091,6 +1091,13 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 return Err(());
             }
         };
+        if !self.settings.docs.pdf_reader.is_file() {
+            self.park(
+                path,
+                "the PDF reader is not installed; left for the next sync",
+            );
+            return Err(());
+        }
         let Some(pdfium) = docworker::pdfium_dir() else {
             self.park(path, "PDFium is not installed; left for the next sync");
             return Err(());
@@ -1100,7 +1107,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         let stop = self.shared.stop.clone();
         let mut read_pages: Vec<docworker::PdfPage> = Vec::new();
         let (mut total, mut title) = (0usize, None);
-        let (mut cursor, mut end) = (0usize, pdf::PDF_STEP);
+        let (mut cursor, mut end) = (0usize, docworker::PDF_STEP);
         let (mut text_bytes, mut with_text) = (0usize, 0usize);
         let mut stopped: Option<(usize, String)> = None;
         while cursor < end {
@@ -1121,7 +1128,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 self.again.push(path.to_owned());
                 return Err(());
             };
-            let to = (cursor + pdf::PDF_STEP).min(end);
+            let to = (cursor + docworker::PDF_STEP).min(end);
             let outcome = docworker::run_pdf(
                 &self.settings.docs,
                 input,
@@ -1134,7 +1141,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 docworker::PdfOutcome::Pages(read) => {
                     if cursor == 0 {
                         total = read.total as usize;
-                        end = total.min(pdf::MAX_PAGES);
+                        end = total.min(docworker::PDF_MAX_PAGES);
                     }
                     title = title.or(read.title);
                     for page in &read.pages {

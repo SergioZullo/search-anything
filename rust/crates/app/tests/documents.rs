@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 const ENGINE: &str = env!("CARGO_BIN_EXE_search-anything-engine");
+const PDF_READER: &str = env!("CARGO_BIN_EXE_search-anything-pdf");
 
 // ----- fixtures ----------------------------------------------------------------------------------------------------
 
@@ -329,6 +330,7 @@ impl Folder {
 fn worker(hooks: bool) -> docworker::Config {
     docworker::Config {
         program: ENGINE.into(),
+        pdf_reader: PDF_READER.into(),
         cpu: docworker::CPU_LIMIT,
         wall: docworker::WALL_LIMIT,
         env: if hooks {
@@ -824,6 +826,7 @@ fn a_file_waits_when_no_worker_can_be_started() {
     folder.write("b.txt", b"A plain note about the harbour committee.");
     let docs = docworker::Config {
         program: "/nonexistent/engine".into(),
+        pdf_reader: PDF_READER.into(),
         cpu: docworker::CPU_LIMIT,
         wall: docworker::WALL_LIMIT,
         env: Vec::new(),

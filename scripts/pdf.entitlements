@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The PDF reader's one entitlement, and no other program's. The reader (search-anything-pdf) loads libpdfium.dylib
+     (Contents/Frameworks) at run time, and under the hardened runtime macOS's library validation refuses a library whose
+     Team ID differs from the program's: with a local or ad hoc identity there is none to match ("mapping process and mapped
+     file (non-platform) have different Team IDs"), and every PDF would wait for ever. This turns validation off for this one
+     small program, which loads nothing but the PDFium this script copied and signed into the bundle (the engine gives it the
+     path), reads one file that is already open (its stdin) and answers on stdout. The engine, which runs the index, the
+     search and the model, is signed with no entitlements and so can load only libraries signed by the system or by itself. -->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

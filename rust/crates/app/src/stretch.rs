@@ -259,9 +259,10 @@ pub fn prepare_pdf(
     let detail = match (stopped, cut_at) {
         (Some((read_to, why)), _) => Some(format!("read to page {read_to}, not after: {why}")),
         (None, Some(kept)) => Some(format!("the first {kept} pages with text of {total}")),
-        (None, None) if total > pdf::MAX_PAGES => {
-            Some(format!("the first {} of {total} pages", pdf::MAX_PAGES))
-        }
+        (None, None) if total > docworker::PDF_MAX_PAGES => Some(format!(
+            "the first {} of {total} pages",
+            docworker::PDF_MAX_PAGES
+        )),
         (None, None) => None,
     };
     Prepared::Content {
