@@ -566,6 +566,8 @@ function renderProgress() {
     const later = selectionPart().later, pace = progress.pace || 1;
     time = `${Math.floor(fraction * 100)}%` + (later > 0 ? ` · ${leftText(later * (1 - fraction) * pace)}` : "");
     note = "Everything is searchable; long PDFs and documents are being read past their first pages.";
+  } else if (state.activity === "adding") {
+    ({ label, fraction, time, note } = addingView(state));
   } else if (state.activity === "idle" || (state.activity === "starting" && state.searchable > 0 && !state.pending)) {
     label = state.searchable ? `${state.searchable.toLocaleString()} ${state.searchable === 1 ? "file" : "files"} indexed` : "Up to date";
     done = true;

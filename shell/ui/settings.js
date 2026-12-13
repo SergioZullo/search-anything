@@ -146,10 +146,7 @@ function renderStatus() {
   $("status-line").textContent = state.line || "";
   $("status-bar").hidden = state.progress == null;
   $("status-fill").style.width = `${Math.round(100 * (state.progress || 0))}%`;
-  const parts = [`${(state.searchable || 0).toLocaleString()} of ${(state.files || 0).toLocaleString()} files searchable`];
-  if (state.pending) parts.push(`${state.pending.toLocaleString()} waiting`);
-  if (state.unfinished) parts.push(`${state.unfinished.toLocaleString()} long ${state.unfinished === 1 ? "file" : "files"} to finish`);
-  $("status-detail").textContent = parts.join(" · ");
+  $("status-detail").textContent = statusDetail(state);
   $("pause").hidden = !info.folders?.length;
   $("pause").textContent = state.paused ? "Resume" : "Pause";
 }

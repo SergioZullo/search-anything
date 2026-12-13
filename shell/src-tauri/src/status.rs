@@ -882,6 +882,28 @@ mod tests {
     }
 
 
+    /// What the pages receive: the footer's left (`line`, `progress`), right (`caveat`), the panel's `badge`, setup's `activity`,
+    /// and Settings' `parked`, in the snapshot's JSON.
+    #[test]
+    fn the_snapshot_the_pages_get_carries_the_stage_and_the_parked_files() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 100, "searchable": 98, "pending": 2, "code_files": 0}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "done": 0, "total": 0}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "done": 0, "total": 0}));
+        let idle = status.snapshot(true, &ready);
+        assert_eq!((idle["parked"].clone(), idle["pending"].clone()), (json!(2), json!(2)));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 63, "waiting": 37, "code": false}));
+        let adding = status.snapshot(true, &ready);
+        assert_eq!(adding["activity"], "adding");
+        assert_eq!(adding["badge"], "Adding meaning");
+        assert_eq!(adding["caveat"], "Meaning isn't added to some files yet (63%)");
+        assert_eq!(adding["progress"], 0.63);
+        assert_eq!(adding["indexing"], Value::Null);
+        assert!(!adding["line"].as_str().unwrap_or_default().contains("100%"));
+    }
+
     #[test]
     fn numbers() {
         assert_eq!(number(0), "0");
