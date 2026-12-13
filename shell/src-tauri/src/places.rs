@@ -91,10 +91,16 @@ pub fn models_complete(folder: &Path) -> bool {
 /// (switched one, deleted one): the folder is theirs from then on, empty or not.
 pub const CHOSEN_MARK: &str = ".chosen";
 
-/// Our folder has anything in it (a model, a part of one, the mark of a choice): it has been used, and DigUp's is not looked at
-/// again, however much of ours is gone since.
+/// Our folder has been used for the search model: a search half in it, whole (by size), or a part of one, or the mark of a
+/// choice. DigUp's is not looked at again then, however much of ours is gone since. The descriptions' model, a stray
+/// `.DS_Store` and the like don't count: they say nothing about which folder the search model is read from.
 fn has_been_used(folder: &Path) -> bool {
-    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+    if folder.join(CHOSEN_MARK).is_file() {
+        return true;
+    }
+    crate::models::SEARCH_HALVES.into_iter().map(crate::models::pin).any(|pin| {
+        crate::models::present(folder, pin).is_some() || folder.join(format!("{}.part", pin.file)).is_file()
+    })
 }
 
 /// Leaves the mark of a choice in `ours` (made if it isn't there).
@@ -172,9 +178,11 @@ mod tests {
         folder
     }
 
+    /// The files, each as long as the pinned model of that name (sparse): whole by size, as `has_been_used` looks.
     fn fill(folder: &Path, files: &[&str]) {
         for name in files {
-            std::fs::write(folder.join(name), "x").unwrap();
+            let bytes = crate::models::TABLE.iter().find(|pin| pin.file == *name).map_or(1, |pin| pin.bytes);
+            std::fs::File::create(folder.join(name)).unwrap().set_len(bytes).unwrap();
         }
     }
 
@@ -214,6 +222,17 @@ mod tests {
         std::fs::remove_file(ours.join(MODEL_FILES[0])).unwrap();
         mark_chosen(&ours).unwrap();
         assert_eq!(choose_models(None, &ours, Some(&theirs)), Models { folder: ours, borrowed: false });
+    }
+
+    #[test]
+    fn a_borrowing_install_stays_borrowing_whatever_else_is_in_ours() {
+        let (ours, theirs) = (temp("g-ours"), temp("g-theirs"));
+        fill(&theirs, &MODEL_FILES);
+        // The descriptions' model (an earlier version put it in ours), a dotfile, a temporary copy: none is the search model.
+        std::fs::write(ours.join(".DS_Store"), "x").unwrap();
+        fill(&ours, &["Qwen3.5-2B-Q4_K_M.gguf"]);
+        std::fs::write(ours.join("Qwen3.5-2B-Q4_K_M.gguf.part"), "x").unwrap();
+        assert_eq!(choose_models(None, &ours, Some(&theirs)), Models { folder: theirs, borrowed: true });
     }
 
     #[test]

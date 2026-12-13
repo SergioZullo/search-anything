@@ -129,22 +129,6 @@ pub fn purpose() -> &'static Pin {
 /// The two halves of the search model, in the order they are fetched.
 pub const SEARCH_HALVES: [Id; 2] = [Id::Text, Id::Media];
 
-/// The file is in `folder` at the right size and has been checked against its sum (the record of checked files says so; this
-/// reads nothing and waits for nothing). For a file in DigUp's folder, which is used only once it is known to be the model.
-pub fn known_good(folder: &Path, pin: &Pin) -> bool {
-    let file = folder.join(pin.file);
-    let Some((size, modified)) = std::fs::metadata(&file).ok().and_then(|meta| Some((meta.len(), meta.modified().ok()?))) else {
-        return false;
-    };
-    if size != pin.bytes {
-        return false;
-    }
-    match CHECKED.try_lock() {
-        Ok(known) => remembered(&known, &file, size, modified) == Some(true),
-        Err(_) => false,
-    }
-}
-
 /// The file, when it is in `folder` at the right size. Whole and checked by the way it got its name.
 pub fn present(folder: &Path, pin: &Pin) -> Option<PathBuf> {
     let file = folder.join(pin.file);
@@ -291,10 +275,68 @@ fn check_in(known: &std::sync::Mutex<Checked>, file: &Path, sha256: &str, stop: 
     if good { Check::Good(file.to_path_buf()) } else { Check::NotTheModel }
 }
 
-/// For a test of what is done with a file that has been checked: says `file` passed its check, as `verify` would after reading it.
-#[cfg(test)]
-pub fn pretend_checked(file: &Path) {
-    remember_verified(file, &AtomicBool::new(false));
+/// What became of a copy of a model that is in another program's folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Adopted {
+    /// A second name for the same file (same volume); nothing was copied.
+    Linked,
+    /// Copied, then checked again.
+    Copied,
+    /// There is nothing to take, or we already have it.
+    Nothing,
+    /// The file there is not the pinned model (its sum worked out to the end): nothing was made.
+    NotTheModel,
+    /// It could not be done, in words for a person (or a stop ended it).
+    Failed(String),
+}
+
+/// Takes a copy of the model out of `theirs` (another program's folder, which is only ever READ: nothing is written, renamed
+/// or deleted there) into `own`, when `own` has none and the one in `theirs` passes the pinned SHA-256. A hard link when `link`
+/// can make one (same volume, no space used); else it is copied to `<file>.adopt` and given its name after its sum is
+/// checked again. Afterwards the model is always used from `own`.
+pub fn adopt_from(
+    theirs: &Path, own: &Path, pin: &Pin, stop: &AtomicBool, link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Adopted {
+    if present(own, pin).is_some() {
+        return Adopted::Nothing;
+    }
+    let Some(source) = present(theirs, pin) else {
+        return Adopted::Nothing;
+    };
+    match verify(theirs, pin, stop) {
+        Check::Good(_) => {}
+        Check::NotTheModel => return Adopted::NotTheModel,
+        Check::Unreadable(why) => return Adopted::Failed(why),
+        Check::Stopped => return Adopted::Failed("stopped".into()),
+    }
+    if let Err(error) = std::fs::create_dir_all(own) {
+        return Adopted::Failed(format!("can't make {}: {error}", own.display()));
+    }
+    let target = own.join(pin.file);
+    // Anything in the way (a file of the wrong size left by hand or an older version) is ours to replace; only `own` is touched.
+    if target.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&target);
+    }
+    if link(&source, &target).is_ok() {
+        return Adopted::Linked;
+    }
+    let copy = own.join(format!("{}.adopt", pin.file));
+    let result = std::fs::copy(&source, &copy).and_then(|_| std::fs::rename(&copy, &target));
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&copy);
+        return Adopted::Failed(format!("can't copy the model: {error}"));
+    }
+    match verify(own, pin, stop) {
+        Check::Good(_) => Adopted::Copied,
+        other => {
+            let _ = std::fs::remove_file(&target);
+            Adopted::Failed(match other {
+                Check::NotTheModel => "the copy isn't the model".into(),
+                Check::Unreadable(why) => why,
+                _ => "stopped".into(),
+            })
+        }
+    }
 }
 
 /// Notes that `file`, as it is now (size and modification time), has the sum that was asked for: a download works the sum out
@@ -340,10 +382,10 @@ pub const MOST_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// * Permanent: an address curl won't speak or understand (1, 3), and an HTTP answer that retrying doesn't change (every 4xx
 ///   but 408 and 429: 401, 403 and 404 are a file that is gone or not ours to read).
 /// * Throttled: 429, and 503 with a `Retry-After`.
-/// * No network: 6, 7 and 28. (35, a failed TLS handshake, is not here: a network that is up with a certificate that is wrong
+/// * No network: 6, 7, and 28 when the attempt received no bytes (`grew`: the part is longer than when it began). (35, a failed TLS handshake, is not here: a network that is up with a certificate that is wrong
 ///   is not one that comes back, so it counts against `MOST_DROPS` like the other breaks.)
 /// * Anything else (a reset, a timeout of the speed limit, 408, other 5xx): a break to try again after a wait, `MOST_DROPS` times.
-pub fn classify(code: Option<i32>, http: u16, retry_after: Option<u64>, why: String) -> Outcome {
+pub fn classify(code: Option<i32>, http: u16, retry_after: Option<u64>, grew: bool, why: String) -> Outcome {
     match code {
         Some(0) => Outcome::Done,
         Some(1 | 3) => Outcome::Failed(why),
@@ -353,7 +395,10 @@ pub fn classify(code: Option<i32>, http: u16, retry_after: Option<u64>, why: Str
             408 | 500..=599 => Outcome::Dropped(why),
             _ => Outcome::Failed(why),
         },
-        Some(6 | 7 | 28) => Outcome::Offline(why),
+        Some(6 | 7) => Outcome::Offline(why),
+        // 28 is a timeout of any kind: with nothing received it is no network (a connection that never came); after bytes
+        // arrived it is a stall (`--speed-limit`) or the longest time (`--max-time`), a break like the others.
+        Some(28) if !grew => Outcome::Offline(why),
         _ => Outcome::Dropped(why),
     }
 }
@@ -648,6 +693,7 @@ pub fn end_orphan(part: &Path) {
 /// ended well, not that the file is checked.
 fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl Fn(u64)) -> Outcome {
     end_orphan(part);
+    let before = std::fs::metadata(part).map_or(0, |m| m.len());
     let mut command = Command::new("curl");
     command.args(curl_arguments(part, fetch)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -683,7 +729,8 @@ fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl
                 let (http, retry_after) = written_out(&written);
                 let first = message.lines().next().unwrap_or("").trim();
                 let why = if first.is_empty() { "the download stopped".to_string() } else { format!("the download stopped: {first}") };
-                break classify(status.code(), http, retry_after, why);
+                let grew = std::fs::metadata(part).map_or(0, |m| m.len()) > before;
+                break classify(status.code(), http, retry_after, grew, why);
             }
             Ok(None) => {}
             Err(error) => {
@@ -1177,36 +1224,107 @@ mod tests {
     #[test]
     fn an_http_answer_that_retrying_cannot_change_is_permanent() {
         for http in [400, 401, 403, 404, 410] {
-            assert_eq!(classify(Some(22), http, None, why()), Outcome::Failed(why()), "{http}");
+            assert_eq!(classify(Some(22), http, None, false, why()), Outcome::Failed(why()), "{http}");
         }
-        assert_eq!(classify(Some(3), 0, None, why()), Outcome::Failed(why()));
-        assert_eq!(classify(Some(1), 0, None, why()), Outcome::Failed(why()));
+        assert_eq!(classify(Some(3), 0, None, false, why()), Outcome::Failed(why()));
+        assert_eq!(classify(Some(1), 0, None, false, why()), Outcome::Failed(why()));
     }
 
     #[test]
     fn a_server_that_is_busy_or_broken_is_tried_again_not_given_up_on() {
         for http in [408, 500, 502, 503, 504] {
-            assert_eq!(classify(Some(22), http, None, why()), Outcome::Dropped(why()), "{http}");
+            assert_eq!(classify(Some(22), http, None, false, why()), Outcome::Dropped(why()), "{http}");
         }
-        assert_eq!(classify(Some(56), 0, None, why()), Outcome::Dropped(why()), "a reset");
-        assert_eq!(classify(Some(35), 0, None, why()), Outcome::Dropped(why()), "a TLS failure counts against the limit");
+        assert_eq!(classify(Some(56), 0, None, false, why()), Outcome::Dropped(why()), "a reset");
+        assert_eq!(classify(Some(35), 0, None, false, why()), Outcome::Dropped(why()), "a TLS failure counts against the limit");
     }
 
     #[test]
     fn too_many_requests_waits_as_long_as_the_server_asks_up_to_five_minutes() {
-        assert_eq!(classify(Some(22), 429, Some(120), why()), Outcome::Throttled(why(), Duration::from_secs(120)));
-        assert_eq!(classify(Some(22), 429, Some(86_400), why()), Outcome::Throttled(why(), MOST_RETRY_AFTER));
-        assert_eq!(classify(Some(22), 429, None, why()), Outcome::Throttled(why(), Duration::ZERO));
-        assert_eq!(classify(Some(22), 503, Some(30), why()), Outcome::Throttled(why(), Duration::from_secs(30)));
+        assert_eq!(classify(Some(22), 429, Some(120), false, why()), Outcome::Throttled(why(), Duration::from_secs(120)));
+        assert_eq!(classify(Some(22), 429, Some(86_400), false, why()), Outcome::Throttled(why(), MOST_RETRY_AFTER));
+        assert_eq!(classify(Some(22), 429, None, false, why()), Outcome::Throttled(why(), Duration::ZERO));
+        assert_eq!(classify(Some(22), 503, Some(30), false, why()), Outcome::Throttled(why(), Duration::from_secs(30)));
         assert_eq!(MOST_RETRY_AFTER, Duration::from_secs(300));
+    }
+
+    fn small_pin() -> Pin {
+        Pin {
+            id: Id::Purpose,
+            file: "model.gguf",
+            repository: "x/y",
+            revision: "r",
+            bytes: 3,
+            sha256: ABC,
+            title: "t",
+            enables: "e",
+            size_shown: "3 B",
+            requires: None,
+        }
+    }
+
+    fn adopted_with(theirs_bytes: &[u8], link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> (Adopted, Scratch, Scratch) {
+        let (theirs, own) = (temp("adopt-theirs"), temp("adopt-own"));
+        std::fs::write(theirs.join("model.gguf"), theirs_bytes).unwrap();
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), link);
+        (result, theirs, own)
+    }
+
+    #[test]
+    fn a_model_in_another_programs_folder_is_linked_into_ours_and_theirs_is_not_touched() {
+        let _turn = take_turn();
+        let (result, theirs, own) = adopted_with(b"abc", |from, to| std::fs::hard_link(from, to));
+        assert_eq!(result, Adopted::Linked);
+        assert_eq!(std::fs::read(own.join("model.gguf")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(theirs.join("model.gguf")).unwrap(), b"abc");
+        let names: Vec<_> = std::fs::read_dir(&theirs.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "nothing was added there");
+    }
+
+    #[test]
+    fn when_a_link_cannot_be_made_it_is_copied_checked_again_and_theirs_is_not_touched() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("adopt-copy-theirs"), temp("adopt-copy-own"));
+        std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
+        let before = std::fs::metadata(theirs.join("model.gguf")).unwrap().modified().unwrap();
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), |_, _| Err(std::io::Error::other("another volume")));
+        assert_eq!(result, Adopted::Copied);
+        assert_eq!(std::fs::read(own.join("model.gguf")).unwrap(), b"abc");
+        assert!(!own.join("model.gguf.adopt").exists());
+        assert_eq!(std::fs::metadata(theirs.join("model.gguf")).unwrap().modified().unwrap(), before, "their file is as it was");
+        assert_eq!(std::fs::read(theirs.join("model.gguf")).unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(&theirs.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_model_in_another_programs_folder_is_not_taken_and_nothing_is_written_there() {
+        let _turn = take_turn();
+        let (result, theirs, own) = adopted_with(b"abd", |from, to| std::fs::hard_link(from, to));
+        assert_eq!(result, Adopted::NotTheModel);
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0);
+        assert_eq!(std::fs::read(theirs.join("model.gguf")).unwrap(), b"abd");
+        assert_eq!(std::fs::read_dir(&theirs.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_model_we_already_have_is_left_alone() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("adopt-have-theirs"), temp("adopt-have-own"));
+        std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
+        std::fs::write(own.join("model.gguf"), b"xyz").unwrap();
+        assert_eq!(adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), |_, _| unreachable!()), Adopted::Nothing);
+        assert_eq!(std::fs::read(own.join("model.gguf")).unwrap(), b"xyz");
     }
 
     #[test]
     fn no_network_is_its_own_kind() {
         for code in [6, 7, 28] {
-            assert_eq!(classify(Some(code), 0, None, why()), Outcome::Offline(why()), "{code}");
+            assert_eq!(classify(Some(code), 0, None, false, why()), Outcome::Offline(why()), "{code}");
         }
-        assert_eq!(classify(Some(0), 200, None, why()), Outcome::Done);
+        // A timeout after bytes arrived (a stall, the longest time) is a break like the others, counted against the limit.
+        assert_eq!(classify(Some(28), 0, None, true, why()), Outcome::Dropped(why()));
+        assert_eq!(classify(Some(6), 0, None, true, why()), Outcome::Offline(why()), "no name found is no network whatever came before");
+        assert_eq!(classify(Some(0), 200, None, false, why()), Outcome::Done);
     }
 
     #[test]
