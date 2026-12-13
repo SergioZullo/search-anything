@@ -1062,6 +1062,7 @@ fn window_info(shell: State<'_, Arc<Shell>>) -> Value {
         "state": shell.snapshot(),
         "search": search.map(|(query, kind)| json!({"query": query, "kind": kind})),
         "hasCode": !shell.code_folders().is_empty(),
+        "previewWidth": shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preview_width,
         "debugQuery": shell.options.debug_window,
         "debugSettings": shell.options.debug_settings,
         "debugCopy": shell.options.debug_copy,
@@ -1193,7 +1194,7 @@ fn main() {
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_documents_engine, set_pdf_engine, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
-            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, set_describe_documents, retry_purpose_model, models_info, set_model, delete_model, retry_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
+            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, set_describe_documents, retry_purpose_model, models_info, set_model, delete_model, retry_model, window_resized, set_preview_width, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
             set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
         ])
@@ -2301,6 +2302,12 @@ async fn turn_off_code(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(
         delete_code_index(&shell);
     });
     Ok(())
+}
+
+/// The window's divider: how wide the preview was left (None: the default).
+#[tauri::command]
+fn set_preview_width(shell: State<'_, Arc<Shell>>, width: Option<f64>) -> Result<(), String> {
+    shell.update_settings(|settings| settings.set_preview_width(width))
 }
 
 /// Settings → General: what a click on the tray icon does ("window" or "panel").

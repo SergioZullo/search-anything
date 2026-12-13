@@ -19,7 +19,7 @@ function cancelPreviews() {
 
 /// A result's file, as a view that replaces itself with `fallback()` (the stretch the index stored) when the shell
 /// can't read the file (outside the folders, gone, not text, past what it reads and the match further in).
-/// `options`: big (the large preview), theme ("light" or "dark" instead of the system's: for the static demo).
+/// `options`: big (the large preview), noCopy (no Copy Path in the head), theme ("light" or "dark" instead of the system's: for the static demo).
 function richPreview(hit, query, fallback, options = {}) {
   const host = element("div", "pv" + (options.big ? " big" : ""));
   if (options.theme) host.dataset.theme = options.theme;   // the static demo shows light and dark together
@@ -30,6 +30,7 @@ function richPreview(hit, query, fallback, options = {}) {
     format: false,
     rendered: showRendered,
     preview: null,
+    noCopy: Boolean(options.noCopy),   // the page has Copy Path of its own (the window's toolbar)
   };
   const failed = () => { if (host.isConnected) host.replaceWith(fallback()); };
   const load = () => {
@@ -171,7 +172,7 @@ function draw(host, view, load) {
     }
     head.append(pair);
   }
-  head.append(copyPathButton(hit.path));
+  if (!view.noCopy) head.append(copyPathButton(hit.path));
   const body = preview.markdown && view.rendered ? markdownView(preview.markdown, view) : linesView(preview, view);
   host.replaceChildren(head, body);
   body.pvReady?.();
