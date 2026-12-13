@@ -396,8 +396,18 @@ impl Snapshot<'_> {
     }
 
     /// Of the files `among`, those that `query` matches somewhere: in their name, or in any stretch of their content
-    /// (`Searcher`'s word coverage).
+    /// (`Searcher`'s word coverage). A model's description of a document is not counted: what the file says is one
+    /// thing and what a model guessed of it another (DECISIONS 16; see [`Snapshot::files_matching_description`]).
     pub fn files_matching(&self, query: &str, among: &[i64]) -> Result<Vec<i64>> {
+        self.files_matching_in(query, among, false)
+    }
+
+    /// Of the files `among`, those whose description (a stretch with first line 0) `query` matches.
+    pub fn files_matching_description(&self, query: &str, among: &[i64]) -> Result<Vec<i64>> {
+        self.files_matching_in(query, among, true)
+    }
+
+    fn files_matching_in(&self, query: &str, among: &[i64], description: bool) -> Result<Vec<i64>> {
         if among.is_empty() {
             return Ok(Vec::new());
         }
@@ -406,13 +416,30 @@ impl Snapshot<'_> {
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let mut stmt = self.tx.prepare(&format!(
-            "SELECT f.id FROM fts JOIN files f ON f.name_row = fts.rowid WHERE fts MATCH ?1 AND f.id IN ({ids})
-             UNION
-             SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
-             WHERE fts MATCH ?1 AND f.id IN ({ids})"
-        ))?;
+        let mut stmt = if description {
+            self.tx.prepare(&format!(
+                "SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
+                 WHERE fts MATCH ?1 AND s.first_line = 0 AND f.id IN ({ids})"
+            ))?
+        } else {
+            self.tx.prepare(&format!(
+                "SELECT f.id FROM fts JOIN files f ON f.name_row = fts.rowid WHERE fts MATCH ?1 AND f.id IN ({ids})
+                 UNION
+                 SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
+                 WHERE fts MATCH ?1 AND s.first_line <> 0 AND f.id IN ({ids})"
+            ))?
+        };
         let rows = stmt.query_map([query], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Whether a stretch is a model's description of its document.
+    pub fn is_description_stretch(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .tx
+            .prepare_cached("SELECT first_line = 0 FROM stretches WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
     }
 }

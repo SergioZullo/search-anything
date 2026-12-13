@@ -181,6 +181,18 @@ pub const PURPOSE_TOP: usize = 50;
 /// 8, 16, 16 (one question more at R@5), none worse than without. 2 is kept (rust/DECISIONS.md, 15).
 pub const PURPOSE_WEIGHT: f64 = 2.0;
 
+/// How far above the gate a description's meaning must stand for a document to be found by its description alone
+/// (DECISIONS 16). A description is a model's guess of a document, a sentence or two that is near many queries, and it
+/// only ever rescues a file whose own pages did not stand out. Measured 2026-12-13 on the testbed's two evals (85
+/// queries, 12 descriptions, the real model and encoder), with the gate at 2: of the 40 hits found by a description
+/// alone, none was the right file and the highest z was 4.02; 2.5 puts the bar at 4.5, above all of them. The testbed has
+/// no query that a description answers, so this bar is set by what must not be found, not by what should be.
+pub const DESCRIPTION_Z_MARGIN: f64 = 2.5;
+/// The share of the query's words a description must hold for a document to be found by its words alone: all of them.
+/// With half (what a page needs) the testbed's "grocery list" and "INV-2041" each found an unrelated document by one
+/// word of its description; with all of them none did (2026-12-13).
+pub const DESCRIPTION_COVERAGE: f64 = 1.0;
+
 /// The structure level's file as a search sees it: opened when it is there, left when it is gone or has failed.
 #[derive(Default)]
 struct SymbolsSide {
@@ -589,6 +601,8 @@ impl Searcher {
         let vectors = snapshot.vectors();
         // file → (z, cosine, row)
         let mut best: HashMap<i64, (f64, f64, usize)> = HashMap::new();
+        // The same for a file's description (DECISIONS 16): kept apart, so that it never takes the place of a page.
+        let mut best_desc: HashMap<i64, (f64, f64, usize)> = HashMap::new();
         let mut scale: Option<Scale> = None;
         let mut content_files: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut files_for = |snapshot: &store::Snapshot<'_>, content: i64| -> Result<Vec<i64>> {
@@ -607,23 +621,51 @@ impl Searcher {
             && vectors.live_rows() > 0
         {
             let total = vectors.rows();
+            // The scale is the pages' own: a description's vector is left out of the sums, so that having descriptions
+            // never moves a page's z (DECISIONS 16). They are one a document, so reading them is cheap.
+            let (mut d_count, mut d_sum, mut d_sum_sq) = (0u64, 0f64, 0f64);
+            for row in view.all_description_rows()? {
+                let row = row as usize;
+                if !vectors.is_live(row) {
+                    continue;
+                }
+                let Some(half) = vectors.row(row) else {
+                    continue;
+                };
+                let cosine: f32 = half
+                    .iter()
+                    .zip(vector.iter())
+                    .map(|(h, q)| f32::from(*h) * q)
+                    .sum();
+                d_count += 1;
+                d_sum += f64::from(cosine);
+                d_sum_sq += f64::from(cosine) * f64::from(cosine);
+            }
             let mut k = 1024usize.min(total);
             loop {
                 let found = vectors.try_nearest(vector, k, self.threads, None)?;
                 let stats = found.stats;
-                let sc = Scale::from_sums(stats.count, stats.sum, stats.sum_sq);
+                let sc = Scale::from_sums(
+                    stats.count.saturating_sub(d_count),
+                    stats.sum - d_sum,
+                    stats.sum_sq - d_sum_sq,
+                );
                 scale = Some(sc);
                 let rows: Vec<u64> = found.hits.iter().map(|h| h.row as u64).collect();
                 let contents = view.contents_of_rows(&rows)?;
                 best.clear();
+                best_desc.clear();
+                let descriptions = view.description_rows(&rows)?;
                 for hit in &found.hits {
                     let Some(content) = contents.get(&(hit.row as u64)) else {
                         continue;
                     };
                     let z = sc.z(hit.score);
+                    let is_desc = descriptions.contains(&(hit.row as u64));
                     for file in files_for(&snapshot, *content)? {
-                        if best.get(&file).is_none_or(|b| z > b.0) && allowed(&snapshot, file)? {
-                            best.insert(file, (z, f64::from(hit.score), hit.row));
+                        let into = if is_desc { &mut best_desc } else { &mut best };
+                        if into.get(&file).is_none_or(|b| z > b.0) && allowed(&snapshot, file)? {
+                            into.insert(file, (z, f64::from(hit.score), hit.row));
                         }
                     }
                 }
@@ -659,6 +701,8 @@ impl Searcher {
         }
         let mut words: Vec<Word> = Vec::new();
         let mut coverage: HashMap<i64, f64> = HashMap::new();
+        // Files whose only word match is in their description, with that stretch (DECISIONS 16).
+        let mut described: Vec<Word> = Vec::new();
         if !patterns.is_empty() {
             let expression = patterns.join(" OR ");
             let mut seen: HashSet<i64> = HashSet::new();
@@ -674,7 +718,25 @@ impl Searcher {
                     if words.len() >= 100 {
                         break 'rows;
                     }
-                    if !allowed(&snapshot, file)? || !seen.insert(file) {
+                    if !allowed(&snapshot, file)? {
+                        continue;
+                    }
+                    // A description never takes the place of the file's own words: it waits, and is looked at only
+                    // for a file with none.
+                    if let Some(id) = stretch
+                        && snapshot.is_description_stretch(id)?
+                    {
+                        if !seen.contains(&file) && !described.iter().any(|w| w.file == file) {
+                            described.push(Word {
+                                file,
+                                stretch,
+                                snippet: hit.snippet.clone(),
+                                original: hit.original.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    if !seen.insert(file) {
                         continue;
                     }
                     words.push(Word {
@@ -693,6 +755,24 @@ impl Searcher {
                     }
                 }
             }
+            // A file found only by its description counts when the description holds enough of the query's words.
+            described.retain(|w| !seen.contains(&w.file));
+            if !described.is_empty() {
+                let ids: Vec<i64> = described.iter().map(|w| w.file).collect();
+                let mut share: HashMap<i64, f64> = HashMap::new();
+                for pattern in &patterns {
+                    for file in snapshot.files_matching_description(pattern, &ids)? {
+                        *share.entry(file).or_default() += 1.0 / patterns.len() as f64;
+                    }
+                }
+                for w in described {
+                    let held = share.get(&w.file).copied().unwrap_or(0.0);
+                    if held >= DESCRIPTION_COVERAGE && words.len() < 100 {
+                        coverage.insert(w.file, held);
+                        words.push(w);
+                    }
+                }
+            }
         }
 
         // A word match with no meaning match near the top still has a z: its own best stretch against the query.
@@ -708,7 +788,12 @@ impl Searcher {
                     continue;
                 };
                 let mut top: Option<(f64, f64, usize)> = None;
-                for row in view.rows_of_content(content)? {
+                let rows_here = view.rows_of_content(content)?;
+                let descriptions = view.description_rows(&rows_here)?;
+                for row in rows_here {
+                    if descriptions.contains(&row) {
+                        continue;
+                    }
                     let row = row as usize;
                     let Some(half) = vectors.row(row) else {
                         continue;
@@ -726,6 +811,20 @@ impl Searcher {
                 if let Some(t) = top {
                     best.insert(w.file, t);
                 }
+            }
+        }
+
+        // A description is a rescue, not a rival (DECISIONS 16): a file whose pages stand out keeps its pages, in score
+        // and in what the hit points at. One whose pages do not is found by its description only when the description
+        // stands out by `DESCRIPTION_Z_MARGIN` more than a page must.
+        let mut rescued: HashSet<i64> = HashSet::new();
+        for (file, d) in &best_desc {
+            if best.get(file).is_some_and(|b| b.0 >= q.z_gate) {
+                continue;
+            }
+            if d.0 >= q.z_gate + DESCRIPTION_Z_MARGIN {
+                best.insert(*file, *d);
+                rescued.insert(*file);
             }
         }
 
@@ -783,7 +882,9 @@ impl Searcher {
             }
             let semantic = best.get(&cand.id).copied();
             let keyword = word_of.get(&cand.id).copied();
-            let use_meaning = rank::points_at_meaning(cand.z, q.z_gate, keyword.is_some());
+            // A document found by its description but also by its own words points at those words.
+            let use_meaning = rank::points_at_meaning(cand.z, q.z_gate, keyword.is_some())
+                && !(rescued.contains(&cand.id) && keyword.is_some());
             // The stretch the hit points at.
             let mut stretch_id: Option<i64> = None;
             if use_meaning && let Some((_, _, row)) = semantic {
