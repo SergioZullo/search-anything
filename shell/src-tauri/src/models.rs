@@ -291,14 +291,22 @@ pub enum Adopted {
 }
 
 /// Takes a copy of the model out of `theirs` (another program's folder, which is only ever READ: nothing is written, renamed
-/// or deleted there) into `own`, when `own` has none and the one in `theirs` passes the pinned SHA-256. A hard link when `link`
-/// can make one (same volume, no space used); else it is copied to `<file>.adopt` and given its name after its sum is
-/// checked again. Afterwards the model is always used from `own`.
+/// or deleted there) into `own`, when `own` has none and the one in `theirs` is a regular file (not a link) that passes the
+/// pinned SHA-256. A hard link when `link` can make one (same volume, no space used); else it is copied, in pieces that look at
+/// `stop`, to `<file>.adopt` and given its name after its sum is checked again. Afterwards the model is always used from `own`,
+/// and its sum is remembered, so it is not read again to be checked. `still` is asked before the check and again just before
+/// the link or copy is made (the check takes seconds, and the person may have switched the model off or deleted it since):
+/// when it says no, nothing is made.
 pub fn adopt_from(
-    theirs: &Path, own: &Path, pin: &Pin, stop: &AtomicBool, link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    theirs: &Path, own: &Path, pin: &Pin, stop: &AtomicBool, still: &dyn Fn() -> bool,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Adopted {
-    if present(own, pin).is_some() {
+    if present(own, pin).is_some() || !still() {
         return Adopted::Nothing;
+    }
+    // A link in their folder may point anywhere, and may be changed under us: only a regular file is taken.
+    if theirs.join(pin.file).symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Adopted::Failed("it is a link, not a file".into());
     }
     let Some(source) = present(theirs, pin) else {
         return Adopted::Nothing;
@@ -309,6 +317,9 @@ pub fn adopt_from(
         Check::Unreadable(why) => return Adopted::Failed(why),
         Check::Stopped => return Adopted::Failed("stopped".into()),
     }
+    if !still() {
+        return Adopted::Nothing;
+    }
     if let Err(error) = std::fs::create_dir_all(own) {
         return Adopted::Failed(format!("can't make {}: {error}", own.display()));
     }
@@ -318,13 +329,18 @@ pub fn adopt_from(
         let _ = std::fs::remove_file(&target);
     }
     if link(&source, &target).is_ok() {
+        remember_verified(&target, stop);
         return Adopted::Linked;
     }
     let copy = own.join(format!("{}.adopt", pin.file));
-    let result = std::fs::copy(&source, &copy).and_then(|_| std::fs::rename(&copy, &target));
+    let result = copy_stoppable(&source, &copy, stop).and_then(|()| std::fs::rename(&copy, &target));
     if let Err(error) = result {
         let _ = std::fs::remove_file(&copy);
-        return Adopted::Failed(format!("can't copy the model: {error}"));
+        return Adopted::Failed(if error.kind() == std::io::ErrorKind::Interrupted {
+            "stopped".into()
+        } else {
+            format!("can't copy the model: {error}")
+        });
     }
     match verify(own, pin, stop) {
         Check::Good(_) => Adopted::Copied,
@@ -339,12 +355,48 @@ pub fn adopt_from(
     }
 }
 
-/// `adopt_from` for each of `pins`, one after the other (the check of a file is one read of all of it), in the order given.
-/// What each became is given with its id; one that failed does not hold the next back. Stops between files and inside a check.
-pub fn adopt_all(
-    theirs: &Path, own: &Path, pins: &[&Pin], stop: &AtomicBool, link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+/// `std::fs::copy` in pieces of 8 MB with a look at `stop` between them (an `Interrupted` error when it is set): quitting must
+/// not wait for 1.3 GB to be written. `to` is made new.
+fn copy_stoppable(from: &Path, to: &Path, stop: &AtomicBool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut reader = std::fs::File::open(from)?;
+    let mut writer = std::fs::File::create(to)?;
+    let mut piece = vec![0u8; READ_PIECE];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"));
+        }
+        let n = reader.read(&mut piece)?;
+        if n == 0 {
+            return writer.flush();
+        }
+        writer.write_all(&piece[..n])?;
+    }
+}
+
+/// Removes what an adoption that was cut short (a crash, a power cut) left in OUR folder: `<file>.adopt` for each pin. Nothing
+/// else there is touched, and nothing anywhere else.
+pub fn remove_adopt_leftovers(own: &Path, pins: &[&Pin]) {
+    for pin in pins {
+        let _ = std::fs::remove_file(own.join(format!("{}.adopt", pin.file)));
+    }
+}
+
+/// The start-up sequence: the leftovers of an earlier adoption are removed from `own`, then each of `pins` is taken from
+/// `theirs` with `adopt_from`, one after the other (the check of a file is one read of all of it), in the order given. What each
+/// became is given with its id; one that failed does not hold the next back. `wanted` says whether a pin is still wanted
+/// (asked before each file's check and again before its link or copy).
+pub fn take_from(
+    theirs: &Path, own: &Path, pins: &[&Pin], stop: &AtomicBool, wanted: impl Fn(&Pin) -> bool,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Vec<(Id, Adopted)> {
-    pins.iter().map(|pin| (pin.id, adopt_from(theirs, own, pin, stop, &link))).collect()
+    remove_adopt_leftovers(own, pins);
+    pins.iter().map(|pin| (pin.id, adopt_from(theirs, own, pin, stop, &|| wanted(pin), &link))).collect()
+}
+
+/// Whether any of `done` made a model of ours.
+pub fn any_taken(done: &[(Id, Adopted)]) -> bool {
+    done.iter().any(|(_, result)| matches!(result, Adopted::Linked | Adopted::Copied))
 }
 
 /// Notes that `file`, as it is now (size and modification time), has the sum that was asked for: a download works the sum out
@@ -1274,7 +1326,7 @@ mod tests {
     fn adopted_with(theirs_bytes: &[u8], link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> (Adopted, Scratch, Scratch) {
         let (theirs, own) = (temp("adopt-theirs"), temp("adopt-own"));
         std::fs::write(theirs.join("model.gguf"), theirs_bytes).unwrap();
-        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), link);
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &|| true, link);
         (result, theirs, own)
     }
 
@@ -1295,7 +1347,7 @@ mod tests {
         let (theirs, own) = (temp("adopt-copy-theirs"), temp("adopt-copy-own"));
         std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
         let before = std::fs::metadata(theirs.join("model.gguf")).unwrap().modified().unwrap();
-        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), |_, _| Err(std::io::Error::other("another volume")));
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &|| true, |_, _| Err(std::io::Error::other("another volume")));
         assert_eq!(result, Adopted::Copied);
         assert_eq!(std::fs::read(own.join("model.gguf")).unwrap(), b"abc");
         assert!(!own.join("model.gguf.adopt").exists());
@@ -1344,7 +1396,7 @@ mod tests {
         std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
         std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
         let before = mtimes(&theirs);
-        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
+        let done = take_from(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_| true, |from, to| std::fs::hard_link(from, to));
         assert_eq!(done, vec![(Id::Text, Adopted::Linked), (Id::Media, Adopted::Linked)]);
         assert_eq!(std::fs::read(own.join("text.gguf")).unwrap(), b"abc");
         assert_eq!(std::fs::read(own.join("media.gguf")).unwrap(), b"abc");
@@ -1359,7 +1411,7 @@ mod tests {
         std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
         std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
         let before = mtimes(&theirs);
-        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_, _| Err(std::io::Error::other("another volume")));
+        let done = take_from(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_| true, |_, _| Err(std::io::Error::other("another volume")));
         assert_eq!(done, vec![(Id::Text, Adopted::Copied), (Id::Media, Adopted::Copied)]);
         assert_eq!(std::fs::read(own.join("media.gguf")).unwrap(), b"abc");
         assert_eq!(mtimes(&theirs), before);
@@ -1373,10 +1425,98 @@ mod tests {
         let (text, media) = halves();
         std::fs::write(theirs.join("text.gguf"), b"abd").unwrap();
         std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
-        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
+        let done = take_from(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_| true, |from, to| std::fs::hard_link(from, to));
         assert_eq!(done, vec![(Id::Text, Adopted::NotTheModel), (Id::Media, Adopted::Linked)]);
         assert!(present(&own, &text).is_none(), "so the shell downloads it");
         assert!(present(&own, &media).is_some());
+    }
+
+    #[test]
+    fn the_start_up_sequence_takes_both_halves_removes_a_leftover_copy_and_leaves_theirs_and_our_other_files_alone() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("seq-theirs"), temp("seq-own"));
+        let (text, media) = halves();
+        std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
+        std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
+        std::fs::write(theirs.join("text.gguf.adopt"), b"theirs").unwrap();
+        // What a cut-short adoption left in ours, and files beside it that are not its.
+        std::fs::write(own.join("text.gguf.adopt"), b"half").unwrap();
+        std::fs::write(own.join("media.gguf.adopt"), b"half").unwrap();
+        std::fs::write(own.join("settings-note.txt"), b"keep").unwrap();
+        std::fs::write(own.join("other.gguf.part"), b"keep").unwrap();
+        let before = mtimes(&theirs);
+        let done = take_from(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_| true, |from, to| std::fs::hard_link(from, to));
+        assert!(any_taken(&done), "so the shell applies the models and asks for the downloads again");
+        assert_eq!(std::fs::read(own.join("text.gguf")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(own.join("media.gguf")).unwrap(), b"abc");
+        assert!(!own.join("text.gguf.adopt").exists() && !own.join("media.gguf.adopt").exists(), "leftovers are gone");
+        assert_eq!(std::fs::read(own.join("settings-note.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(own.join("other.gguf.part")).unwrap(), b"keep");
+        assert_eq!(mtimes(&theirs), before, "theirs (their own `.adopt` file too) are as they were");
+    }
+
+    #[test]
+    fn nothing_taken_means_nothing_to_apply() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("none-theirs"), temp("none-own"));
+        let (text, _) = halves();
+        let done = take_from(&theirs, &own, &[&text], &AtomicBool::new(false), |_| true, |from, to| std::fs::hard_link(from, to));
+        assert_eq!(done, vec![(Id::Text, Adopted::Nothing)]);
+        assert!(!any_taken(&done));
+    }
+
+    #[test]
+    fn a_model_switched_off_while_its_file_is_being_checked_is_not_taken() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("off-theirs"), temp("off-own"));
+        std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
+        // Wanted when the check begins, not any more when it is done.
+        let asked = std::cell::Cell::new(0);
+        let still = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 2
+        };
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &still, |from, to| std::fs::hard_link(from, to));
+        assert_eq!(result, Adopted::Nothing);
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0);
+        // And one switched off from the start is not even checked.
+        let (theirs, own) = (temp("off2-theirs"), temp("off2-own"));
+        std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
+        assert_eq!(adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &|| false, |_, _| unreachable!()), Adopted::Nothing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_theirs_is_not_taken() {
+        let _turn = take_turn();
+        let (theirs, own, elsewhere) = (temp("sym-theirs"), temp("sym-own"), temp("sym-elsewhere"));
+        std::fs::write(elsewhere.join("real.gguf"), b"abc").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("real.gguf"), theirs.join("model.gguf")).unwrap();
+        let result = adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &|| true, |from, to| std::fs::hard_link(from, to));
+        assert!(matches!(result, Adopted::Failed(_)), "{result:?}");
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_model_that_was_taken_is_not_read_again_to_be_checked() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("known-theirs"), temp("known-own"));
+        std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
+        let pin = small_pin();
+        assert_eq!(adopt_from(&theirs, &own, &pin, &AtomicBool::new(false), &|| true, |from, to| std::fs::hard_link(from, to)), Adopted::Linked);
+        let hashed = HASHED.with(std::cell::Cell::get);
+        assert!(verified_unless_stopped(&own, &pin, &AtomicBool::new(false)).is_some());
+        assert_eq!(HASHED.with(std::cell::Cell::get), hashed, "its sum was already known");
+    }
+
+    #[test]
+    fn a_copy_that_is_told_to_stop_stops_between_pieces_and_leaves_nothing() {
+        let (from, to) = (temp("stopcopy-from"), temp("stopcopy-to"));
+        std::fs::write(from.join("m"), b"abc").unwrap();
+        let stopped = copy_stoppable(&from.join("m"), &to.join("m.adopt"), &AtomicBool::new(true));
+        assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        copy_stoppable(&from.join("m"), &to.join("m.adopt"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read(to.join("m.adopt")).unwrap(), b"abc");
     }
 
     #[test]
@@ -1385,7 +1525,7 @@ mod tests {
         let (theirs, own) = (temp("all-del-theirs"), temp("all-del-own"));
         let (text, _) = halves();
         std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
-        assert_eq!(adopt_all(&theirs, &own, &[&text], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to))[0].1, Adopted::Linked);
+        assert_eq!(take_from(&theirs, &own, &[&text], &AtomicBool::new(false), |_| true, |from, to| std::fs::hard_link(from, to))[0].1, Adopted::Linked);
         std::fs::remove_file(own.join("text.gguf")).unwrap();
         assert_eq!(std::fs::read(theirs.join("text.gguf")).unwrap(), b"abc");
     }
@@ -1396,7 +1536,7 @@ mod tests {
         let (theirs, own) = (temp("adopt-have-theirs"), temp("adopt-have-own"));
         std::fs::write(theirs.join("model.gguf"), b"abc").unwrap();
         std::fs::write(own.join("model.gguf"), b"xyz").unwrap();
-        assert_eq!(adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), |_, _| unreachable!()), Adopted::Nothing);
+        assert_eq!(adopt_from(&theirs, &own, &small_pin(), &AtomicBool::new(false), &|| true, |_, _| unreachable!()), Adopted::Nothing);
         assert_eq!(std::fs::read(own.join("model.gguf")).unwrap(), b"xyz");
     }
 
