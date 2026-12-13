@@ -1,7 +1,7 @@
 //! What the shell is told at launch. The folders and the hotkey come from the command line until onboarding and the
 //! settings window exist.
 
-use crate::places::{self, Env, Models, Os};
+use crate::places::{self, Env, Os};
 use std::path::PathBuf;
 
 /// The panel's hotkey unless told otherwise: ⇧⌘Space on a Mac (the Mac app's), Ctrl+Shift+Space elsewhere.
@@ -21,13 +21,11 @@ pub struct Options {
     pub index: PathBuf,
     /// `--index` was given: a dev run.
     pub index_given: bool,
-    /// Where the model files are (DIGUP_MODELS for the helpers) and where a download goes (places.rs).
-    pub models: Models,
-    /// This app's own models folder: where the descriptions' model (which engines are given by its path) is kept and fetched
-    /// even when `models` is DigUp's, which is only read. The same as `models.folder` unless that is borrowed.
+    /// This app's own models folder: where the helpers read the model files (DIGUP_MODELS) and where a download goes. Always
+    /// ours, never DigUp's.
     pub own_models: PathBuf,
-    /// DigUp's Models folder, read only, where a descriptions' model that an earlier version wrote there may be (it is used in
-    /// place once its SHA-256 has been checked, and never written to). None with `--models`.
+    /// DigUp's Models folder, read only: the source for taking a model it holds into ours at start (`models::adopt_from`). None
+    /// with `--models`.
     pub digup_models: Option<PathBuf>,
     /// The folders to search and keep indexed, instead of the settings' (dev runs; setup is then skipped).
     pub roots: Vec<PathBuf>,
@@ -83,7 +81,6 @@ impl Options {
             pdfium: default_pdfium(),
             index: PathBuf::new(),
             index_given: false,
-            models: Models { folder: PathBuf::new(), borrowed: false },
             own_models: PathBuf::new(),
             digup_models: None,
             roots: Vec::new(),
@@ -142,20 +139,14 @@ impl Options {
             None => places::default_index(os, env)
                 .ok_or("can't tell where the index goes: pass --index, or set HOME (LOCALAPPDATA on Windows)")?,
         };
-        options.models = match models {
-            Some(folder) => {
-                options.own_models = folder.clone();
-                Models { folder, borrowed: false }
-            }
+        match models {
+            Some(folder) => options.own_models = folder,
             None => {
                 let ours = places::data_folder(os, env).map(|data| data.join("Models"));
-                let ours = ours.ok_or("can't tell where the model goes: pass --models, or set HOME")?;
-                options.own_models = ours.clone();
-                let digup = places::digup_folder(os, env).map(|data| data.join("Models"));
-                options.digup_models = digup.clone();
-                places::choose_models(None, &ours, digup.as_deref())
+                options.own_models = ours.ok_or("can't tell where the model goes: pass --models, or set HOME")?;
+                options.digup_models = places::digup_folder(os, env).map(|data| data.join("Models"));
             }
-        };
+        }
         Ok(options)
     }
 
@@ -296,17 +287,17 @@ mod tests {
     }
 
     #[test]
-    fn models_given_are_used_as_they_are() {
+    fn models_given_are_used_as_they_are_and_nothing_is_taken_from_digup() {
         let options = parse(Os::Linux, &["--models", "/m"]).unwrap();
-        assert_eq!(options.models, Models { folder: "/m".into(), borrowed: false });
         assert_eq!(options.own_models, PathBuf::from("/m"));
+        assert_eq!(options.digup_models, None);
     }
 
     #[test]
-    fn the_models_folder_is_ours_when_digups_is_not_there() {
+    fn the_models_folder_is_always_ours_and_digups_is_only_where_models_are_taken_from() {
         let options = parse(Os::Linux, &[]).unwrap();
-        assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/raydex/Models"));
-        assert_eq!(options.own_models, options.models.folder);
+        assert_eq!(options.own_models, PathBuf::from("/home/me/.local/share/raydex/Models"));
+        assert_eq!(options.digup_models, Some(PathBuf::from("/home/me/.local/share/digup/Models")));
     }
 
     #[test]

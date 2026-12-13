@@ -637,7 +637,6 @@ function renderModels() {
   $("models-left").hidden = !left;
   $("models-left").textContent = left;
   pathButton($("models-path"), models.folder);
-  $("models-shared").hidden = models.borrowed !== true;
 }
 
 function modelRow(item) {
@@ -646,7 +645,6 @@ function modelRow(item) {
   box.type = "checkbox";
   box.checked = item.on;
   box.id = `model-${item.id}`;
-  box.disabled = info.models.borrowed === true && !item.present;
   const text = element("div", "text");
   const name = element("label", "name", item.title);
   name.htmlFor = box.id;
@@ -714,7 +712,6 @@ function renderStorage() {
   $("model-status").textContent = model.state === "downloading"
     ? `Downloading · ${model.total ? Math.floor((100 * model.bytes) / model.total) : 0}%` : states[model.state] || "";
   pathButton($("model-path"), storage.models);
-  $("model-shared").hidden = storage.modelsBorrowed !== true;
   $("index-size").textContent = bytes(storage.indexBytes || 0) + (storage.codeBytes ? ` (code ${bytes(storage.codeBytes)})` : "");
   pathButton($("index-path"), storage.index);
   $("version").textContent = `RayDex ${info.version || ""} · EmbeddingGemma 2 by Google (Apache 2.0), run by llama.cpp (MIT).`;
