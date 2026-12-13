@@ -98,3 +98,9 @@ test("the code step still offers everything when no code folder was added", () =
 test("the code step keeps the code folders added before it", () => {
   assert.deepEqual(core.codeStepFolders(["/c", "/a/one"], ["/a/one", "/a/two"], paths), ["/c", "/a/one", "/a/two"]);
 });
+
+test("an emptied code list is still sent when code folders were saved before", () => {
+  const commands = core.folderCommands({ folders: ["/d"], skipped: [], codeFolders: [], codeSkipped: [], codeSaved: true });
+  assert.deepEqual(commands.map((c) => c.command), ["apply_setup_folders", "set_code_folders"]);
+  assert.deepEqual(commands[1].args, { folders: [], skipped: [] });
+});

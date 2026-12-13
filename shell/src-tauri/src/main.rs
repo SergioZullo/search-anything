@@ -551,6 +551,7 @@ fn setup_info(shell: State<'_, Arc<Shell>>) -> Value {
         // Code folders are added in Settings, never suggested at first launch, so none are offered here unless a dev
         // run gives some.
         "codeOffered": if shell.is_set_up() { Vec::new() } else { offered_code(&shell) },
+        "saved": saved_code_json(shell.code_folders(), shell.settings.lock().unwrap().code_skipped.clone()),
         "setUp": shell.is_set_up(),
         "hotkey": shell.hotkey_text(),
         "shortcut": {"method": shell.shortcut.name(), "command": hotkey::toggle_command()},
@@ -560,11 +561,22 @@ fn setup_info(shell: State<'_, Arc<Shell>>) -> Value {
     })
 }
 
+/// The folder picker's title: setup's "Add Code Folders…" button says so.
+fn picker_title(code: bool) -> &'static str {
+    if code { "Add Code Folders" } else { "Add Folders" }
+}
+
+/// The code folders already saved, for setup to start from (a first setup interrupted earlier keeps them: the code
+/// folders it saves later replace the whole list).
+fn saved_code_json(folders: Vec<String>, skipped: Vec<String>) -> Value {
+    json!({"codeChosen": folders, "codeSkipped": skipped})
+}
+
 /// Folders chosen in the system's folder picker (none when it's cancelled).
 #[tauri::command]
-async fn pick_folders(app: AppHandle) -> Vec<String> {
+async fn pick_folders(app: AppHandle, code: Option<bool>) -> Vec<String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog().file().set_title("Add Folders").pick_folders(move |folders| {
+    app.dialog().file().set_title(picker_title(code == Some(true))).pick_folders(move |folders| {
         let _ = sender.send(folders);
     });
     let picked = receiver.await.ok().flatten().unwrap_or_default();
@@ -4418,5 +4430,18 @@ mod tests {
         let entry = "[Desktop Entry]\nType=Application\nExec=/home/me/.local/opt/digup/usr/bin/digup-shell --at-login\nName=DigUp\n";
         let fixed = super::with_exec(entry, "\"/home/me/.local/opt/digup/AppRun\" --at-login");
         assert_eq!(fixed, "[Desktop Entry]\nType=Application\nExec=\"/home/me/.local/opt/digup/AppRun\" --at-login\nName=DigUp\n");
+    }
+
+    #[test]
+    fn the_code_picker_is_titled_for_code() {
+        assert_eq!(super::picker_title(true), "Add Code Folders");
+        assert_eq!(super::picker_title(false), "Add Folders");
+    }
+
+    #[test]
+    fn setup_starts_from_the_saved_code_folders() {
+        let saved = super::saved_code_json(vec!["/c".into()], vec!["/c/x".into()]);
+        assert_eq!(saved["codeChosen"], serde_json::json!(["/c"]));
+        assert_eq!(saved["codeSkipped"], serde_json::json!(["/c/x"]));
     }
 }

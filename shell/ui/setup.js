@@ -116,6 +116,7 @@ function newList(code, listId) {
   };
 }
 const main = newList(codeMode, "folder-list");
+let codeSaved = false;           // this window has saved code folders (so an emptied list must be saved too)
 let codeList = null;             // first setup only: the code folders added on the folders step
 const lists = () => (codeList ? [main, codeList] : [main]);
 
@@ -207,6 +208,21 @@ function selectionPart(list) {
   return total;
 }
 
+/// What everything chosen comes to, ordinary and code folders together: for the time left while indexing, which counts
+/// the code files too. The code's seconds are put under the "code" kind when the helper gave none by kind.
+function totalPart() {
+  const total = selectionPart(main);
+  if (!codeList) return total;
+  const code = selectionPart(codeList);
+  total.seconds += code.seconds;
+  total.later += code.later;
+  total.bytes += code.bytes;
+  for (const [kind, count] of Object.entries(code.files)) total.files[kind] = (total.files[kind] || 0) + count;
+  const kinds = Object.keys(code.kinds).length ? code.kinds : { code: code.seconds };
+  for (const [kind, seconds] of Object.entries(kinds)) total.kinds[kind] = (total.kinds[kind] || 0) + seconds;
+  return total;
+}
+
 function renderFolders(list) {
   const element_ = $(list.listId);
   const scroll = element_.closest("main").scrollTop;
@@ -214,6 +230,7 @@ function renderFolders(list) {
   if (list === main && list.code && !list.rows.length) element_.append(element("p", "note", "Add the folders that hold your code."));
   else if (!list.rows.length && list === main) element_.append(element("p", "note", "No folders yet. Add the ones to search."));
   element_.closest("main").scrollTop = scroll;
+  if (list === codeList) $("code-folders").hidden = !list.rows.length;   // no heading over nothing
   renderFooter();
   if (estimatesStarted) lookAtChosen(list);
 }
@@ -360,7 +377,7 @@ function roughDuration(seconds) {
 
 /// The picker's folders go to `list`, checked (folders-core.js addPickedFolders).
 async function addFrom(list) {
-  const picked = await invoke("pick_folders");
+  const picked = await invoke("pick_folders", { code: list.code });
   addPickedFolders({ rows: list.rows, open: list.open, selection: list.selection }, picked,
                    { canon, same, inside, parentOf, key });
   renderFolders(list);   // looks at what was just chosen (lookAtChosen)
@@ -511,7 +528,8 @@ $("next").addEventListener("click", async () => {
       else {
         const code = codeList ? apply(codeList) : { folders: [], skipped: [] };
         await runCommands(invoke, folderCommands({ folders: apply(main).folders, skipped: apply(main).skipped,
-                                                   codeFolders: code.folders, codeSkipped: code.skipped }));
+                                                   codeFolders: code.folders, codeSkipped: code.skipped, codeSaved }));
+        codeSaved = code.folders.length > 0;
       }
     } catch (error) {
       $("summary").textContent = String(error);
@@ -532,6 +550,7 @@ $("next").addEventListener("click", async () => {
       try {
         // It sets the whole list: the code folders added on the folders step stay, with their skips.
         await invoke("set_code_folders", { folders: folders.map(native), skipped: codeList ? codeList.selection.skips().map(native) : [] });
+        codeSaved = true;
       } catch (error) {
         $("summary").textContent = String(error);
         $("next").disabled = false;
@@ -648,7 +667,7 @@ function downloadRate() {
 function timeLeft() {
   const pass = progress.pass, state = progress.state;
   if (!pass || !state.indexing) return null;
-  const part = selectionPart(main);
+  const part = totalPart();
   let remaining = 0, doneWork = 0, remainingFiles = 0;
   for (const [kind, files] of Object.entries(part.files)) {
     const perFile = files > 0 ? (part.kinds[kind] || 0) / files : 0;
@@ -678,15 +697,19 @@ tauri.event.listen("state", ({ payload }) => {
 
 tauri.event.listen("helper", ({ payload }) => {
   const { from, event } = payload;
-  if (from !== "index" || event.code) return;
-  if (event.event === "sync" && event.new > 0) {
-    progress.pass = { start: Date.now(), done: {}, doneFiles: 0 };
+  if (from !== "index") return;
+  // The code index counts apart: its files are tallied as "code", with a count of their own.
+  const side = event.code ? "code" : "main";
+  const fresh = () => ({ start: Date.now(), done: {}, doneFiles: { main: 0, code: 0 } });
+  if (event.event === "sync" && event.new > 0 && !event.code) {
+    progress.pass = fresh();
   } else if (event.event === "file") {
     // A pass starts over when its count does (the backfill after new files, a later sync).
-    if (!progress.pass || event.done < progress.pass.doneFiles) progress.pass = { start: Date.now(), done: {}, doneFiles: 0 };
-    progress.pass.done[event.kind] = (progress.pass.done[event.kind] || 0) + 1;
-    progress.pass.doneFiles = event.done;
-  } else if (event.event === "rest") {
+    if (!progress.pass || event.done < progress.pass.doneFiles[side]) progress.pass = fresh();
+    const kind = event.code ? "code" : event.kind;
+    progress.pass.done[kind] = (progress.pass.done[kind] || 0) + 1;
+    progress.pass.doneFiles[side] = event.done;
+  } else if (event.event === "rest" && !event.code) {
     progress.rest = { done: event.done, total: event.total, files: event.files };
   }
 });
@@ -773,8 +796,20 @@ async function start() {
   info = await invoke(codeMode ? "code_setup_info" : "setup_info");
   firstTime = !info.setUp;
   // First setup: code folders can be added on the folders step, apart from the ordinary ones.
-  if (firstTime && !codeMode) codeList = newList(true, "code-folder-list");
-  $("code-folders").hidden = $("add-code-folder").hidden = $("code-note").hidden = !codeList;
+  if (firstTime && !codeMode) {
+    codeList = newList(true, "code-folder-list");
+    // A first setup interrupted earlier may have saved code folders: they start checked, and what is saved next keeps them.
+    const saved = info.saved || {};
+    for (const path of saved.codeChosen || []) addRow(codeList, path);
+    codeList.selection.chosen = (saved.codeChosen || []).map(canon);
+    codeList.selection.skipped = (saved.codeSkipped || []).map(canon);
+    for (const row of codeList.rows) {
+      if ([...codeList.selection.chosen, ...codeList.selection.skipped].some((path) => same(parentOf(path), row))) codeList.open.add(key(row));
+    }
+    codeSaved = codeList.selection.chosen.length > 0;
+  }
+  $("code-folders").hidden = true;
+  $("add-code-folder").hidden = $("code-note").hidden = !codeList;
   if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
   if (codeMode) {
     $("folders").querySelector("h2").textContent = "Which code should be searched?";

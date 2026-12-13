@@ -41,10 +41,11 @@ function remainingCodeOffers(offered, codeFolders, paths) {
 }
 
 /// What leaving the folders step (or Save) applies, in order: the ordinary folders first, then the code folders. Code
-/// folders only when there are some: `set_code_folders` with none would turn code search off.
-function folderCommands({ folders, skipped, codeFolders, codeSkipped }) {
+/// folders only when there are some, or some were saved before: `set_code_folders` with none turns code search off.
+function folderCommands({ folders, skipped, codeFolders, codeSkipped, codeSaved }) {
   const commands = [{ command: "apply_setup_folders", args: { folders, skipped } }];
-  if (codeFolders.length) commands.push({ command: "set_code_folders", args: { folders: codeFolders, skipped: codeSkipped } });
+  // An emptied list is sent too when this window saved code folders before (Back, then unchecking them): it turns code off.
+  if (codeFolders.length || codeSaved) commands.push({ command: "set_code_folders", args: { folders: codeFolders, skipped: codeSkipped } });
   return commands;
 }
 
