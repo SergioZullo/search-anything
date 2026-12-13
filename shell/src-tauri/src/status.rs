@@ -15,7 +15,54 @@ pub enum Activity {
     Indexing { done: u64, total: u64 },
     /// The rest of long PDFs and documents: `done` of the `total` pages and chunks this pass reads, `files` unfinished.
     Finishing { done: u64, total: u64, files: u64 },
+    /// Every file is read; what is added to them goes on: `done` of `total` contents of this `stage`.
+    Adding { stage: Stage, done: u64, total: u64 },
     Failed(String),
+}
+
+/// The work that goes on after the words of a file are in, each with its own progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The vectors that let search find by meaning.
+    Meaning,
+    /// Class and method names of code.
+    Structure,
+    /// What each method does, in words.
+    Purpose,
+    /// What each document is about, in words.
+    Describe,
+}
+
+impl Stage {
+    /// The line for the window and the tray: what is going on and how far.
+    fn line(self, percent: u64, words_ready: bool) -> String {
+        match self {
+            Stage::Meaning if words_ready => format!("Words ready · adding meaning {percent}%"),
+            Stage::Meaning => format!("Adding meaning · {percent}%"),
+            Stage::Structure => format!("Reading code structure · {percent}%"),
+            Stage::Purpose => format!("Describing code · {percent}%"),
+            Stage::Describe => format!("Describing documents · {percent}%"),
+        }
+    }
+
+    /// What results lack until it is done.
+    fn caveat(self, percent: u64) -> String {
+        match self {
+            Stage::Meaning => format!("Meaning isn't added to some files yet ({percent}%)"),
+            Stage::Structure => format!("Class and method names aren't in yet ({percent}%)"),
+            Stage::Purpose => format!("Code descriptions aren't in yet ({percent}%)"),
+            Stage::Describe => format!("Document descriptions aren't in yet ({percent}%)"),
+        }
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            Stage::Meaning => "Adding meaning",
+            Stage::Structure => "Reading code structure",
+            Stage::Purpose => "Describing code",
+            Stage::Describe => "Describing documents",
+        }
+    }
 }
 
 /// What an engine's index holds, in the engine's own terms.
@@ -38,12 +85,15 @@ struct Part {
     missing: Vec<String>,
     unreadable: Vec<String>,
     left_out: Vec<(bool, Value)>,
+    /// Files this engine set aside since its last sync (a reader that couldn't be started, no room for one): they are
+    /// tried again at the next sync. Counted from the `file` events that say `pending`; a sync starts the count over.
+    parked: u64,
 }
 
 impl Default for Part {
     fn default() -> Part {
         Part { activity: Activity::Starting, enabled: true, main: Counts::default(), code: Counts::default(), missing: Vec::new(),
-               unreadable: Vec::new(), left_out: Vec::new() }
+               unreadable: Vec::new(), left_out: Vec::new(), parked: 0 }
     }
 }
 
@@ -60,6 +110,8 @@ pub struct Status {
     pub pending: u64,
     /// Long files with pages or chunks still to read.
     pub unfinished: u64,
+    /// Waiting files that are set aside until the next sync (a part of `pending`).
+    pub parked: u64,
     /// Chosen folders that aren't there now (an unplugged drive), and ones RayDex can't read: skipped, files kept.
     pub missing: Vec<String>,
     /// What the last sync left out under each chosen folder, by reason (the helper's `left_out`), for Settings.
@@ -92,6 +144,7 @@ impl Default for Status {
             searchable: 0,
             pending: 0,
             unfinished: 0,
+            parked: 0,
             missing: Vec::new(),
             left_out: Value::Null,
             unreadable: Vec::new(),
@@ -162,12 +215,51 @@ impl Status {
             self.held_why = None;
         }
         let part = self.part(engine);
-        let counts = if code { &mut part.code } else { &mut part.main };
-        if event["files"].is_u64() {
-            *counts = Counts { files: count("files"), searchable: count("searchable"), pending: count("pending"), unfinished: count("unfinished") };
+        let read = |prefix: &str| Counts {
+            files: count(&format!("{prefix}files")),
+            searchable: count(&format!("{prefix}searchable")),
+            pending: count(&format!("{prefix}pending")),
+            unfinished: count(&format!("{prefix}unfinished")),
+        };
+        // The Rust engine's `sync` and `idle` carry both indexes' counts, the code ones as `code_files` and the like,
+        // whichever index the event is about; the unprefixed ones are the text index's. The Swift engine's carry one set.
+        if event["code_files"].is_u64() {
+            part.main = read("");
+            part.code = read("code_");
+        } else if event["files"].is_u64() {
+            *(if code { &mut part.code } else { &mut part.main }) = read("");
         }
+        let counts = if code { &mut part.code } else { &mut part.main };
+        if matches!(name, "sync" | "scanning") {
+            part.parked = 0;
+        }
+        // Whether a stage's event says it has work left: the stage then runs, and a finished one ends what it began.
+        let stage_event = |stage: Stage, done: u64, waiting: u64, running: bool, activity: &mut Activity| {
+            if matches!(activity, Activity::Failed(_)) {
+                return;
+            }
+            if running && waiting > 0 {
+                *activity = Activity::Adding { stage, done, total: done + waiting };
+            } else if matches!(activity, Activity::Adding { stage: was, .. } if *was == stage) {
+                *activity = Activity::Idle;
+            }
+        };
         match name {
             "scanning" if !matches!(part.activity, Activity::Failed(_)) => part.activity = Activity::Scanning,
+            "meaning" if matches!(event["state"].as_str(), Some("started" | "progress" | "done")) => {
+                let running = event["state"] != "done";
+                stage_event(Stage::Meaning, count("done"), count("waiting"), running, &mut part.activity);
+            }
+            "structure" => {
+                let running = event["complete"] != true;
+                stage_event(Stage::Structure, count("done"), count("waiting"), running, &mut part.activity);
+            }
+            "purpose" => {
+                let running = event["complete"] != true;
+                stage_event(Stage::Purpose, count("done"), count("waiting"), running, &mut part.activity);
+            }
+            // Said once at the end of a pass: what is left is for the next one.
+            "describe" => stage_event(Stage::Describe, count("done"), count("waiting"), true, &mut part.activity),
             "sync" if count("new") > 0 => part.activity = Activity::Indexing { done: 0, total: count("new") },
             "sync" if event["left_out"].is_object() => {
                 part.left_out.retain(|(was_code, _)| *was_code != code);
@@ -178,8 +270,12 @@ impl Status {
             "sync" if matches!(part.activity, Activity::Failed(_) | Activity::Scanning) => part.activity = Activity::Idle,
             "file" => {
                 part.activity = Activity::Indexing { done: count("done"), total: count("total") };
-                // The counts come with a sync; each file read since leaves "waiting".
-                counts.pending = counts.pending.saturating_sub(1);
+                // The counts come with a sync; each file read since leaves "waiting". A file set aside stays in it.
+                if event["state"] == "pending" {
+                    part.parked += 1;
+                } else {
+                    counts.pending = counts.pending.saturating_sub(1);
+                }
                 if matches!(event["state"].as_str(), Some("done" | "partial")) {
                     counts.searchable += 1;
                 }
@@ -205,7 +301,7 @@ impl Status {
             // supervisor answers with a new process: no error, and the work goes on.
             "exit" | "ended" if matches!(event["status"].as_i64(), Some(75 | 76)) => {}
             "exit" | "ended" => {
-                if matches!(part.activity, Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. }) {
+                if matches!(part.activity, Activity::Starting | Activity::Scanning | Activity::Indexing { .. } | Activity::Finishing { .. } | Activity::Adding { .. }) {
                     part.activity = Activity::Idle;
                 }
             }
@@ -232,6 +328,7 @@ impl Status {
         self.searchable = sum(|c| c.searchable);
         self.pending = sum(|c| c.pending);
         self.unfinished = sum(|c| c.unfinished);
+        self.parked = parts.iter().map(|part| part.parked).sum();
         let mut missing: Vec<String> = parts.iter().flat_map(|part| part.missing.iter().cloned()).collect();
         missing.sort();
         missing.dedup();
@@ -260,7 +357,9 @@ impl Status {
         self.activity = if let Some(Activity::Failed(problem)) = ordered.iter().map(|part| &part.activity).find(|a| matches!(a, Activity::Failed(_))) {
             Activity::Failed(problem.clone())
         } else if let Some(busy) = ordered.iter().map(|part| &part.activity)
-            .find(|a| matches!(a, Activity::Indexing { .. } | Activity::Finishing { .. })) {
+            .find(|a| matches!(a, Activity::Indexing { .. } | Activity::Finishing { .. }))
+            // Reading files comes before what is added to them: that is what the person waits for.
+            .or_else(|| ordered.iter().map(|part| &part.activity).find(|a| matches!(a, Activity::Adding { .. }))) {
             busy.clone()
         } else if ordered.iter().any(|part| part.activity == Activity::Scanning) {
             Activity::Scanning
@@ -301,7 +400,10 @@ impl Status {
             // Held or paused, no index helper runs to say it has started: what's indexed stands.
             Activity::Starting if !self.paused && self.held_until.is_none() => "Starting…".into(),
             Activity::Scanning => "Checking folders…".into(),
+            // Every file read and the pass not over yet: the next stage hasn't said so. Not "100%" while work is left.
+            Activity::Indexing { done, total } if total > 0 && done >= total => "Finishing up…".into(),
             Activity::Indexing { done, total } => format!("Indexing {}% · {} of {}", percent(done, total), number(done), number(total)),
+            Activity::Adding { stage, done, total } => stage.line(running_percent(done, total), self.pending == 0),
             Activity::Finishing { done, total, files } => {
                 let which = if files > 0 { format!("{} long {}", number(files), plural(files, "file", "files")) } else { "long files".into() };
                 format!("Reading the rest of {which} · {}%", percent(done, total))
@@ -311,6 +413,8 @@ impl Status {
                 match &self.held_until {
                     _ if self.paused => format!("Paused · {waiting}"),
                     Some(start) => format!("{waiting} · indexing from {start}"),
+                    // Set aside, not forgotten: say that they come back, and when.
+                    None if self.parked > 0 => format!("{waiting} · {} tried again at the next check", number(self.parked.min(self.pending))),
                     None => format!("{waiting} to be indexed"),
                 }
             }
@@ -334,7 +438,9 @@ impl Status {
             return Some("Indexing paused".into());
         }
         match self.activity {
-            Activity::Indexing { done, total } if total > 0 => Some(format!("Indexing {}%", percent(done, total))),
+            Activity::Indexing { done, total } if total > 0 && done < total => Some(format!("Indexing {}%", percent(done, total))),
+            Activity::Indexing { total, .. } if total > 0 => Some("Finishing up".into()),
+            Activity::Adding { stage, .. } => Some(stage.badge().into()),
             _ => None,
         }
     }
@@ -342,7 +448,7 @@ impl Status {
     /// Something is under way or can't start: Index Now has nothing to add.
     pub fn busy(&self, model: &Value) -> bool {
         !matches!(model["state"].as_str(), Some("ready" | "off")) || self.measuring || self.paused || self.held_until.is_some()
-            || matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. })
+            || matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. } | Activity::Adding { .. })
     }
 
     /// 0…1 while something is under way (the download, then an indexing pass or the rest of long files).
@@ -351,8 +457,9 @@ impl Status {
             return Some(fraction(model));
         }
         match self.activity {
-            Activity::Indexing { done, total } | Activity::Finishing { done, total, .. } if total > 0 => {
-                Some(done as f64 / total as f64)
+            // Never a full ring while the pass isn't over.
+            Activity::Indexing { done, total } | Activity::Finishing { done, total, .. } | Activity::Adding { done, total, .. } if total > 0 => {
+                Some((done as f64 / total as f64).min(0.99))
             }
             _ => None,
         }
@@ -370,13 +477,20 @@ impl Status {
             Some("off") => return Some("Matching words only: the search model is off".into()),
             _ => {}
         }
-        if let Activity::Indexing { done, total } = self.activity {
-            if total > 0 {
+        match self.activity {
+            // Files still to read. Once all are read the pass isn't "missing files": what is left says so itself.
+            Activity::Indexing { done, total } if total > 0 && done < total => {
                 return Some(format!("Still indexing ({}%): some files aren't in yet", percent(done, total)));
             }
+            Activity::Adding { stage, done, total } => return Some(stage.caveat(running_percent(done, total))),
+            _ => {}
         }
         (self.pending > 0).then(|| {
-            format!("{} {} indexed yet", number(self.pending), plural(self.pending, "file isn't", "files aren't"))
+            let left = format!("{} {} indexed yet", number(self.pending), plural(self.pending, "file isn't", "files aren't"));
+            match self.parked.min(self.pending) {
+                0 => left,
+                parked => format!("{left}; {} tried again at the next check", number(parked)),
+            }
         })
     }
 
@@ -395,6 +509,7 @@ impl Status {
             "searchable": self.searchable,
             "pending": self.pending,
             "unfinished": self.unfinished,
+            "parked": self.parked,
             "measuring": self.measuring,
             "paused": self.paused,
             "heldUntil": self.held_until,
@@ -411,6 +526,7 @@ impl Status {
                 Activity::Idle => "idle",
                 Activity::Indexing { .. } => "indexing",
                 Activity::Finishing { .. } => "finishing",
+                Activity::Adding { .. } => "adding",
                 Activity::Failed(_) => "failed",
             },
             "model": model,
@@ -438,6 +554,11 @@ fn fraction(model: &Value) -> f64 {
 /// Rounded down, so 100% means done.
 fn percent(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0)
+}
+
+/// For a pass that is under way: rounded down and never 100, because at 100 the pass would be over.
+fn running_percent(done: u64, total: u64) -> u64 {
+    percent(done, total).min(99)
 }
 
 fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
@@ -642,6 +763,124 @@ mod tests {
             "/Docs/old": {"rule": 6}
         }));
     }
+
+    /// The window shows `line` on the left and `caveat` on the right at the same moment: they may not tell two stories.
+    /// Nothing says "100%" while a stage runs, and a caveat is there only while something is left.
+    fn story(status: &Status, ready: &Value) -> (String, Option<String>) {
+        let (line, caveat) = (status.line(true, ready), status.caveat(ready));
+        if status.busy(ready) {
+            assert!(!line.contains("100%"), "{line}");
+            assert!(!caveat.clone().unwrap_or_default().contains("100%"), "{caveat:?}");
+            assert!(status.progress(ready).is_none_or(|p| p < 1.0), "{:?}", status.progress(ready));
+        } else {
+            assert_eq!(caveat.as_ref().filter(|c| c.starts_with("Still") || c.contains("added")), None, "{line} / {caveat:?}");
+        }
+        (line, caveat)
+    }
+
+    /// The owner's report: "Indexing 100% · 2,305 of 2,305" on the left and "Still indexing (100%): some files aren't in
+    /// yet" on the right, while the Rust engine had read every file and was adding the meaning.
+    #[test]
+    fn all_files_read_and_meaning_running_says_so_on_both_sides() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "sync", "new": 2305, "files": 2305, "pending": 2305, "searchable": 0, "code": false,
+                                  "code_files": 0, "code_pending": 0, "code_searchable": 0}));
+        rust(&mut status, json!({"event": "file", "done": 2305, "total": 2305, "state": "done"}));
+        // The real run says each file; here the counts the helper gives at its next report stand for them.
+        rust(&mut status, json!({"event": "counts", "files": 2305, "searchable": 2305, "pending": 0, "code_files": 0}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "Finishing up…");
+        assert_eq!(caveat, None, "every file is read: nothing 'isn't in yet' on the words' side");
+        rust(&mut status, json!({"event": "meaning", "state": "started", "done": 0, "waiting": 2305, "code": false}));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 1450, "waiting": 855, "code": false}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "Words ready · adding meaning 62%");
+        assert_eq!(caveat.as_deref(), Some("Meaning isn't added to some files yet (62%)"));
+        assert_eq!(status.snapshot(true, &ready)["activity"], "adding");
+        assert_eq!(status.progress(&ready), Some(1450.0 / 2305.0));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 2304, "waiting": 1, "code": false}));
+        assert_eq!(story(&status, &ready).0, "Words ready · adding meaning 99%", "rounded down: 100 would mean over");
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 2305, "waiting": 0, "code": false}));
+        assert_eq!(story(&status, &ready).0, "2,305 files indexed", "nothing waits for its meaning: nothing is said");
+        rust(&mut status, json!({"event": "meaning", "state": "done", "done": 2305, "waiting": 0, "code": false}));
+        rust(&mut status, json!({"event": "idle", "files": 2305, "searchable": 2305, "pending": 0, "unfinished": 0, "code_files": 0,
+                                  "code_searchable": 0, "code_pending": 0, "code_unfinished": 0}));
+        assert_eq!(story(&status, &ready), ("2,305 files indexed".to_string(), None));
+    }
+
+    #[test]
+    fn words_done_with_nothing_pending_reads_words_ready_while_meaning_runs() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "sync", "new": 0, "files": 100, "pending": 0, "searchable": 100, "code": false, "code_files": 0}));
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 63, "waiting": 37, "code": false}));
+        assert_eq!(story(&status, &ready).0, "Words ready · adding meaning 63%");
+        assert_eq!(status.badge(&ready).as_deref(), Some("Adding meaning"));
+    }
+
+    #[test]
+    fn a_file_set_aside_is_counted_and_said_to_come_back_and_leaves_with_the_next_sync() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "sync", "new": 3, "files": 10, "pending": 3, "searchable": 7, "code": false, "code_files": 0}));
+        rust(&mut status, json!({"event": "file", "state": "done", "done": 1, "total": 3}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "note": "no room for a reader", "done": 1, "total": 3, "path": "/a.pdf"}));
+        rust(&mut status, json!({"event": "file", "state": "pending", "note": "no room for a reader", "done": 1, "total": 3, "path": "/b.pdf"}));
+        assert_eq!((status.pending, status.parked), (2, 2), "a file set aside is still waiting");
+        rust(&mut status, json!({"event": "idle", "files": 10, "pending": 2, "searchable": 8, "code": false, "code_files": 0}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "2 files waiting · 2 tried again at the next check");
+        assert_eq!(caveat.as_deref(), Some("2 files aren't indexed yet; 2 tried again at the next check"));
+        rust(&mut status, json!({"event": "sync", "new": 0, "files": 10, "pending": 2, "searchable": 8, "code": false, "code_files": 0}));
+        assert_eq!(status.parked, 0);
+        assert_eq!(story(&status, &ready).0, "2 files waiting to be indexed");
+    }
+
+    #[test]
+    fn the_code_index_levels_each_say_what_they_do_and_end_when_complete() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        status.set_enabled(Engine::Swift, false);
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 40, "code_searchable": 40,
+                                  "code_pending": 0}));
+        assert_eq!((status.files, status.searchable), (45, 45), "each index counted once");
+        rust(&mut status, json!({"event": "structure", "done": 10, "waiting": 30, "complete": false, "code": true}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!((line.as_str(), caveat.as_deref()), ("Reading code structure · 25%", Some("Class and method names aren't in yet (25%)")));
+        rust(&mut status, json!({"event": "structure", "done": 40, "waiting": 0, "complete": true, "code": true}));
+        assert_eq!(status.activity, Activity::Idle);
+        rust(&mut status, json!({"event": "purpose", "done": 4, "waiting": 12, "complete": false, "code": true}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!((line.as_str(), caveat.as_deref()), ("Describing code · 25%", Some("Code descriptions aren't in yet (25%)")));
+        rust(&mut status, json!({"event": "purpose", "done": 16, "waiting": 0, "complete": true, "code": true}));
+        rust(&mut status, json!({"event": "describe", "described": 1, "done": 3, "waiting": 1}));
+        assert_eq!(story(&status, &ready).0, "Describing documents · 75%");
+        rust(&mut status, json!({"event": "idle", "files": 5, "searchable": 5, "pending": 0, "code_files": 40, "code_searchable": 40, "code_pending": 0}));
+        assert_eq!(story(&status, &ready), ("45 files indexed".to_string(), None));
+    }
+
+    #[test]
+    fn with_both_engines_reading_files_come_before_what_the_other_adds() {
+        let ready = json!({"state": "ready"});
+        let mut status = Status::default();
+        rust(&mut status, json!({"event": "meaning", "state": "progress", "done": 10, "waiting": 90, "code": false}));
+        status.apply(&json!({"event": "sync", "new": 200, "files": 200, "pending": 200, "searchable": 0}));
+        status.apply(&json!({"event": "file", "done": 50, "total": 200}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "Indexing 25% · 50 of 200");
+        assert_eq!(caveat.as_deref(), Some("Still indexing (25%): some files aren't in yet"));
+        status.apply(&json!({"event": "idle", "files": 200, "searchable": 200, "pending": 0, "unfinished": 0}));
+        let (line, caveat) = story(&status, &ready);
+        assert_eq!(line, "Words ready · adding meaning 10%", "the Swift engine is done, the Rust one adds meaning");
+        assert_eq!(caveat.as_deref(), Some("Meaning isn't added to some files yet (10%)"));
+        rust(&mut status, json!({"event": "exit", "status": 0}));
+        assert_eq!(story(&status, &ready).1, None);
+    }
+
 
     #[test]
     fn numbers() {
