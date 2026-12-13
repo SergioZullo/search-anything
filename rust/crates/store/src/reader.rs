@@ -159,7 +159,22 @@ impl Reader {
                 dead.set(db::row_of(row).map_err(Retry::Fail)?);
             }
         }
-        let vectors = VectorMap::open(&file, &path, rows, dead).map_err(Retry::Fail)?;
+        // The rows of descriptions, which every scan leaves out of its statistics (DECISIONS 16). One read of the partial
+        // index over them, one bit a row: as many as there are described documents, and no arithmetic.
+        let mut apart = RowMask::empty(rows_len);
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT vec_row FROM stretches WHERE first_line = 0 AND vec_row IS NOT NULL",
+                )
+                .map_err(|e| Retry::Fail(e.into()))?;
+            let mut it = stmt.query([]).map_err(|e| Retry::Fail(e.into()))?;
+            while let Some(r) = it.next().map_err(|e| Retry::Fail(e.into()))? {
+                let row = r.get::<_, i64>(0).map_err(|e| Retry::Fail(e.into()))?;
+                apart.set(db::row_of(row).map_err(Retry::Fail)?);
+            }
+        }
+        let vectors = VectorMap::open(&file, &path, rows, dead, apart).map_err(Retry::Fail)?;
         Ok(Snapshot {
             tx,
             generation,
@@ -396,8 +411,18 @@ impl Snapshot<'_> {
     }
 
     /// Of the files `among`, those that `query` matches somewhere: in their name, or in any stretch of their content
-    /// (`Searcher`'s word coverage).
+    /// (`Searcher`'s word coverage). A model's description of a document is not counted: what the file says is one
+    /// thing and what a model guessed of it another (DECISIONS 16; see [`Snapshot::files_matching_description`]).
     pub fn files_matching(&self, query: &str, among: &[i64]) -> Result<Vec<i64>> {
+        self.files_matching_in(query, among, false)
+    }
+
+    /// Of the files `among`, those whose description (a stretch with first line 0) `query` matches.
+    pub fn files_matching_description(&self, query: &str, among: &[i64]) -> Result<Vec<i64>> {
+        self.files_matching_in(query, among, true)
+    }
+
+    fn files_matching_in(&self, query: &str, among: &[i64], description: bool) -> Result<Vec<i64>> {
         if among.is_empty() {
             return Ok(Vec::new());
         }
@@ -406,13 +431,36 @@ impl Snapshot<'_> {
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let mut stmt = self.tx.prepare(&format!(
-            "SELECT f.id FROM fts JOIN files f ON f.name_row = fts.rowid WHERE fts MATCH ?1 AND f.id IN ({ids})
-             UNION
-             SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
-             WHERE fts MATCH ?1 AND f.id IN ({ids})"
-        ))?;
+        let mut stmt = if description {
+            self.tx.prepare(&format!(
+                "SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
+                 WHERE fts MATCH ?1 AND s.first_line = 0 AND f.id IN ({ids})"
+            ))?
+        } else {
+            self.tx.prepare(&format!(
+                "SELECT f.id FROM fts JOIN files f ON f.name_row = fts.rowid WHERE fts MATCH ?1 AND f.id IN ({ids})
+                 UNION
+                 SELECT f.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
+                 WHERE fts MATCH ?1 AND s.first_line <> 0 AND f.id IN ({ids})"
+            ))?
+        };
         let rows = stmt.query_map([query], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Of the stretches `ids`, those that are a model's description of their document.
+    pub fn description_stretches(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let mut out = std::collections::HashSet::new();
+        for part in ids.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let mut stmt = self.tx.prepare(&format!(
+                "SELECT id FROM stretches WHERE first_line = 0 AND id IN ({marks})"
+            ))?;
+            let found = stmt.query_map(rusqlite::params_from_iter(part), |r| r.get::<_, i64>(0))?;
+            for id in found {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
     }
 }

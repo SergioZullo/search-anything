@@ -451,3 +451,49 @@ fn the_first_line_of_a_content_is_the_first_real_stretch_not_the_description() {
     assert_eq!(snap.first_line_of_content(id).unwrap(), Some(3));
     assert_eq!(snap.first_line_of_content(id + 99).unwrap(), None);
 }
+
+#[test]
+fn a_description_is_left_out_of_the_scale_even_when_its_row_is_damaged() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempdir().unwrap();
+    let mut w = open_writer(dir.path());
+    let id = add_document(&mut w, "/Users/test/d/a.txt", "doc", 1, 2);
+    w.add_descriptions(&[text(id, "A log of lighthouse keepers.")])
+        .unwrap();
+    pay(&mut w, id);
+    drop(w);
+    let mut q = [0f32; store::DIM];
+    q.copy_from_slice(&vector_for("lighthouse"));
+    let (pages, row) = {
+        let mut reader = Reader::open(dir.path(), FINGERPRINT).unwrap();
+        let snap = reader.snapshot().unwrap();
+        let hits = snap.keyword_search("lighthouse", 5).unwrap();
+        let store::Target::Stretch { id: stretch, .. } = hits[0].target else {
+            panic!("a stretch")
+        };
+        let row = snap.stretch(stretch).unwrap().unwrap().vec_row.unwrap();
+        assert!(snap.vectors().is_apart(row as usize));
+        let found = snap.vectors().nearest(&q, 10, 1, None).unwrap();
+        // Three rows, two of them pages: the scale is over the pages.
+        assert_eq!(found.hits.len(), 3);
+        assert_eq!(found.stats.count, 2);
+        (found.stats, row)
+    };
+    // The description's row is now float16 infinity in its first component, as a damaged file could have it.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("vectors.f16"))
+        .unwrap();
+    file.write_all_at(
+        &[0x00, 0x7C],
+        store::HEADER_BYTES as u64 + row * store::ROW_BYTES as u64,
+    )
+    .unwrap();
+    drop(file);
+    let mut reader = Reader::open(dir.path(), FINGERPRINT).unwrap();
+    let snap = reader.snapshot().unwrap();
+    let found = snap.vectors().nearest(&q, 10, 1, None).unwrap();
+    assert_eq!(found.stats, pages, "the pages' scale does not move");
+    assert!(found.stats.sum.is_finite() && found.stats.sum_sq.is_finite());
+    assert_eq!(found.hits.last().unwrap().row as u64, row, "ranks last");
+}

@@ -347,6 +347,45 @@ impl IndexView {
         Ok(out)
     }
 
+    /// Of `rows`, those that hold a model's description of a document (a stretch with first line 0).
+    pub fn description_rows(&self, rows: &[u64]) -> Result<std::collections::HashSet<u64>> {
+        let mut out = std::collections::HashSet::new();
+        for part in rows.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT vec_row FROM stretches WHERE first_line = 0 AND vec_row IN ({marks})"
+                ))
+                .map_err(sql)?;
+            let values: Vec<i64> = part.iter().map(|&r| r as i64).collect();
+            let found = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get::<_, i64>(0))
+                .map_err(sql)?;
+            for item in found {
+                out.insert(u64::try_from(item.map_err(sql)?).unwrap_or(0));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The vector rows of every description (a stretch with first line 0): one for each described document, so as many
+    /// as there are documents and no more.
+    pub fn all_description_rows(&self) -> Result<Vec<u64>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT vec_row FROM stretches WHERE first_line = 0 AND vec_row IS NOT NULL",
+            )
+            .map_err(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(u64::try_from(row.map_err(sql)?).unwrap_or(0));
+        }
+        Ok(out)
+    }
+
     /// Calls `each` with the files under `folder` (a prefix), by path, one at a time: nothing is kept.
     pub fn each_under(&self, folder: &str, mut each: impl FnMut(Listed)) -> Result<()> {
         let prefix = if folder.ends_with('/') {
