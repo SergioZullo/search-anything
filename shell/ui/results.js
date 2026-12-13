@@ -117,6 +117,7 @@ function reasonOf(hit) {
     case "page": return `Matches the text on ${page}`;
     case "page_image": return `Matches ${page}`;
     case "chunk": return "Matches its text";
+    case "description": return "Matches its description";
     case "lines":
     case "cells": return `Matches ${span(hit) ?? "the code"}`;
     default: return "Matches its name";

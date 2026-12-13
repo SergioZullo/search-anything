@@ -14,6 +14,7 @@
 //! - the exit code says why it ended: see `exit`.
 
 use crate::args::Args;
+use crate::describe::{self, Describe};
 use crate::emit::{Sink, event};
 use crate::encoder::{EncoderSource, LlamaSource};
 use crate::error::{Error, Result};
@@ -155,6 +156,8 @@ pub struct Service<S: EncoderSource, H: Host> {
     structure: Option<Structure>,
     /// The purpose level, when a code folder has it (and the structure level) on.
     purpose: Option<Purpose>,
+    /// The level that describes documents, when this process manages the levels and there is a documents' index.
+    describe: Option<Describe>,
 }
 
 /// What the loop does after the structure level had its turn.
@@ -400,6 +403,10 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             }
             None
         };
+        // Off or on, the level has its turn: off, it takes away descriptions an earlier run wrote (and costs one read of a
+        // note in the index when there are none).
+        let describe = (manage_structure && opened.iter().any(|(side, ..)| *side == Side::Main))
+            .then(|| Describe::new(options.config.describe_documents));
         let mut opened = opened.into_iter();
         let (first_side, writer, view, plan) = opened
             .next()
@@ -433,6 +440,7 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
             started: Instant::now(),
             structure,
             purpose,
+            describe,
         })
     }
 
@@ -966,6 +974,47 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
         self.step_after(end)
     }
 
+    /// One pass of the describe-documents level over the documents' index, as the loop runs it (a test runs one without the
+    /// loop). `Done` when there is no level.
+    pub fn describe_pass(&mut self) -> Result<RunEnd> {
+        let Some(mut d) = self.describe.take() else {
+            return Ok(RunEnd::Done);
+        };
+        let here = self.indexer.side;
+        self.indexer.activate(Side::Main);
+        let end = self.indexer.describe_pass(&mut d);
+        self.indexer.activate(here);
+        self.describe = Some(d);
+        end
+    }
+
+    /// The describe-documents level, when this process has it.
+    pub fn describe(&self) -> Option<&Describe> {
+        self.describe.as_ref()
+    }
+
+    /// Gives the describe-documents level its language model (without one it does nothing).
+    pub fn set_describe_source(&mut self, source: Box<dyn describe::DescribeSource>) {
+        if let Some(d) = self.describe.as_mut() {
+            d.set_source(source);
+        }
+    }
+
+    /// The describe-documents level's turn, after the purpose level's. A pass that stored descriptions asks the loop to
+    /// look again, so that the meaning stage gives them their vectors (with the model already let go) and the next pass
+    /// goes on.
+    fn describe_step(&mut self) -> Result<StructureStep> {
+        if self.describe.is_none() {
+            return Ok(StructureStep::Idle);
+        }
+        let end = self.describe_pass();
+        let wrote = self.describe.as_ref().is_some_and(|d| d.wrote);
+        Ok(match self.step_after(end)? {
+            StructureStep::Idle if wrote => StructureStep::Again,
+            other => other,
+        })
+    }
+
     /// What the loop does after a level's pass ended as it did.
     fn step_after(&mut self, end: Result<RunEnd>) -> Result<StructureStep> {
         Ok(match end? {
@@ -1082,6 +1131,11 @@ impl<S: EncoderSource, H: Host> Service<S, H> {
                     StructureStep::Exit(code) => return Ok(code),
                 }
                 match self.purpose_step()? {
+                    StructureStep::Idle => {}
+                    StructureStep::Again => continue,
+                    StructureStep::Exit(code) => return Ok(code),
+                }
+                match self.describe_step()? {
                     StructureStep::Idle => {}
                     StructureStep::Again => continue,
                     StructureStep::Exit(code) => return Ok(code),
@@ -1212,6 +1266,9 @@ pub fn run(args: &Args, sink: Arc<dyn Sink>) -> Result<i32> {
     // The purpose level's model is where the config says (the app downloads it only when a folder asks for the level).
     let purpose_source =
         purpose::LlamaSummarySource::new(options.config.purpose_model.clone(), processor_only);
+    // The describe-documents level uses the same file.
+    let describe_source =
+        describe::LlamaDescribeSource::new(options.config.purpose_model.clone(), processor_only);
     let shared = Arc::new(Shared::default());
     crate::supervise::watch_parent(shared.clone());
     {
@@ -1237,6 +1294,7 @@ pub fn run(args: &Args, sink: Arc<dyn Sink>) -> Result<i32> {
         shared,
     )?;
     service.set_purpose_source(Box::new(purpose_source));
+    service.set_describe_source(Box::new(describe_source));
     service.serve()
 }
 

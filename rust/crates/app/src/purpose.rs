@@ -167,38 +167,47 @@ impl LlamaSummarySource {
     }
 }
 
+/// Why the language model can't be used now, or `None` when it can: the person's choice of the processor only, no graphics
+/// chip, the file not there yet or not the one this version uses. Shared by the purpose level and the level that describes
+/// documents, which use the same file.
+pub fn model_unavailable(file: Option<&Path>, processor_only: bool) -> Option<Unavailable> {
+    if processor_only {
+        return Some(Unavailable {
+            why:
+                "descriptions need the graphics chip, and the app is set to use the processor only"
+                    .into(),
+            waiting: false,
+        });
+    }
+    if !llama::gpu_available() {
+        return Some(Unavailable {
+            why: "descriptions need a graphics chip, and none was found on this computer".into(),
+            waiting: false,
+        });
+    }
+    let Some(file) = file else {
+        return Some(Unavailable {
+            why: "the model that writes descriptions isn't downloaded yet".into(),
+            waiting: true,
+        });
+    };
+    match std::fs::metadata(file) {
+        Ok(m) if m.is_file() && m.len() == MODEL_BYTES => None,
+        Ok(m) if m.is_file() => Some(Unavailable {
+            why: "the file for the model that writes descriptions is not the one this version uses"
+                .into(),
+            waiting: false,
+        }),
+        _ => Some(Unavailable {
+            why: "the model that writes descriptions isn't downloaded yet".into(),
+            waiting: true,
+        }),
+    }
+}
+
 impl SummarySource for LlamaSummarySource {
     fn unavailable(&mut self) -> Option<Unavailable> {
-        if self.processor_only {
-            return Some(Unavailable {
-                why: "descriptions need the graphics chip, and the app is set to use the processor only".into(),
-                waiting: false,
-            });
-        }
-        if !llama::gpu_available() {
-            return Some(Unavailable {
-                why: "descriptions need a graphics chip, and none was found on this computer"
-                    .into(),
-                waiting: false,
-            });
-        }
-        let Some(file) = &self.file else {
-            return Some(Unavailable {
-                why: "the model that writes descriptions isn't downloaded yet".into(),
-                waiting: true,
-            });
-        };
-        match std::fs::metadata(file) {
-            Ok(m) if m.is_file() && m.len() == MODEL_BYTES => None,
-            Ok(m) if m.is_file() => Some(Unavailable {
-                why: "the file for the model that writes descriptions is not the one this version uses".into(),
-                waiting: false,
-            }),
-            _ => Some(Unavailable {
-                why: "the model that writes descriptions isn't downloaded yet".into(),
-                waiting: true,
-            }),
-        }
+        model_unavailable(self.file.as_deref(), self.processor_only)
     }
 
     fn open(&mut self) -> Result<Box<dyn Summarizer>> {

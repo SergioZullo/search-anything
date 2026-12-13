@@ -59,8 +59,11 @@ use crate::lock::Lock;
 use crate::scan::encode_row;
 use crate::schema;
 use crate::types::{
-    Batch, CommitReport, ContentKey, Counts, FileInfo, FileOutcome, FileSeen, NewVectors, Outcome,
-    Owed, OwedStretch, Seen, State, VectorsReport,
+    Batch, CommitReport, ContentKey, Counts, DESCRIPTION_FIRST_LINE, DESCRIPTION_GAVE_UP,
+    DESCRIPTION_NOTHING, DESCRIPTION_WRITTEN, DescribeReport, DescriptionCounts,
+    DescriptionOutcome, FileInfo, FileOutcome, FileSeen, HEAD_STRETCHES, MAX_DESCRIPTION_CHARS,
+    MAX_DESCRIPTIONS_PER_COMMIT, NewDescription, NewVectors, Outcome, Owed, OwedStretch, Seen,
+    State, ToDescribe, VectorsReport,
 };
 use crate::vecfile::{self, DIM, ROW_BYTES};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1234,6 +1237,246 @@ impl Writer {
         Ok(paths)
     }
 
+    // ----- descriptions -----------------------------------------------------------------------------------------
+
+    /// Documents (files of kind `doc` or `pdf`) that some file points at and that have no description and no mark yet,
+    /// with ids after `after`, in id order, at most `limit`. Each comes with the start of its text as the index holds it:
+    /// its first [`HEAD_STRETCHES`] stretches, each cut to `max_chars` characters, so that nothing the size of a PDF page
+    /// is held. The text is the index's, as the meaning stage reads it, not the file's: the file is not read again.
+    pub fn to_describe(
+        &self,
+        after: i64,
+        limit: usize,
+        max_chars: usize,
+    ) -> Result<Vec<ToDescribe>> {
+        self.guard()?;
+        let limit = i64::try_from(limit.min(1000)).unwrap_or(1000);
+        let max_chars = i64::try_from(max_chars.clamp(1, 100_000)).unwrap_or(100_000);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT c.id, c.title, c.variant FROM contents c
+             WHERE c.id > ?1 AND {WAITING_FOR_DESCRIPTION}
+             ORDER BY c.id LIMIT ?2"
+        ))?;
+        let heads: Vec<(i64, Option<String>, String)> = stmt
+            .query_map(params![after, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut text = self.conn.prepare_cached(
+            "SELECT substr(coalesce(f.original, f.body), 1, ?2)
+             FROM stretches s JOIN fts f ON f.rowid = s.id
+             WHERE s.content = ?1 AND s.first_line <> ?3 ORDER BY s.ordinal LIMIT ?4",
+        )?;
+        let mut out = Vec::with_capacity(heads.len());
+        for (content, title, variant) in heads {
+            let head: Vec<String> = text
+                .query_map(
+                    params![
+                        content,
+                        max_chars,
+                        DESCRIPTION_FIRST_LINE,
+                        HEAD_STRETCHES as i64
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect::<std::result::Result<_, _>>()?;
+            out.push(ToDescribe {
+                content,
+                title,
+                variant,
+                head,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stores what became of up to [`MAX_DESCRIPTIONS_PER_COMMIT`] contents, in one transaction: a description becomes
+    /// the content's last stretch (`first_line` 0), with its words in the keyword index at once and a row in `owed` (the
+    /// meaning stage gives it a vector as it does any stretch); a mark is a stretch with no words and no debt. A content
+    /// that is gone, that nobody points at, or that already has either is left alone and counted. Text must be words, not
+    /// empty and at most [`MAX_DESCRIPTION_CHARS`] characters: a text the encoder refused would take its whole content out
+    /// of the index (`give_up_vectors`), so what can be known to be refused is refused here.
+    pub fn add_descriptions(&mut self, items: &[NewDescription]) -> Result<DescribeReport> {
+        self.guard()?;
+        self.lock.check()?;
+        if self.pragmas_dirty && self.restore_pragmas().is_ok() {
+            self.pragmas_dirty = false;
+        }
+        if items.len() > MAX_DESCRIPTIONS_PER_COMMIT {
+            return Err(Error::Invalid(format!(
+                "a batch has at most {MAX_DESCRIPTIONS_PER_COMMIT} descriptions, this one {}",
+                items.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            if !seen.insert(item.content) {
+                return Err(Error::Invalid(
+                    "a batch describes the same content twice".into(),
+                ));
+            }
+            if let DescriptionOutcome::Text(text) = &item.outcome {
+                let words = engine::text::has_words(text);
+                if text.trim().is_empty()
+                    || !words
+                    || text.chars().count() > MAX_DESCRIPTION_CHARS
+                    || text.contains('\0')
+                {
+                    return Err(Error::Invalid(format!(
+                        "a description is words, at most {MAX_DESCRIPTION_CHARS} characters; content {} got {} characters",
+                        item.content,
+                        text.chars().count()
+                    )));
+                }
+            }
+        }
+        let tx = db::begin(&self.conn)?;
+        let mut next_row = self.next_row;
+        let mut report = DescribeReport::default();
+        {
+            let mut open = tx.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)
+                        AND NOT EXISTS (SELECT 1 FROM stretches s WHERE s.content = c.id AND s.first_line = ?2)
+                        AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id)
+                 FROM contents c WHERE c.id = ?1",
+            )?;
+            let mut last = tx.prepare_cached(
+                "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM stretches WHERE content = ?1",
+            )?;
+            let mut add_stretch = tx.prepare_cached(
+                "INSERT INTO stretches(id, content, ordinal, first_line, last_line, vec_row)
+                 VALUES(?1, ?2, ?3, ?4, ?5, NULL)",
+            )?;
+            let mut add_words = tx.prepare_cached(
+                "INSERT INTO fts(rowid, name, body, original) VALUES(?1, '', ?2, ?3)",
+            )?;
+            let mut add_owed =
+                tx.prepare_cached("INSERT INTO owed(content, ordinal) VALUES(?1, ?2)")?;
+            for item in items {
+                let free: Option<bool> = open
+                    .query_row(params![item.content, DESCRIPTION_FIRST_LINE], |r| r.get(0))
+                    .optional()?;
+                if free != Some(true) {
+                    report.skipped += 1;
+                    continue;
+                }
+                let ordinal: i64 = last.query_row([item.content], |r| r.get(0))?;
+                let (last_line, text) = match &item.outcome {
+                    DescriptionOutcome::Text(text) => (DESCRIPTION_WRITTEN, Some(text.trim())),
+                    DescriptionOutcome::Nothing => (DESCRIPTION_NOTHING, None),
+                    DescriptionOutcome::GaveUp => (DESCRIPTION_GAVE_UP, None),
+                };
+                add_stretch.execute(params![
+                    next_row,
+                    item.content,
+                    ordinal,
+                    DESCRIPTION_FIRST_LINE,
+                    last_line
+                ])?;
+                match text {
+                    Some(text) => {
+                        let (body, original) = schema::stretch_row_text(text);
+                        add_words.execute(params![next_row, body, original])?;
+                        add_owed.execute(params![item.content, ordinal])?;
+                        report.written += 1;
+                    }
+                    None => {
+                        add_words.execute(params![next_row, "", None::<String>])?;
+                        report.marked += 1;
+                    }
+                }
+                next_row += 1;
+            }
+        }
+        if next_row != self.next_row {
+            db::write_position(
+                &tx,
+                &Position {
+                    generation: self.generation,
+                    rows: self.rows,
+                    next_row,
+                },
+            )?;
+        }
+        self.fault("before-commit")?;
+        let committed = tx
+            .commit()
+            .map_err(Error::from)
+            .and_then(|()| self.fault("commit-reports-error"));
+        if let Err(e) = committed {
+            self.resync();
+            return Err(e);
+        }
+        self.next_row = next_row;
+        self.fault("after-commit")?;
+        Ok(report)
+    }
+
+    /// Deletes up to `max` description stretches and marks (any content's): their words, their debts, and their vector
+    /// rows, which become dead. Call again until it returns 0. The documents' own stretches are not touched.
+    pub fn drop_descriptions(&mut self, max: usize) -> Result<usize> {
+        self.guard()?;
+        self.lock.check()?;
+        let max = i64::try_from(max.clamp(1, MAX_PURGE)).unwrap_or(1000);
+        let tx = db::begin(&self.conn)?;
+        let rows: Vec<(i64, i64, i64, Option<i64>)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, content, ordinal, vec_row FROM stretches WHERE first_line = ?1 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![DESCRIPTION_FIRST_LINE, max], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, content, ordinal, vec_row) in &rows {
+            if let Some(row) = vec_row {
+                tx.execute("INSERT OR IGNORE INTO dead_rows(row) VALUES(?1)", [row])?;
+            }
+            tx.execute("DELETE FROM fts WHERE rowid = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM owed WHERE content = ?1 AND ordinal = ?2",
+                params![content, ordinal],
+            )?;
+            tx.execute("DELETE FROM stretches WHERE id = ?1", [id])?;
+        }
+        self.fault("before-commit")?;
+        let committed = tx
+            .commit()
+            .map_err(Error::from)
+            .and_then(|()| self.fault("commit-reports-error"));
+        if let Err(e) = committed {
+            self.resync();
+            return Err(e);
+        }
+        self.fault("after-commit")?;
+        Ok(rows.len())
+    }
+
+    /// How the contents stand for the level. Reads every stretch once: for a status line at the end of a pass, not for a
+    /// loop.
+    pub fn description_counts(&self) -> Result<DescriptionCounts> {
+        self.guard()?;
+        let by_last_line = |last: u32| -> Result<u64> {
+            let n: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM stretches WHERE first_line = ?1 AND last_line = ?2",
+                params![DESCRIPTION_FIRST_LINE, last],
+                |r| r.get(0),
+            )?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        };
+        let waiting: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM contents c WHERE {WAITING_FOR_DESCRIPTION}"),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(DescriptionCounts {
+            written: by_last_line(DESCRIPTION_WRITTEN)?,
+            nothing: by_last_line(DESCRIPTION_NOTHING)?,
+            gave_up: by_last_line(DESCRIPTION_GAVE_UP)?,
+            waiting: u64::try_from(waiting).unwrap_or(0),
+        })
+    }
+
     /// Deletes up to `max_contents` (at most `MAX_PURGE`) contents that no file points at, with their stretches and
     /// words. Their vector rows become dead. Call again while it returns a full step.
     pub fn purge_unreferenced(&mut self, max_contents: usize) -> Result<PurgeReport> {
@@ -1518,6 +1761,12 @@ impl Writer {
         &self.conn
     }
 }
+
+/// A content the level has still to look at: some file of kind `doc` or `pdf` points at it, and it has no stretch with the
+/// description line (a description or a mark). `c` is the alias of `contents`.
+const WAITING_FOR_DESCRIPTION: &str = "NOT EXISTS (SELECT 1 FROM orphans r WHERE r.content = c.id)
+         AND EXISTS (SELECT 1 FROM files f WHERE f.content = c.id AND f.kind IN ('doc', 'pdf'))
+         AND NOT EXISTS (SELECT 1 FROM stretches s WHERE s.content = c.id AND s.first_line = 0)";
 
 fn known(conn: &Connection, key: &ContentKey) -> Result<Option<i64>> {
     Ok(conn

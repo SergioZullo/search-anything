@@ -116,4 +116,6 @@ and a memory cap inside the indexing budget.
       on the Mac; per-kind scoring as Swift does
 - [ ] D. A level that describes documents and pages with Qwen3.5-2B and its vision file: off by default, downloaded only
       when switched on (668 MB, the owner approves), shipped only if it beats the plain index on the evals.
+      Text half built 2026-12-13 (DECISIONS 16, setting `describeDocuments`, no control yet): the picture half, and the evals
+      that decide whether it ships, are still to do.
       OCRia-nano was looked at and set aside: no llama.cpp support, and a licence that limits commercial use

@@ -25,8 +25,9 @@ function load(reply = () => Promise.resolve({ image: "jpeg" })) {
       },
     },
   };
-  const { rendered, renders, RENDER_LIMIT, renderOf } = vm.runInNewContext(`${SOURCE}\n({ rendered, renders, RENDER_LIMIT, renderOf });`, sandbox);
-  return { rendered, renders, RENDER_LIMIT, renderOf, calls };
+  const { rendered, renders, RENDER_LIMIT, renderOf, reasonOf, placeOf, placeToOpen } = vm.runInNewContext(
+    `${SOURCE}\n({ rendered, renders, RENDER_LIMIT, renderOf, reasonOf, placeOf, placeToOpen });`, sandbox);
+  return { rendered, renders, RENDER_LIMIT, renderOf, reasonOf, placeOf, placeToOpen, calls };
 }
 
 test("a render that fails is asked for again on the next request", async () => {
@@ -89,4 +90,12 @@ test("any other failed render leaves the file's picture to be asked for again", 
   await assert.rejects(env.rendered("/p/a.pdf", "pdf", 3, 300));
   await new Promise((done) => setImmediate(done));
   assert.equal(JSON.stringify(env.renderOf(hit)), JSON.stringify(["pdf", 3]));
+});
+
+test("a hit on a model's description says so, and shows no place", () => {
+  const env = load();
+  const hit = { kind: "doc", segment: "description", loc: 1, keyword_rank: 3, vector_rank: 2, z: 2.5 };
+  assert.equal(env.placeOf(hit), null, "the description has no page or line to show");
+  assert.deepEqual(JSON.parse(JSON.stringify(env.placeToOpen({ ...hit, kind: "pdf" }))), {}, "a PDF opens at its first page");
+  assert.equal(env.reasonOf({ ...hit, keyword_rank: null }), "Matches its description");
 });

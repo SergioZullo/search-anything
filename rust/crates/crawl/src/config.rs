@@ -43,6 +43,10 @@ pub struct Config {
     /// The language model that writes the purpose level's summaries (a GGUF file the app downloaded and checked). `None`
     /// until it is there: the level then waits. Nothing is read from this folder or file by the crawl.
     pub purpose_model: Option<PathBuf>,
+    /// Write a short description of each document with the same model (the "describe documents" level, off by default).
+    /// It is a level of the documents' index, not of a folder: it applies to every document the Rust engine reads. It
+    /// needs the file `purpose_model` names; without it the level waits.
+    pub describe_documents: bool,
 }
 
 fn home_from_env() -> Option<PathBuf> {
@@ -79,6 +83,7 @@ impl Default for Config {
             excluded_patterns: Vec::new(),
             home: home_from_env(),
             purpose_model: None,
+            describe_documents: false,
         }
     }
 }

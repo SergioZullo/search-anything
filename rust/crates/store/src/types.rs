@@ -252,3 +252,85 @@ pub struct VectorsReport {
     /// Contents that owed nothing any more when the commit came (purged, or paid before): not written.
     pub contents_gone: usize,
 }
+
+// ----- descriptions -------------------------------------------------------------------------------------------------
+//
+// The "describe documents" level (DECISIONS 16) stores what a language model wrote about a document as one more stretch
+// of its content, so that keyword search and meaning search find it as they find any stretch, and it is paid its vector by
+// the same meaning stage. No table or column is added (no schema step): a stretch is a description when its `first_line`
+// is [`DESCRIPTION_FIRST_LINE`], which no real stretch has (a document's pieces and a PDF's pages count from 1, code
+// from line 1), and its `last_line` says what became of the content.
+
+/// The `first_line` of a description stretch.
+pub const DESCRIPTION_FIRST_LINE: u32 = 0;
+/// `last_line` of a description stretch that holds the model's sentences.
+pub const DESCRIPTION_WRITTEN: u32 = 0;
+/// `last_line` of a stretch with no text that says "this content has nothing worth describing" (too short, no prose, or
+/// the model wrote nothing). It is never found: it has no words and no vector.
+pub const DESCRIPTION_NOTHING: u32 = 1;
+/// `last_line` of a stretch with no text that says "the model failed on this content": it is not tried again until the
+/// content changes (a changed file is a new content).
+pub const DESCRIPTION_GAVE_UP: u32 = 2;
+/// The `meta` key that says which model and prompt wrote the descriptions in this index, and so that some may exist.
+pub const DESCRIPTION_META: &str = "descriptions";
+/// The most characters of a description (and so of a stretch that holds one).
+pub const MAX_DESCRIPTION_CHARS: usize = 600;
+/// The most descriptions one `add_descriptions` takes.
+pub const MAX_DESCRIPTIONS_PER_COMMIT: usize = 256;
+
+/// Whether a stretch with this first line is a description (or the mark that there is none).
+pub fn is_description_line(first_line: u32) -> bool {
+    first_line == DESCRIPTION_FIRST_LINE
+}
+
+/// What became of a content that was looked at for the level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DescriptionOutcome {
+    /// The model's sentences (at most [`MAX_DESCRIPTION_CHARS`] characters, with words in them).
+    Text(String),
+    /// Nothing to describe: not stored as words, so never found, and not looked at again.
+    Nothing,
+    /// The model failed on it: not looked at again until the content changes.
+    GaveUp,
+}
+
+/// One content's outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewDescription {
+    pub content: i64,
+    pub outcome: DescriptionOutcome,
+}
+
+/// A content waiting to be looked at: what it is, and the start of its text as the index holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToDescribe {
+    pub content: i64,
+    pub title: Option<String>,
+    pub variant: String,
+    /// The first stretches' text in order, at most `max_chars` characters of each, and at most [`HEAD_STRETCHES`] of them.
+    pub head: Vec<String>,
+}
+
+/// The most stretches `Writer::to_describe` reads of one content.
+pub const HEAD_STRETCHES: usize = 6;
+
+/// What `Writer::add_descriptions` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescribeReport {
+    /// Descriptions with text, now owing their vector.
+    pub written: usize,
+    /// Marks stored (nothing to describe, or given up).
+    pub marked: usize,
+    /// Contents that are gone, nobody's, or already have a description or a mark: not written.
+    pub skipped: usize,
+}
+
+/// How the contents stand for the level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescriptionCounts {
+    pub written: u64,
+    pub nothing: u64,
+    pub gave_up: u64,
+    /// Contents some file points at, of the kinds the level describes, that have none of the above yet.
+    pub waiting: u64,
+}

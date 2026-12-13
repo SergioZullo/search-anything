@@ -69,7 +69,7 @@ pub struct Hit {
     pub paths: Vec<String>,
     /// The kind of file.
     pub kind: String,
-    /// "lines", "cells", "chunk" or "name".
+    /// "lines", "cells", "chunk", "page", "description" (what a model wrote of a document) or "name".
     pub segment: &'static str,
     /// The stretch the hit points at (none for a name).
     pub segment_id: Option<i64>,
@@ -828,8 +828,16 @@ impl Searcher {
                 Some(id) => snapshot.stretch(id)?,
                 None => None,
             };
+            // A description a model wrote of a document (DECISIONS 16): the stretch with the description line. It points at
+            // the document's first chunk or page, as a name does at the file, and says what it is, so that it is shown as a
+            // guess by a model and never as the file's own words.
+            let is_description = info.kind != "code"
+                && stretch
+                    .as_ref()
+                    .is_some_and(|s| store::is_description_line(s.first_line));
             let segment = match (&stretch, info.kind.as_str()) {
                 (None, _) => "name",
+                (Some(_), _) if is_description => "description",
                 (Some(_), "code") if info.path.ends_with(".ipynb") => "cells",
                 (Some(_), "code") => "lines",
                 // A PDF's stretch is a page. Swift's `page_image` (a picture of the page was embedded) is not made: see
@@ -869,7 +877,9 @@ impl Searcher {
                 // Code: the first line. A PDF: the page (stored as the stretch's first line, since pages can be skipped).
                 // A document: the number of the chunk, counting from 1, as the original keeps it.
                 loc: stretch.as_ref().map(|s| {
-                    if is_code_stretch || info.kind == "pdf" {
+                    if is_description {
+                        1.0
+                    } else if is_code_stretch || info.kind == "pdf" {
                         f64::from(s.first_line)
                     } else {
                         f64::from(s.ordinal) + 1.0

@@ -172,6 +172,13 @@ guess by a model: it is used for finding and is labelled as such wherever it is 
 
 The model (1.3 GB) is downloaded by the app, once, only when a person switches descriptions on for a folder: from a pinned address, with limits on connecting, speed and time, resumed after a restart, stopped when the app quits, and given its name only after its size and SHA-256 are checked. A model that fails on several methods in a row stops the level for that run without counting against any file.
 
+A third level, **Describe documents**, is off by default and needs neither of the two above. After the words and the meaning of the
+documents' index are done, the same model writes one or two sentences on what each document is about, from the start of its text,
+in the document's own language (text only; the picture file is not used). The sentence is stored as one more stretch of the document
+(`first_line = 0`), so it is found by its words at once and by its meaning once the meaning stage has embedded it, and a hit on it
+says "Matches its description". It reuses the purpose level's model file, governor shares and stop flag, never runs with the encoder
+loaded, goes away with its file, and all of it is deleted when the setting is switched off. See DECISIONS 16.
+
 ### Preview
 
 The shell checks and reads the file itself (at most 512 KB). A small process of its own colors it, because the coloring library can loop for ever on

@@ -411,12 +411,13 @@ fn code_folders_of(options: &Options, settings: &Ordered<Settings>) -> Vec<Strin
     settings.lock().unwrap().code_folders.clone()
 }
 
-/// Whether any code folder has descriptions on, as the settings are now.
+/// Whether the descriptions' model is wanted, as the settings are now: a code folder has descriptions on, or the documents
+/// are described (`describeDocuments`). One file serves both, so the download ends only when neither wants it.
 fn purpose_wanted(settings: &Ordered<Settings>, options: &Options) -> bool {
     // The folders first: asked inside the same statement as the guard, `code_folders_of` waits for the lock the guard holds.
     let code_folders = code_folders_of(options, settings);
     let settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    purpose_on(&settings, &code_folders)
+    purpose_on(&settings, &code_folders) || settings.describe_documents
 }
 
 /// Some code folder has descriptions on (with the structure level on, which they need): searches then ask for the re-rank.
@@ -1116,7 +1117,7 @@ fn main() {
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_documents_engine, set_pdf_engine, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
-            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, retry_purpose_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
+            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, set_describe_documents, retry_purpose_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
             set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
         ])
@@ -1967,6 +1968,7 @@ fn settings_info(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Value {
         "skipTypes": settings.skip_types,
         "indexHours": {"on": settings.index_hours_on, "start": settings.index_hours.start, "end": settings.index_hours.end},
         "storage": storage(&shell),
+        "describeDocuments": settings.describe_documents,
         "code": {
             "folders": shell.code_folders(),
             "skipped": settings.code_skipped,
@@ -2301,6 +2303,34 @@ async fn set_purpose(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Strin
             discard_unwanted_purpose_download(&shell);
         }
         tell_searchers(&app);
+        run_index(&app);
+    }
+    Ok(())
+}
+
+/// Settings → Folders: "Describe documents". The Rust engine writes one or two sentences on what each document it reads is
+/// about, with the model the code folders' descriptions use, and a search by gist finds the document by them. Off by default.
+/// Switching it on fetches the model first if it isn't here (1.3 GB, once, from the pinned address, as `set_purpose` does);
+/// the engine is given the new choice at once and writes the descriptions at low priority once the words and the meaning are
+/// done. Switching it off takes the descriptions out of the index (the engine does that when it starts with the level off)
+/// and, when no code folder wants the model either, ends the download and deletes what it had. A control for it would go in
+/// Settings → Folders, under the list of file types to leave out.
+#[tauri::command]
+async fn set_describe_documents(app: AppHandle, shell: State<'_, Arc<Shell>>, on: bool) -> Result<(), String> {
+    let changed = shell.update_settings_if_changed(|settings| {
+        if settings.describe_documents == on {
+            return Ok((false, false));
+        }
+        settings.describe_documents = on;
+        Ok((true, true))
+    })?;
+    if changed {
+        if on {
+            fetch_purpose_model_if_wanted(&app, false);
+        } else {
+            discard_unwanted_purpose_download(&shell);
+        }
+        // The engine reads its config at its start: it is started again with the new choice, as for a code folder's levels.
         run_index(&app);
     }
     Ok(())
@@ -3356,6 +3386,20 @@ mod tests {
         assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 
+    /// The documents' descriptions use the code folders' model: they want it with no code folder at all, and nothing wants it
+    /// when neither is on.
+    #[test]
+    fn describing_documents_wants_the_model_without_any_code_folder() {
+        let options = crate::options::Options::parse(["--index", "i", "--models", "m"].map(String::from), crate::places::Os::Mac,
+                                                     &crate::places::Env::default()).unwrap();
+        let wanted = |settings: crate::settings::Settings| {
+            let settings = super::Ordered::new(crate::locks::SETTINGS, "settings", settings);
+            super::purpose_wanted(&settings, &options)
+        };
+        assert!(!wanted(crate::settings::Settings::default()), "off by default: a first launch downloads nothing");
+        assert!(wanted(crate::settings::Settings { describe_documents: true, ..Default::default() }));
+    }
+
     #[test]
     fn a_new_download_does_not_reset_the_stop_of_one_that_was_let_go() {
         let mut run = super::PurposeRun::default();
@@ -3453,7 +3497,7 @@ mod tests {
     #[test]
     fn every_command_that_can_end_the_want_for_descriptions_discards_the_download() {
         let source = include_str!("main.rs");
-        for command in ["fn set_purpose(", "fn set_structure(", "fn remove_code_folder(", "fn turn_off_code(", "fn set_code_folders("] {
+        for command in ["fn set_purpose(", "fn set_structure(", "fn remove_code_folder(", "fn turn_off_code(", "fn set_code_folders(", "fn set_describe_documents("] {
             let start = source.find(command).unwrap();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
             assert!(body.contains("discard_unwanted_purpose_download("), "{command} does not");

@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 pub mod args;
+pub mod describe;
 pub mod docchunk;
 pub mod docworker;
 pub mod emit;

@@ -584,6 +584,12 @@ function previewPicture(hit) {
     else addPlace(box, span(hit));
     return box;
   }
+  if (hit.segment === "description") {
+    // A sentence a model wrote about the document (the "describe documents" level): shown as such, never as its text.
+    box.append(passage(hit));
+    addPlace(box, "Description");
+    return box;
+  }
   if (hit.segment === "chunk") {
     box.append(textView(hit, false));
     if (rich) box.classList.add("text");
@@ -685,6 +691,12 @@ function renderBig() {
 /// passage or the lines of code.
 function bigView(hit) {
   const view = element("div", "view");
+  if (hit.segment === "description") {
+    view.classList.add("text");
+    view.append(passage(hit));
+    addPlace(view, "Description written by a model");
+    return view;
+  }
   if (hit.kind === "code" || hit.segment === "chunk") {
     view.classList.add("text");
     view.append(textView(hit, true));

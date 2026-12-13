@@ -215,6 +215,7 @@ pub fn rust_config(settings: &Settings, main: &[String], code: &[String]) -> cra
         main: main.iter().map(PathBuf::from).collect(),
         main_excluded: settings.skipped.iter().map(PathBuf::from).collect(),
         excluded_patterns: patterns,
+        describe_documents: settings.describe_documents,
         ..crawl::Config::default()
     };
     for folder in code {
@@ -672,6 +673,15 @@ mod tests {
         assert_eq!(config.code[0].enhance, crawl::Enhance { structure: true, purpose: false });
         assert_eq!(config.code[1].enhance, crawl::Enhance::default(), "off unless asked for");
         assert_eq!(config.code.len(), 2, "a switch for a folder that is no longer chosen adds nothing");
+    }
+
+    #[test]
+    fn documents_are_described_only_when_the_setting_is_on() {
+        assert!(!rust_config(&Settings::default(), &["/docs".to_string()], &[]).describe_documents, "off by default");
+        let on = Settings { describe_documents: true, ..Settings::default() };
+        assert!(rust_config(&on, &["/docs".to_string()], &[]).describe_documents);
+        assert!(!serde_json::from_str::<Settings>("{}").unwrap().describe_documents, "a settings file from before has it off");
+        assert!(serde_json::from_str::<Settings>(r#"{"describeDocuments":true}"#).unwrap().describe_documents);
     }
 
     #[test]

@@ -41,9 +41,12 @@ pub use reader::{Reader, Snapshot};
 pub use scan::{Hit, Nearest, RowMask, ScoreStats, VectorMap};
 pub use schema::{BM25_WEIGHTS, SCHEMA_VERSION, TOKENIZER, kind_rank};
 pub use types::{
-    Batch, CommitReport, ContentKey, Counts, FileInfo, FileOutcome, FileSeen, KeywordHit,
-    NewContent, NewStretch, NewVectors, Outcome, Owed, OwedStretch, Seen, State, Stretch, Target,
-    VectorsReport,
+    Batch, CommitReport, ContentKey, Counts, DESCRIPTION_FIRST_LINE, DESCRIPTION_GAVE_UP,
+    DESCRIPTION_META, DESCRIPTION_NOTHING, DESCRIPTION_WRITTEN, DescribeReport, DescriptionCounts,
+    DescriptionOutcome, FileInfo, FileOutcome, FileSeen, HEAD_STRETCHES, KeywordHit,
+    MAX_DESCRIPTION_CHARS, MAX_DESCRIPTIONS_PER_COMMIT, NewContent, NewDescription, NewStretch,
+    NewVectors, Outcome, Owed, OwedStretch, Seen, State, Stretch, Target, ToDescribe,
+    VectorsReport, is_description_line,
 };
 pub use vecfile::{DIM, HEADER_BYTES, ROW_BYTES};
 pub use writer::{

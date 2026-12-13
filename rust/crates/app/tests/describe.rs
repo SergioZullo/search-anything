@@ -1,0 +1,693 @@
+//! The describe-documents level end to end, with a fake model that writes a description and the fake encoder: what the
+//! service does with a documents folder that has it on, in what order, what it leaves alone, and how a search finds a
+//! document by what the description says.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: a failure is the report
+
+mod common;
+
+use app::describe::{self, DescribeSource, Describer, Written};
+use app::emit::{Recorder, Sink};
+use app::identity::Side;
+use app::indexer::Shared;
+use app::purpose::Unavailable;
+use app::search::{Query, Searcher};
+use app::service::{Options, Service};
+use common::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Enough prose (over 200 characters, with words) for a description, different for every topic.
+fn prose(topic: &str) -> String {
+    format!("The {topic} was written down at dusk and the people who read it came back to it in the morning. ").repeat(6)
+}
+
+/// What the fake model was asked and what it did.
+#[derive(Default)]
+struct GenLog {
+    users: Mutex<Vec<String>>,
+    systems: Mutex<Vec<String>>,
+    head_tokens: Mutex<Vec<usize>>,
+    opened: AtomicUsize,
+    live: Arc<AtomicUsize>,
+    calls: AtomicUsize,
+    probes: AtomicUsize,
+    /// Times the model was opened while an encoder was alive.
+    overlapped: AtomicUsize,
+    encoders: Mutex<Option<Arc<Log>>>,
+}
+
+struct FakeDescribeSource {
+    log: Arc<GenLog>,
+    unavailable: Option<Unavailable>,
+    /// A user text containing this makes the model fail.
+    fail_on: Option<String>,
+    /// A model that cannot answer anything, not even the known-good request.
+    probe_fails: bool,
+    /// After this many calls the person stops the program (the description being written is cut short).
+    stop_after: Option<(usize, Arc<Shared>)>,
+    /// `(part of the title, what it is said to be about)`; a title that matches none is "About <title>."
+    answers: Vec<(String, String)>,
+    /// A model that writes nothing.
+    silent: bool,
+}
+
+struct FakeDescriber {
+    log: Arc<GenLog>,
+    fail_on: Option<String>,
+    probe_fails: bool,
+    stop_after: Option<(usize, Arc<Shared>)>,
+    answers: Vec<(String, String)>,
+    silent: bool,
+}
+
+impl FakeDescribeSource {
+    fn new() -> (FakeDescribeSource, Arc<GenLog>) {
+        let log = Arc::new(GenLog::default());
+        (
+            FakeDescribeSource {
+                log: log.clone(),
+                unavailable: None,
+                fail_on: None,
+                probe_fails: false,
+                stop_after: None,
+                answers: Vec::new(),
+                silent: false,
+            },
+            log,
+        )
+    }
+}
+
+impl DescribeSource for FakeDescribeSource {
+    fn unavailable(&mut self) -> Option<Unavailable> {
+        self.unavailable.clone()
+    }
+    fn open(&mut self) -> app::error::Result<Box<dyn Describer>> {
+        self.log.opened.fetch_add(1, Ordering::SeqCst);
+        self.log.live.fetch_add(1, Ordering::SeqCst);
+        let encoders = self.log.encoders.lock().unwrap().clone();
+        if encoders.is_some_and(|e| e.live.load(Ordering::SeqCst) > 0) {
+            self.log.overlapped.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Box::new(FakeDescriber {
+            log: self.log.clone(),
+            fail_on: self.fail_on.clone(),
+            probe_fails: self.probe_fails,
+            stop_after: self.stop_after.clone(),
+            answers: self.answers.clone(),
+            silent: self.silent,
+        }))
+    }
+}
+
+impl Drop for FakeDescriber {
+    fn drop(&mut self) {
+        self.log.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Describer for FakeDescriber {
+    fn head(&self, text: &str, max_tokens: usize) -> app::error::Result<String> {
+        self.log.head_tokens.lock().unwrap().push(max_tokens);
+        // Four characters a token.
+        Ok(text.chars().take(max_tokens * 4).collect())
+    }
+
+    fn probe(&mut self) -> app::error::Result<()> {
+        self.log.probes.fetch_add(1, Ordering::SeqCst);
+        if self.probe_fails {
+            return Err(app::error::Error::Encoder("the model is broken".into()));
+        }
+        Ok(())
+    }
+
+    fn describe(
+        &mut self,
+        system: &str,
+        user: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> app::error::Result<Option<Written>> {
+        let calls = self.log.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((n, shared)) = &self.stop_after
+            && calls > *n
+        {
+            shared.stop.stop();
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        self.log.systems.lock().unwrap().push(system.to_owned());
+        self.log.users.lock().unwrap().push(user.to_owned());
+        if self
+            .fail_on
+            .as_ref()
+            .is_some_and(|f| user.contains(f.as_str()))
+            || self.probe_fails
+        {
+            return Err(app::error::Error::Encoder("the model failed".into()));
+        }
+        if self.silent {
+            return Ok(Some(Written {
+                text: "  ".into(),
+                complete: true,
+            }));
+        }
+        let title = user
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("Title: "))
+            .unwrap_or("?");
+        let text = self
+            .answers
+            .iter()
+            .find(|(part, _)| title.contains(part.as_str()))
+            .map_or_else(|| format!("About {title}."), |(_, said)| said.clone());
+        Ok(Some(Written {
+            text,
+            complete: true,
+        }))
+    }
+}
+
+/// A documents folder and an index folder.
+struct Env {
+    root: tempfile::TempDir,
+    index: PathBuf,
+}
+
+impl Env {
+    fn new() -> Env {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("index");
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        Env { root, index }
+    }
+    fn docs(&self) -> PathBuf {
+        self.root.path().join("docs")
+    }
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.docs().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+    fn main_index(&self) -> PathBuf {
+        Side::Main.dir(&self.index)
+    }
+    fn options(&self, describe: bool) -> Options {
+        let mut config = crawl::Config::default();
+        config.main.push(self.docs());
+        config.describe_documents = describe;
+        Options {
+            index: self.index.clone(),
+            config,
+            limits: governor::Limits {
+                memory_mb: 400,
+                share: governor::GraphicsShare::Full,
+                ..governor::Limits::default()
+            },
+            backfill: true,
+            prune: true,
+            restarted: false,
+            linger: Duration::ZERO,
+            new_limit: 50,
+            wait_with_model: Duration::from_secs(30),
+            home: String::new(),
+        }
+    }
+    /// What the index holds: `(title, ordinal, first line, last line, has a vector, text)` of every stretch.
+    fn stretches(&self) -> Vec<(String, i64, i64, i64, bool, String)> {
+        let view = app::index_view::IndexView::open(&self.main_index()).unwrap();
+        let mut all: Vec<_> = view
+            .stretch_dump()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.title, s.ordinal, s.first, s.last, s.row.is_some(), s.text))
+            .collect();
+        all.sort();
+        all
+    }
+    /// The descriptions: what the stretches with the description line say, by title.
+    fn descriptions(&self) -> Vec<(String, String, bool)> {
+        self.stretches()
+            .into_iter()
+            .filter(|s| s.2 == 0 && s.3 == 0)
+            .map(|s| (s.0, s.5, s.4))
+            .collect()
+    }
+}
+
+type Open = (
+    Service<FakeSource, FakeHost>,
+    Arc<Recorder>,
+    Arc<Shared>,
+    // Kept open: a service whose input is gone stops.
+    std::sync::mpsc::SyncSender<app::service::Command>,
+    Arc<Log>,
+);
+
+fn open(env: &Env, describe: bool, source: Option<FakeDescribeSource>) -> Open {
+    let sink = Arc::new(Recorder::default());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let shared = Arc::new(Shared::default());
+    let sink_dyn: Arc<dyn Sink> = sink.clone();
+    let encoders = FakeSource::new();
+    let log = encoders.log.clone();
+    let mut service = Service::open(
+        env.options(describe),
+        encoders,
+        FakeHost::new(),
+        sink_dyn,
+        rx,
+        shared.clone(),
+    )
+    .unwrap();
+    if let Some(source) = source {
+        *source.log.encoders.lock().unwrap() = Some(log.clone());
+        service.set_describe_source(Box::new(source));
+    }
+    (service, sink, shared, tx, log)
+}
+
+#[test]
+fn off_by_default_nothing_is_described_and_the_model_is_not_loaded() {
+    let env = Env::new();
+    env.write("harbour.txt", &prose("harbour log"));
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, sink, ..) = open(&env, false, Some(source));
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    assert_eq!(lm.opened.load(Ordering::SeqCst), 0);
+    assert!(env.descriptions().is_empty());
+    assert!(
+        env.stretches().iter().all(|s| s.2 != 0),
+        "no stretch has the description line"
+    );
+    assert!(sink.named("describe").is_empty());
+    // The document's words and vector are there as ever.
+    assert_eq!(env.stretches().len(), 1);
+    assert!(env.stretches()[0].4);
+}
+
+#[test]
+fn a_search_reply_is_the_same_with_the_level_off_as_before_it_existed() {
+    let env = Env::new();
+    for n in 0..6 {
+        env.write(&format!("doc{n}.txt"), &prose(&format!("topic{n}")));
+    }
+    let (mut service, ..) = open(&env, false, None);
+    service.serve().unwrap();
+    drop(service);
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher.search(&Query::new("topic3", false)).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    let hit = &found.hits[0];
+    assert_eq!(hit.segment, "chunk");
+    assert_eq!(hit.loc, Some(1.0));
+    assert_eq!(hit.info.get("chunks").map(String::as_str), Some("1"));
+}
+
+#[test]
+fn a_document_gets_a_description_after_its_words_and_meaning_and_is_found_by_it() {
+    let env = Env::new();
+    let sailing = env.write("Sailing log.txt", &prose("sailing log"));
+    for n in 0..8 {
+        env.write(&format!("filler{n}.txt"), &prose(&format!("filler{n}")));
+    }
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.answers = vec![(
+        "Sailing log".into(),
+        "A record of yachts and lighthouses along the coast.".into(),
+    )];
+    let (mut service, sink, _shared, _tx, encoders) = open(&env, true, Some(source));
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    // One description for each of the nine documents, each with its vector (the meaning stage paid it).
+    let descriptions = env.descriptions();
+    assert_eq!(descriptions.len(), 9, "{descriptions:?}");
+    assert!(
+        descriptions.iter().all(|d| d.2),
+        "every description has its vector"
+    );
+    assert!(
+        descriptions
+            .iter()
+            .any(|d| d.0 == "Sailing log" && d.1.contains("lighthouses")),
+        "{descriptions:?}"
+    );
+    // The model and the encoder were never alive together, in either order.
+    assert_eq!(lm.overlapped.load(Ordering::SeqCst), 0);
+    assert_eq!(encoders.overlapped.load(Ordering::SeqCst), 0);
+    assert_eq!(lm.live.load(Ordering::SeqCst), 0, "the model is let go");
+    // The model was given the system words, the title and the start of the text, cut by tokens.
+    let users = lm.users.lock().unwrap().clone();
+    assert_eq!(lm.systems.lock().unwrap()[0], describe::SYSTEM);
+    let sailing_user = users.iter().find(|u| u.contains("Sailing log")).unwrap();
+    assert!(
+        sailing_user
+            .starts_with("Title: Sailing log\n\nText:\nThe sailing log was written down at dusk"),
+        "{sailing_user}"
+    );
+    assert!(
+        lm.head_tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|n| *n == describe::HEAD_TOKENS),
+        "the cut is the one constant"
+    );
+    // The level said how it went, and the loop's last word came after it.
+    let names: Vec<String> = sink
+        .all()
+        .iter()
+        .filter_map(|e| e["event"].as_str().map(str::to_owned))
+        .collect();
+    let described = names.iter().position(|n| n == "describe").unwrap();
+    assert!(described < names.iter().rposition(|n| n == "idle").unwrap());
+    drop(service);
+    // A word only the description has finds the document, by its words and as a description, at the first chunk.
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher.search(&Query::new("lighthouses", false)).unwrap();
+    assert_eq!(found.hits.len(), 1, "{found:?}");
+    let hit = &found.hits[0];
+    assert_eq!(hit.path, sailing.to_string_lossy());
+    assert_eq!(hit.segment, "description");
+    assert_eq!(hit.loc, Some(1.0));
+    assert!(hit.excerpt.as_deref().unwrap().contains("lighthouses"));
+    assert_eq!(
+        hit.info.get("chunks").map(String::as_str),
+        Some("1"),
+        "the description is not a part of the file"
+    );
+}
+
+#[test]
+fn a_document_is_found_by_the_meaning_of_its_description() {
+    let env = Env::new();
+    let sailing = env.write("Sailing log.txt", &prose("sailing log"));
+    for n in 0..40 {
+        env.write(&format!("filler{n}.txt"), &prose(&format!("filler{n}")));
+    }
+    let (mut source, _lm) = FakeDescribeSource::new();
+    source.answers = vec![("Sailing log".into(), "A record of yachts at sea.".into())];
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    // A query vector made of the description as the encoder was given it is that stretch exactly.
+    let prompt =
+        engine::query::prompts::document(Some("Sailing log"), "A record of yachts at sea.");
+    let mut vector = Box::new([0f32; 768]);
+    vector.copy_from_slice(&vector_of(&prompt));
+    let mut q = Query::new("what is the yacht record", false);
+    q.vector = Some(vector);
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher.search(&q).unwrap();
+    let top = &found.hits[0];
+    assert_eq!(top.path, sailing.to_string_lossy());
+    assert_eq!(top.segment, "description");
+    assert!(top.z.unwrap() > 2.0, "{top:?}");
+}
+
+#[test]
+fn a_short_document_or_one_without_prose_is_marked_and_the_model_never_sees_it() {
+    let env = Env::new();
+    env.write("note.txt", "Buy milk and bread on the way home tonight.");
+    env.write("numbers.txt", &"1 2 3 4 5 6 7 8 9 0 ".repeat(60));
+    env.write("long.txt", &prose("long one"));
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1, "only the long one");
+    let marks: Vec<_> = env
+        .stretches()
+        .into_iter()
+        .filter(|s| s.2 == 0 && s.3 == 1)
+        .collect();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    assert!(
+        marks.iter().all(|m| m.5.is_empty() && !m.4),
+        "a mark has no words and no vector"
+    );
+    drop(service);
+    // Not looked at again at the next start.
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.opened.load(Ordering::SeqCst), 0);
+    // The two short ones are found as before: by their words, and as chunks.
+    drop(service);
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher.search(&Query::new("milk", false)).unwrap();
+    assert_eq!(found.hits[0].segment, "chunk");
+}
+
+#[test]
+fn a_changed_document_is_described_again_and_the_old_description_goes() {
+    let env = Env::new();
+    let path = env.write("plan.txt", &prose("first plan"));
+    let (mut source, _) = FakeDescribeSource::new();
+    source.answers = vec![("plan".into(), "A plan about canals.".into())];
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    assert_eq!(env.descriptions().len(), 1);
+    std::fs::write(&path, prose("second plan, much changed")).unwrap();
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.answers = vec![("plan".into(), "A plan about bridges.".into())];
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(
+        lm.calls.load(Ordering::SeqCst),
+        1,
+        "the new content is owed a description"
+    );
+    let descriptions = env.descriptions();
+    assert_eq!(
+        descriptions.len(),
+        1,
+        "the old one went with its content: {descriptions:?}"
+    );
+    assert!(descriptions[0].1.contains("bridges"));
+}
+
+#[test]
+fn a_deleted_document_takes_its_description_with_it() {
+    let env = Env::new();
+    let path = env.write("plan.txt", &prose("plan"));
+    env.write("other.txt", &prose("other"));
+    let (source, _) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    assert_eq!(env.descriptions().len(), 2);
+    std::fs::remove_file(path).unwrap();
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 0);
+    let descriptions = env.descriptions();
+    assert_eq!(descriptions.len(), 1, "{descriptions:?}");
+    assert_eq!(descriptions[0].0, "other");
+}
+
+#[test]
+fn a_stop_keeps_what_was_made_and_the_next_start_goes_on_from_there() {
+    let env = Env::new();
+    for n in 0..5 {
+        env.write(&format!("doc{n}.txt"), &prose(&format!("topic{n}")));
+    }
+    let (mut source, lm) = FakeDescribeSource::new();
+    let (mut service, _sink, shared, _tx, _) = open(&env, true, None);
+    source.stop_after = Some((2, shared));
+    service.set_describe_source(Box::new(source));
+    assert_eq!(service.serve().unwrap(), app::exit::DONE);
+    drop(service);
+    let made = env.descriptions().len();
+    assert_eq!(
+        made, 2,
+        "the two finished before the stop are kept, the third is cut short"
+    );
+    assert_eq!(lm.live.load(Ordering::SeqCst), 0);
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(
+        lm.calls.load(Ordering::SeqCst),
+        3,
+        "the other three, none twice"
+    );
+    assert_eq!(env.descriptions().len(), 5);
+}
+
+#[test]
+fn a_document_the_model_fails_on_is_given_up_and_the_rest_go_on() {
+    let env = Env::new();
+    env.write("good1.txt", &prose("good one"));
+    env.write("bad.txt", &prose("the BADMARK text"));
+    env.write("good2.txt", &prose("good two"));
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.fail_on = Some("BADMARK".into());
+    let (mut service, sink, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(env.descriptions().len(), 2);
+    let gave_up: Vec<_> = env
+        .stretches()
+        .into_iter()
+        .filter(|s| s.2 == 0 && s.3 == 2)
+        .collect();
+    assert_eq!(gave_up.len(), 1, "{gave_up:?}");
+    assert_eq!(gave_up[0].0, "bad");
+    assert!(
+        lm.probes.load(Ordering::SeqCst) >= 1,
+        "a known-good request told the model from the document"
+    );
+    assert!(!sink.named("error").is_empty(), "said once");
+    drop(service);
+    // Not tried again.
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_broken_model_ends_the_pass_and_blames_no_document() {
+    let env = Env::new();
+    for n in 0..6 {
+        env.write(&format!("doc{n}.txt"), &prose(&format!("topic{n}")));
+    }
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.probe_fails = true;
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(
+        lm.calls.load(Ordering::SeqCst),
+        3,
+        "three failures in a row, then the known-good request"
+    );
+    assert!(env.descriptions().is_empty());
+    assert!(
+        env.stretches().iter().all(|s| s.2 != 0),
+        "no mark of any kind: nothing was blamed on a document"
+    );
+    drop(service);
+    // A fresh process with a working model describes them all.
+    let (source, _) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(env.descriptions().len(), 6);
+}
+
+#[test]
+fn a_model_that_writes_nothing_leaves_the_document_marked_and_not_blamed() {
+    let env = Env::new();
+    env.write("doc.txt", &prose("topic"));
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.silent = true;
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert!(env.descriptions().is_empty());
+    assert_eq!(
+        env.stretches()
+            .iter()
+            .filter(|s| s.2 == 0 && s.3 == 1)
+            .count(),
+        1
+    );
+    assert_eq!(lm.probes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_model_that_is_not_there_waits_and_says_why_once() {
+    let env = Env::new();
+    env.write("doc.txt", &prose("topic"));
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.unavailable = Some(Unavailable {
+        why: "the model that writes descriptions isn't downloaded yet".into(),
+        waiting: true,
+    });
+    let (mut service, sink, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.opened.load(Ordering::SeqCst), 0);
+    assert!(env.descriptions().is_empty());
+    let said = sink.named("describe_unavailable");
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0]["waiting"], true);
+}
+
+#[test]
+fn switching_the_level_off_takes_the_descriptions_away_and_leaves_the_documents() {
+    let env = Env::new();
+    for n in 0..3 {
+        env.write(&format!("doc{n}.txt"), &prose(&format!("topic{n}")));
+    }
+    env.write("short.txt", "Too short to describe.");
+    let (source, _) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    assert_eq!(env.descriptions().len(), 3);
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, sink, ..) = open(&env, false, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.opened.load(Ordering::SeqCst), 0);
+    assert!(
+        env.stretches().iter().all(|s| s.2 != 0),
+        "descriptions and marks are gone"
+    );
+    assert_eq!(
+        env.stretches().len(),
+        4,
+        "the documents' own stretches stay"
+    );
+    assert_eq!(sink.named("describe_off")[0]["dropped"], 4);
+    drop(service);
+    let mut searcher = Searcher::open(&env.main_index()).unwrap();
+    let found = searcher.search(&Query::new("About", false)).unwrap();
+    assert!(found.hits.is_empty(), "no description is found any more");
+}
+
+#[test]
+fn descriptions_written_under_another_prompt_are_made_again() {
+    let env = Env::new();
+    env.write("doc.txt", &prose("topic"));
+    let (source, _) = FakeDescribeSource::new();
+    let (mut service, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    drop(service);
+    // An older run's note.
+    let (writer, _) =
+        store::Writer::open(&env.main_index(), app::identity::store_config("")).unwrap();
+    writer
+        .set_meta(store::DESCRIPTION_META, "another-model/0")
+        .unwrap();
+    drop(writer);
+    let (mut source, lm) = FakeDescribeSource::new();
+    source.answers = vec![("doc".into(), "A fresh description.".into())];
+    let (mut service, sink, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(lm.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.named("describe_off")[0]["again"], true);
+    let descriptions = env.descriptions();
+    assert_eq!(descriptions.len(), 1);
+    assert!(descriptions[0].1.contains("fresh"));
+}
+
+#[test]
+fn the_pass_is_bounded_and_the_rest_waits_for_the_next_pass_of_the_same_run() {
+    let env = Env::new();
+    let n = describe::DOCS_PER_PASS + 5;
+    for i in 0..n {
+        env.write(&format!("doc{i:03}.txt"), &prose(&format!("topic{i}")));
+    }
+    let (source, lm) = FakeDescribeSource::new();
+    let (mut service, sink, ..) = open(&env, true, Some(source));
+    service.serve().unwrap();
+    assert_eq!(env.descriptions().len(), n);
+    assert_eq!(
+        lm.opened.load(Ordering::SeqCst),
+        2,
+        "the model is loaded for each pass: two"
+    );
+    assert_eq!(lm.overlapped.load(Ordering::SeqCst), 0);
+    assert!(sink.named("describe").len() >= 2);
+}

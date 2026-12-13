@@ -67,6 +67,12 @@ pub struct Settings {
     /// "rust" (the Rust engine reads their words, with the Mac's OCR for scans). In the settings file as `pdfEngine`. No
     /// control for it yet; it would sit beside `documentsEngine` and call `set_pdf_engine`.
     pub pdf_engine: PdfEngine,
+    /// Write a short description of each document the Rust engine reads, with the small language model of the code folders'
+    /// descriptions (the same 1.3 GB file: fetched once, only when this or a code folder's descriptions are switched on).
+    /// Off by default. In the settings file as `describeDocuments`. No control for it yet; it would sit in Settings → Folders,
+    /// under the list of file types to leave out, with the same cost line as the code folders' ("1.3 GB, once"), and call
+    /// `set_describe_documents`.
+    pub describe_documents: bool,
     /// What indexing may use (memory, speed, threads, when the person is active, low power, battery), as the governor
     /// names them. The hours stay in `index_hours` above; the engine is given them from there.
     pub limits: governor::Limits,

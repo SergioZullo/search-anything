@@ -146,7 +146,9 @@ impl IndexView {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT count(*), coalesce(max(last_line), 0) FROM stretches WHERE content = ?1",
+                // A description (the stretch with the description line) is not a chunk or a page of the file: "Part 2 of 3"
+                // and "463 pages" count the file's own.
+                "SELECT count(*), coalesce(max(last_line), 0) FROM stretches WHERE content = ?1 AND first_line <> 0",
             )
             .map_err(sql)?;
         let (n, last): (i64, i64) = stmt
