@@ -19,6 +19,47 @@ function foldersToLookAt(rows, isSearched, looked) {
   return rows.filter((row) => isSearched(row) && !looked(row));
 }
 
+// MARK: Code folders at first setup (setup.js: "Add Code Folders…", and the "Search your code too?" step)
+
+/// What a picker's folders do to a list (`list`: {rows, open, selection}): a subfolder of a folder listed opens there,
+/// checked; any other folder is listed, checked (one already listed is just checked). `paths` are setup.js's spellings
+/// of a path: {canon, same, inside, parentOf, key}.
+function addPickedFolders(list, picked, paths) {
+  for (const raw of picked) {
+    const path = paths.canon(raw);
+    const listed = list.rows.find((row) => paths.inside(path, row) && paths.same(paths.parentOf(path), row));
+    if (listed) list.open.add(paths.key(listed));
+    else if (!list.rows.some((row) => paths.same(row, path))) list.rows.push(path);
+    list.selection.setSubfolder(path, true);
+  }
+}
+
+/// The folders the "Search your code too?" step still has to offer: those found in the ordinary folders, less the ones
+/// already added as code folders (the same folder, or inside one). Empty: the step is skipped.
+function remainingCodeOffers(offered, codeFolders, paths) {
+  return offered.filter((folder) => !codeFolders.some((code) => paths.same(folder, code) || paths.inside(folder, code)));
+}
+
+/// What leaving the folders step (or Save) applies, in order: the ordinary folders first, then the code folders. Code
+/// folders only when there are some: `set_code_folders` with none would turn code search off.
+function folderCommands({ folders, skipped, codeFolders, codeSkipped }) {
+  const commands = [{ command: "apply_setup_folders", args: { folders, skipped } }];
+  if (codeFolders.length) commands.push({ command: "set_code_folders", args: { folders: codeFolders, skipped: codeSkipped } });
+  return commands;
+}
+
+/// Runs the commands one after the other and stops at the first that fails (the caller shows its error and may try
+/// again: every command sets a whole list, so running them again is harmless).
+async function runCommands(invoke, commands) {
+  for (const { command, args } of commands) await invoke(command, args);
+}
+
+/// The code folders the "Search your code too?" step saves: the ones added on the folders step, and the ones checked in
+/// the step (it saves a whole list, so it must keep the first ones).
+function codeStepFolders(addedFolders, checked, paths) {
+  return [...addedFolders, ...checked].filter((folder, index, all) => all.findIndex((other) => paths.same(other, folder)) === index);
+}
+
 /// How a chosen folder stands: `probe` is the shell's own look (`folders_access`: readable, refused, missing, unreadable),
 /// `summary` what an engine said of it (`missing`, `unreadable`). The shell's look is later than the engines', so when
 /// there is one it decides; else an engine's word does.
@@ -80,6 +121,6 @@ function reasonLines(leftOut, skippedReasons) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { HINT_NO_FOLDER, REFUSED_TEXT, LEFT_OUT_REASONS, foldersStep, foldersToLookAt, accessOf, folderReason,
+  module.exports = { addPickedFolders, remainingCodeOffers, folderCommands, runCommands, codeStepFolders, HINT_NO_FOLDER, REFUSED_TEXT, LEFT_OUT_REASONS, foldersStep, foldersToLookAt, accessOf, folderReason,
     leftOutTotals, leftOutLabel, reasonLines };
 }

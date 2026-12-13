@@ -25,8 +25,6 @@ let firstTime = true;
 // it would (Choose Folders… later opens on the folders page, and starts at once).
 let estimatesStarted = false;
 let codeEstimatesStarted = false;
-const asked = new Set();         // key(folder) of folders the helper was asked about (only ever checked ones)
-const access = new Map();        // key(folder) → the shell's look at a folder the helper couldn't read (folders_access)
 let info = { offered: [], chosen: [], skipped: [], hotkey: "", model: { state: "checking" }, state: {}, auto: false };
 const codeMode = new URLSearchParams(location.search).has("code");
 
@@ -54,7 +52,8 @@ function reaches(path, folder) {
 
 // MARK: The selection (the engine's FolderSelection): chosen folders, minus the folders skipped inside them
 
-const selection = {
+function makeSelection() {
+  return {
   chosen: [],
   skipped: [],
   isSearched(path) {
@@ -94,51 +93,66 @@ const selection = {
     const folders = this.folders();
     return unique(this.skipped).filter((skip) => folders.some((folder) => inside(skip, folder)));
   },
-};
+  };
+}
 
 // MARK: Folders
 
-const rows = [];                 // the folders listed, as the helper spells them
-const estimates = new Map();     // key(folder) → the helper's estimate of it
-const open = new Set();          // key(folder) of folders showing their subfolders
-const showAll = new Set();       // … showing all of them
-let calibrated = false;          // the times are this computer's (timed with the model, or measured by indexing)
-let estimating = 0;
+/// A list of folders on the folders step: the ordinary ones, or (first setup, "Add Code Folders…") the code ones, which
+/// the helper looks at as code (`estimate` with `code`). `code` lists show time, index size and repositories.
+function newList(code, listId) {
+  return {
+    code,
+    listId,
+    rows: [],                    // the folders listed, as the helper spells them
+    estimates: new Map(),        // key(folder) → the helper's estimate of it
+    open: new Set(),             // key(folder) of folders showing their subfolders
+    showAll: new Set(),          // … showing all of them
+    asked: new Set(),            // key(folder) of folders the helper was asked about (only ever checked ones)
+    access: new Map(),           // key(folder) → the shell's look at a folder the helper couldn't read (folders_access)
+    selection: makeSelection(),
+    calibrated: false,           // the times are this computer's (timed with the model, or measured by indexing)
+    estimating: 0,
+  };
+}
+const main = newList(codeMode, "folder-list");
+let codeList = null;             // first setup only: the code folders added on the folders step
+const lists = () => (codeList ? [main, codeList] : [main]);
 
-function addRow(path) {
-  if (rows.some((row) => same(row, path))) return;
-  rows.push(canon(path));
+function addRow(list, path) {
+  if (list.rows.some((row) => same(row, path))) return;
+  list.rows.push(canon(path));
 }
 
 /// The helper's look at these folders (one answer per folder, with its subfolders), or again for all of them once
 /// this computer has been timed.
-async function estimate(paths) {
+async function estimate(list, paths) {
   if (!paths.length) return;
-  for (const path of paths) asked.add(key(path));
-  estimating += 1;
-  renderFolders();
+  for (const path of paths) list.asked.add(key(path));
+  list.estimating += 1;
+  renderFolders(list);
   try {
-    const answers = await invoke("estimate", { folders: paths.map(native), code: codeMode });
+    const answers = await invoke("estimate", { folders: paths.map(native), code: list.code });
     for (const answer of answers) {
-      estimates.set(key(answer.folder), answer);
-      if (answer.readable !== false) calibrated = answer.calibrated !== false;
+      list.estimates.set(key(answer.folder), answer);
+      if (answer.readable !== false) list.calibrated = answer.calibrated !== false;
     }
-    await lookAtRefused(answers.filter((answer) => answer.readable === false).map((answer) => answer.folder));
+    await lookAtRefused(list, answers.filter((answer) => answer.readable === false).map((answer) => answer.folder));
     for (const path of paths) {
-      if (!estimates.has(key(path))) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
+      if (!list.estimates.has(key(path))) list.estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
     }
   } catch {
-    for (const path of paths) estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
+    for (const path of paths) list.estimates.set(key(path), { folder: path, failed: true, files: {}, seconds: 0 });
   }
-  estimating -= 1;
-  renderFolders();
+  list.estimating -= 1;
+  renderFolders(list);
 }
 
 /// Why the helper couldn't read these folders (checked ones): the system refusing, or the folder gone.
-async function lookAtRefused(folders) {
+async function lookAtRefused(list, folders) {
   if (!folders.length) return;
   try {
-    for (const report of await invoke("folders_access", { folders: folders.map(native) })) access.set(key(report.folder), report);
+    for (const report of await invoke("folders_access", { folders: folders.map(native) })) list.access.set(key(report.folder), report);
   } catch {
     // They show as "Can't read it".
   }
@@ -146,14 +160,15 @@ async function lookAtRefused(folders) {
 
 /// Looks at the folders that are checked and not looked at yet (a click on a checkbox, or the page opening on folders
 /// already chosen). A folder that isn't checked is not opened.
-function lookAtChosen() {
-  const wanted = foldersToLookAt(rows, (row) => selection.isSearched(row), (row) => asked.has(key(row)));
-  if (wanted.length) estimate(wanted);
+function lookAtChosen(list) {
+  const wanted = foldersToLookAt(list.rows, (row) => list.selection.isSearched(row), (row) => list.asked.has(key(row)));
+  if (wanted.length) estimate(list, wanted);
 }
 
 /// What a folder adds as checked now: all of it but its unchecked subfolders, or just its checked ones.
-function partOf(row) {
-  const answer = estimates.get(key(row));
+function partOf(list, row) {
+  const { selection, rows } = list;
+  const answer = list.estimates.get(key(row));
   const part = { seconds: 0, later: 0, bytes: 0, files: {}, kinds: {} };
   if (!answer) return null;
   const add = (estimate, sign) => {
@@ -178,10 +193,10 @@ function partOf(row) {
 }
 
 /// The whole selection: files and seconds by kind, and the first pass and the rest of long files.
-function selectionPart() {
+function selectionPart(list) {
   const total = { seconds: 0, later: 0, bytes: 0, files: {}, kinds: {} };
-  for (const row of rows) {
-    const part = partOf(row);
+  for (const row of list.rows) {
+    const part = partOf(list, row);
     if (!part) continue;
     total.seconds += Math.max(0, part.seconds);
     total.bytes += Math.max(0, part.bytes);
@@ -192,22 +207,23 @@ function selectionPart() {
   return total;
 }
 
-function renderFolders() {
-  const list = $("folder-list");
-  const scroll = list.closest("main").scrollTop;
-  list.replaceChildren(...rows.map(folderBox));
-  if (codeMode && !rows.length) list.append(element("p", "note", "Add the folders that hold your code."));
-  else if (!rows.length) list.append(element("p", "note", "No folders yet. Add the ones to search."));
-  list.closest("main").scrollTop = scroll;
+function renderFolders(list) {
+  const element_ = $(list.listId);
+  const scroll = element_.closest("main").scrollTop;
+  element_.replaceChildren(...list.rows.map((row) => folderBox(list, row)));
+  if (list === main && list.code && !list.rows.length) element_.append(element("p", "note", "Add the folders that hold your code."));
+  else if (!list.rows.length && list === main) element_.append(element("p", "note", "No folders yet. Add the ones to search."));
+  element_.closest("main").scrollTop = scroll;
   renderFooter();
-  if (estimatesStarted) lookAtChosen();
+  if (estimatesStarted) lookAtChosen(list);
 }
 
-function folderBox(row) {
-  const answer = estimates.get(key(row));
+function folderBox(list, row) {
+  const { selection } = list;
+  const answer = list.estimates.get(key(row));
   const mark = selection.mark(row);
   const subfolders = answer?.subfolders || [];
-  const isOpen = open.has(key(row)) && subfolders.length > 0;
+  const isOpen = list.open.has(key(row)) && subfolders.length > 0;
   const box = element("div", "folder-box" + (mark === "off" ? " off" : ""));
   const header = element("div", "folder");
   const disclosure = element("button", "disclosure" + (isOpen ? " open" : ""));
@@ -216,27 +232,27 @@ function folderBox(row) {
   disclosure.title = isOpen ? "Hide its subfolders" : "Choose among its subfolders";
   disclosure.onclick = (event) => {
     event.stopPropagation();
-    if (open.has(key(row))) open.delete(key(row)); else open.add(key(row));
-    renderFolders();
+    if (list.open.has(key(row))) list.open.delete(key(row)); else list.open.add(key(row));
+    renderFolders(list);
   };
   const check = checkbox(mark, () => {
     selection.setFolder(row, mark !== "on");
-    renderFolders();
+    renderFolders(list);
   });
   const text = element("div", "text");
   text.append(element("div", "name", nameOf(row)));
   // Unchecked, a folder shows all it holds (what checking it would take); else what's searched of it.
-  const part = mark === "off" ? wholePart(answer) : partOf(row);
+  const part = mark === "off" ? wholePart(answer) : partOf(list, row);
   if (answer?.failed) text.append(element("div", "counts", "Couldn't look inside it; it can still be searched."));
   else if (answer?.readable === false) {
-    const why = access.get(key(row));
+    const why = list.access.get(key(row));
     text.append(element("div", "counts problem", why?.state === "refused" ? REFUSED_TEXT : "Can't read it"));
   }
-  else if (part && Object.values(part.files).some((count) => count > 0)) text.append(element("div", "counts", countsText(part.files)));
-  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : codeMode ? "No code here" : "Nothing RayDex searches in it") : native(row)));
+  else if (part && Object.values(part.files).some((count) => count > 0)) text.append(element("div", "counts", countsText(part.files, list.code)));
+  else text.append(element("div", "path", answer ? (Object.keys(answer.files || {}).length ? "Nothing to search in the subfolders checked" : list.code ? "No code here" : "Nothing RayDex searches in it") : native(row)));
   header.append(disclosure, check, text);
-  if (answer && !answer.failed && answer.readable !== false && calibrated) header.append(timeOf(part, mark === "off"));
-  else if (answer?.readable === false && access.get(key(row))?.pane) {
+  if (answer && !answer.failed && answer.readable !== false && list.calibrated) header.append(timeOf(part, mark === "off", false, list.code));
+  else if (answer?.readable === false && list.access.get(key(row))?.pane) {
     const allow = element("button", "allow", "Open Privacy Settings");
     allow.onclick = (event) => {
       event.stopPropagation();
@@ -244,23 +260,23 @@ function folderBox(row) {
     };
     header.append(allow);
   }
-  else if (!answer && asked.has(key(row))) header.append(element("div", "time", "…"));
+  else if (!answer && list.asked.has(key(row))) header.append(element("div", "time", "…"));
   header.onclick = (event) => {
     if (event.target.closest("button, input")) return;
     selection.setFolder(row, mark !== "on");
-    renderFolders();
+    renderFolders(list);
   };
   box.append(header);
   if (isOpen) {
-    const list = element("div", "subfolders");
-    const all = showAll.has(key(row));
-    for (const subfolder of all ? subfolders : subfolders.slice(0, SHORT_LIST)) list.append(subfolderRow(subfolder));
+    const sub = element("div", "subfolders");
+    const all = list.showAll.has(key(row));
+    for (const subfolder of all ? subfolders : subfolders.slice(0, SHORT_LIST)) sub.append(subfolderRow(list, subfolder));
     if (!all && subfolders.length > SHORT_LIST) {
       const more = element("button", "more", `Show ${subfolders.length - SHORT_LIST} more`);
-      more.onclick = () => { showAll.add(key(row)); renderFolders(); };
-      list.append(more);
+      more.onclick = () => { list.showAll.add(key(row)); renderFolders(list); };
+      sub.append(more);
     }
-    box.append(list);
+    box.append(sub);
   }
   return box;
 }
@@ -270,17 +286,17 @@ function wholePart(answer) {
                     files: answer.files || {} } : null;
 }
 
-function subfolderRow(subfolder) {
-  const on = selection.isSearched(subfolder.folder);
+function subfolderRow(list, subfolder) {
+  const on = list.selection.isSearched(subfolder.folder);
   const item = element("div", "subfolder" + (on ? "" : " off"));
   const toggle = () => {
-    selection.setSubfolder(subfolder.folder, !on);
-    renderFolders();
+    list.selection.setSubfolder(subfolder.folder, !on);
+    renderFolders(list);
   };
-  const counts = countsText(subfolder.files || {}) + (codeMode && subfolder.bytes ? ` · ${roughBytes(subfolder.bytes)}` : "");
+  const counts = countsText(subfolder.files || {}, list.code) + (list.code && subfolder.bytes ? ` · ${roughBytes(subfolder.bytes)}` : "");
   item.append(checkbox(on ? "on" : "off", toggle), element("span", "name", nameOf(subfolder.folder)),
               element("span", "counts", counts));
-  if (calibrated) item.append(timeOf({ seconds: subfolder.seconds, later: subfolder.later_seconds }, !on, true));
+  if (list.calibrated) item.append(timeOf({ seconds: subfolder.seconds, later: subfolder.later_seconds }, !on, true, list.code));
   item.onclick = (event) => { if (!event.target.closest("input")) toggle(); };
   return item;
 }
@@ -298,11 +314,11 @@ function checkbox(mark, action) {
 }
 
 /// "about 4 min" (and "+ 2 min later" for the rest of long files).
-function timeOf(part, quiet, small) {
+function timeOf(part, quiet, small, code) {
   const time = element("div", "time");
   const seconds = part?.seconds || 0;
   time.textContent = seconds < 1 ? (small ? "" : "—") : `about ${roughDuration(seconds)}`;
-  if (codeMode) {
+  if (code) {
     if (!small && (part?.bytes || 0) > 0) time.append(element("small", "", roughBytes(part.bytes)));
     time.title = "How long reading this code takes, once, and about how much room its index needs. After that, only "
       + "what changes is read again.";
@@ -316,9 +332,9 @@ function timeOf(part, quiet, small) {
 }
 
 /// "1,204 pictures · 37 PDFs · 12 documents · 3 videos"
-function countsText(files) {
+function countsText(files, code) {
   const part = (count, one, many) => (count > 0 ? `${count.toLocaleString()} ${count === 1 ? one : many}` : null);
-  if (codeMode) return part(files.code, "file of code", "files of code") || "No code here";
+  if (code) return part(files.code, "file of code", "files of code") || "No code here";
   return [
     part((files.image || 0) + (files.screenshot || 0), "picture", "pictures"),
     part(files.pdf, "PDF", "PDFs"),
@@ -342,17 +358,16 @@ function roughDuration(seconds) {
   return `${(seconds / 3600).toFixed(1)} h`;
 }
 
-$("add-folder").addEventListener("click", async () => {
-  const picked = (await invoke("pick_folders")).map(canon);
-  for (const path of picked) {
-    // A subfolder of a folder listed opens there, checked; any other folder is listed, checked.
-    const listed = rows.find((row) => inside(path, row) && same(parentOf(path), row));
-    if (listed) open.add(key(listed));
-    else addRow(path);   // (a folder already listed is just checked)
-    selection.setSubfolder(path, true);
-  }
-  renderFolders();   // looks at what was just chosen (lookAtChosen)
-});
+/// The picker's folders go to `list`, checked (folders-core.js addPickedFolders).
+async function addFrom(list) {
+  const picked = await invoke("pick_folders");
+  addPickedFolders({ rows: list.rows, open: list.open, selection: list.selection }, picked,
+                   { canon, same, inside, parentOf, key });
+  renderFolders(list);   // looks at what was just chosen (lookAtChosen)
+}
+
+$("add-folder").addEventListener("click", () => addFrom(main));
+$("add-code-folder").addEventListener("click", () => addFrom(codeList));
 
 // MARK: The code step (a first launch that finds folders with code)
 
@@ -362,7 +377,7 @@ const codeAsked = new Set();     // key(folder) of code folders the helper was a
 
 function renderCode() {
   const list = $("code-list");
-  list.replaceChildren(...info.codeOffered.map((folder) => {
+  list.replaceChildren(...codeOffers().map((folder) => {
     const on = codeChosen.has(folder);
     const box = element("div", "folder-box" + (on ? "" : " off"));
     const row = element("div", "folder");
@@ -394,7 +409,7 @@ function renderCode() {
 
 /// Looks at the code folders that are checked and not looked at yet; one that isn't checked is not opened.
 async function estimateCode() {
-  const wanted = foldersToLookAt(info.codeOffered, (folder) => codeChosen.has(folder), (folder) => codeAsked.has(key(folder)));
+  const wanted = foldersToLookAt(codeOffers(), (folder) => codeChosen.has(folder), (folder) => codeAsked.has(key(folder)));
   if (!wanted.length) return;
   for (const folder of wanted) codeAsked.add(key(folder));
   if (PAGES[page] === "code") renderCode();
@@ -419,7 +434,7 @@ function render() {
   if (PAGES[page] === "code") renderCode();
   if (PAGES[page] === "folders" && !estimatesStarted) {
     estimatesStarted = true;
-    renderFolders();   // lists the folders, and looks at those already chosen (none, on a first launch)
+    for (const list of lists()) renderFolders(list);   // lists the folders, and looks at those already chosen (none, on a first launch)
   }
   if (PAGES[page] === "code" && !codeEstimatesStarted) {
     codeEstimatesStarted = true;
@@ -429,22 +444,25 @@ function render() {
 
 function renderFooter() {
   // The button follows the choice: it waits for a folder, and says "Start indexing" once there is one.
-  const step = foldersStep({ firstTime, searched: selection.folders().length, last: page === PAGES.length - 1 });
+  // Code folders count: someone who only has code to search can go on with just those.
+  const searched = lists().reduce((sum, list) => sum + list.selection.folders().length, 0);
+  const step = foldersStep({ firstTime, searched, last: page === PAGES.length - 1 });
   const onFolders = PAGES[page] === "folders";
   $("next").disabled = onFolders && step.disabled;
   $("next").textContent = !firstTime || onFolders || page === PAGES.length - 1 ? step.label : "Continue";
   let summary = "";
   if (PAGES[page] === "folders") {
-    if (!selection.folders().length) summary = HINT_NO_FOLDER;
-    else if (estimating > 0 || rows.some((row) => selection.isSearched(row) && !estimates.has(key(row)))) summary = "Looking at your folders…";
+    if (!searched) summary = HINT_NO_FOLDER;
+    else if (lists().some((list) => list.estimating > 0
+      || list.rows.some((row) => list.selection.isSearched(row) && !list.estimates.has(key(row))))) summary = "Looking at your folders…";
     // Turning code search on: what reading the code takes, and its index.
     else if (codeMode && !info.chosen.length) {
-      const total = selectionPart();
-      summary = calibrated ? `About ${roughDuration(total.seconds)} to read, an index of about ${roughBytes(total.bytes)}` : "";
+      const total = selectionPart(main);
+      summary = main.calibrated ? `About ${roughDuration(total.seconds)} to read, an index of about ${roughBytes(total.bytes)}` : "";
     }
     // Later (Choose Folders…) the folders searched already aren't read again: no first pass to tell.
     else if (!firstTime) summary = "";
-    else if (calibrated) summary = `First pass: about ${roughDuration(selectionPart().seconds)}`;
+    else if (main.calibrated || codeList?.calibrated) summary = firstPassSummary();
     else summary = "Times show once RayDex has timed this computer";
   }
   if (PAGES[page] === "code") {
@@ -457,14 +475,44 @@ function renderFooter() {
   $("summary").textContent = summary;
 }
 
+/// The first pass of the ordinary folders, and the reading of the code folders when there are some, as the code list
+/// says it (the code is read apart, into its own index).
+function firstPassSummary() {
+  const parts = [];
+  if (main.selection.folders().length) parts.push(`First pass: about ${roughDuration(selectionPart(main).seconds)}`);
+  if (codeList?.selection.folders().length) {
+    const code = selectionPart(codeList);
+    parts.push(`Code: about ${roughDuration(code.seconds)}, an index of about ${roughBytes(code.bytes)}`);
+  }
+  return parts.join(" · ");
+}
+
+/// The "Search your code too?" step has something to ask only for repositories the code folders don't already hold.
+function codeOffers() {
+  const added = codeList ? codeList.selection.folders() : [];
+  return remainingCodeOffers(info.codeOffered || [], added, { canon, same, inside, parentOf, key });
+}
+
+/// Moves to the next or previous step, passing over the code step when it has nothing to offer.
+function go(step) {
+  page += step;
+  while (PAGES[page] === "code" && !codeOffers().length) page += step;
+}
+
 $("next").addEventListener("click", async () => {
   const name = PAGES[page];
   if (name === "folders") {
     $("next").disabled = true;
     try {
       // Indexing starts now (once the model is in), while the rest of setup goes on.
-      await invoke(codeMode ? "set_code_folders" : "apply_setup_folders",
-                   { folders: selection.folders().map(native), skipped: selection.skips().map(native) });
+      // The ordinary folders first, then the code folders (a first setup that added some).
+      const apply = (list) => ({ folders: list.selection.folders().map(native), skipped: list.selection.skips().map(native) });
+      if (codeMode) await invoke("set_code_folders", apply(main));
+      else {
+        const code = codeList ? apply(codeList) : { folders: [], skipped: [] };
+        await runCommands(invoke, folderCommands({ folders: apply(main).folders, skipped: apply(main).skipped,
+                                                   codeFolders: code.folders, codeSkipped: code.skipped }));
+      }
     } catch (error) {
       $("summary").textContent = String(error);
       $("next").disabled = false;
@@ -476,11 +524,14 @@ $("next").addEventListener("click", async () => {
     }
   }
   if (name === "code") {
-    const folders = [...codeChosen];
-    if (folders.length) {
+    const added = codeList ? codeList.selection.folders() : [];
+    const offered = codeOffers();
+    const folders = codeStepFolders(added, [...codeChosen].filter((folder) => offered.includes(folder)), { same });
+    if (folders.length > added.length) {
       $("next").disabled = true;
       try {
-        await invoke("set_code_folders", { folders: folders.map(native), skipped: [] });
+        // It sets the whole list: the code folders added on the folders step stay, with their skips.
+        await invoke("set_code_folders", { folders: folders.map(native), skipped: codeList ? codeList.selection.skips().map(native) : [] });
       } catch (error) {
         $("summary").textContent = String(error);
         $("next").disabled = false;
@@ -498,7 +549,7 @@ $("next").addEventListener("click", async () => {
     }
     return;
   }
-  page += 1;
+  go(1);
   render();
 });
 
@@ -507,7 +558,8 @@ $("back").addEventListener("click", () => {
     invoke("close_window").catch(() => {});
     return;
   }
-  page = Math.max(0, page - 1);
+  go(-1);
+  page = Math.max(0, page);
   render();
 });
 
@@ -563,7 +615,7 @@ function renderProgress() {
     const { done: count, total, files } = progress.rest;
     label = `Reading the rest of ${files.toLocaleString()} long ${files === 1 ? "file" : "files"}`;
     fraction = total ? count / total : 0;
-    const later = selectionPart().later, pace = progress.pace || 1;
+    const later = selectionPart(main).later, pace = progress.pace || 1;
     time = `${Math.floor(fraction * 100)}%` + (later > 0 ? ` · ${leftText(later * (1 - fraction) * pace)}` : "");
     note = "Everything is searchable; long PDFs and documents are being read past their first pages.";
   } else if (state.activity === "idle" || (state.activity === "starting" && state.searchable > 0 && !state.pending)) {
@@ -596,7 +648,7 @@ function downloadRate() {
 function timeLeft() {
   const pass = progress.pass, state = progress.state;
   if (!pass || !state.indexing) return null;
-  const part = selectionPart();
+  const part = selectionPart(main);
   let remaining = 0, doneWork = 0, remainingFiles = 0;
   for (const [kind, files] of Object.entries(part.files)) {
     const perFile = files > 0 ? (part.kinds[kind] || 0) / files : 0;
@@ -611,7 +663,7 @@ function timeLeft() {
   const elapsed = (Date.now() - pass.start) / 1000;
   const sure = doneWork >= 3 || elapsed >= 15;
   if (sure && doneWork > 0) progress.pace = Math.max(0.05, Math.min(500, elapsed / doneWork));
-  if (!sure && !calibrated) return null;
+  if (!sure && !main.calibrated) return null;
   return remaining * (sure ? progress.pace : 1);
 }
 
@@ -666,7 +718,9 @@ function showModel(model) {
 
 // This computer was timed: the folders' times are its own now.
 tauri.event.listen("speed", () => {
-  if (rows.length && estimatesStarted) estimate(rows.filter((row) => asked.has(key(row))));
+  if (estimatesStarted) {
+    for (const list of lists()) if (list.rows.length) estimate(list, list.rows.filter((row) => list.asked.has(key(row))));
+  }
 });
 
 // MARK: The shortcut
@@ -718,6 +772,9 @@ function element(tag, className, text) {
 async function start() {
   info = await invoke(codeMode ? "code_setup_info" : "setup_info");
   firstTime = !info.setUp;
+  // First setup: code folders can be added on the folders step, apart from the ordinary ones.
+  if (firstTime && !codeMode) codeList = newList(true, "code-folder-list");
+  $("code-folders").hidden = $("add-code-folder").hidden = $("code-note").hidden = !codeList;
   if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
   if (codeMode) {
     $("folders").querySelector("h2").textContent = "Which code should be searched?";
@@ -729,13 +786,13 @@ async function start() {
   // Nothing is suggested: the folders listed are the ones added before (a chosen subfolder of a folder listed shows inside
   // it), and a dev run's `--offer` ones. Only what was chosen before is checked: on a first launch nothing is, and nothing
   // is searched (or opened to count) until the person adds a folder. A dev run's `--roots` are the folders chosen.
-  for (const path of info.offered) addRow(path);
-  for (const path of info.chosen) if (!rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(path);
-  selection.chosen = info.chosen.map(canon);
-  selection.skipped = (info.skipped || []).map(canon);
+  for (const path of info.offered) addRow(main, path);
+  for (const path of info.chosen) if (!main.rows.some((row) => same(row, path) || same(row, parentOf(path)))) addRow(main, path);
+  main.selection.chosen = info.chosen.map(canon);
+  main.selection.skipped = (info.skipped || []).map(canon);
   // A folder with some of its subfolders chosen or skipped starts open, so it shows which.
-  for (const row of rows) {
-    if ([...selection.chosen, ...selection.skipped].some((path) => same(parentOf(path), row))) open.add(key(row));
+  for (const row of main.rows) {
+    if ([...main.selection.chosen, ...main.selection.skipped].some((path) => same(parentOf(path), row))) main.open.add(key(row));
   }
   if (!codeMode) {
     showModel(info.model);

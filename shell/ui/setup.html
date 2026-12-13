@@ -22,8 +22,8 @@
         <li><span class="tile"><svg viewBox="0 0 24 24"><path d="M3 12 H4.5 M7 8.5 V15.5 M10 5.5 V18.5 M13 9 V15 M16 6.5 V17.5 M19 10 V14 M21.5 12 H21"/></svg></span><div><b>Moments inside audio and video</b>
           <span>“where they talk about sleep”, “the part with the drums”</span></div></li>
       </ul>
-      <p class="privacy">Everything is indexed and searched on this computer. RayDex downloads its AI model (865 MB)
-        once; after that it works offline, and nothing you index ever leaves your computer. Next, you add the folders to search,
+      <p class="privacy">Everything is indexed and searched on this computer. RayDex downloads its search model (865 MB)
+        once; you can turn it off in Settings → Models. Nothing you index ever leaves your computer. Next, you add the folders to search,
         and RayDex says how long each would take; nothing is indexed until you choose.</p>
     </section>
 
@@ -33,7 +33,15 @@
         protected folder only when you add it. The first pass reads everything once; after that RayDex keeps up
         with changes as they happen. Open a folder to leave out some of its subfolders.</p>
       <div class="folders" id="folder-list"></div>
-      <button class="link" id="add-folder">Add Folders…</button>
+      <div class="add-row">
+        <button class="link" id="add-folder">Add Folders…</button>
+        <button class="link" id="add-code-folder" hidden>Add Code Folders…</button>
+      </div>
+      <p class="note tight" id="code-note" hidden>Code folders are searched by what the code does: type “code:” in the search panel.</p>
+      <div id="code-folders" hidden>
+        <h3>Code folders</h3>
+        <div class="folders" id="code-folder-list"></div>
+      </div>
       <p class="note">RayDex only reads files: it never changes, moves or uploads them.</p>
     </section>
 
