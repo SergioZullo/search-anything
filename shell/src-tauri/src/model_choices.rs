@@ -56,8 +56,8 @@ pub fn wants(choices: &ModelChoices, on_disk: OnDisk, dependents_want_purpose: b
 /// What a switch changed: each model whose want changed, and what it became.
 pub type Changes = Vec<(Id, bool)>;
 
-/// Switches `id` on or off in the settings. On also switches on what it needs; off also switches off what needs it. Nothing
-/// else in the settings changes: what uses the descriptions' model stays as the person set it. Gives what changed, `id`
+/// Switches `id` on or off in the settings. On also switches on what it needs; off is derived for what needs it (see below).
+/// Nothing else in the settings changes: what uses the descriptions' model stays as the person set it. Gives what changed, `id`
 /// first.
 pub fn turn(settings: &mut Settings, id: Id, on: bool, on_disk: OnDisk) -> Changes {
     let before = wants(&settings.models, on_disk, dependents_want_purpose(settings));
@@ -67,11 +67,9 @@ pub fn turn(settings: &mut Settings, id: Id, on: bool, on_disk: OnDisk) -> Chang
             // What it needs is on too: explicitly, so that it stays on if this one is switched off again.
             settings.models.set(needed, Some(true));
         }
-    } else {
-        for other in TABLE.iter().filter(|other| other.requires == Some(id)) {
-            settings.models.set(other.id, Some(false));
-        }
     }
+    // Off writes nothing for what needs it: `wants` derives it as off while the text half is, so switching the text half on
+    // again brings back what was chosen for the pictures half and the descriptions' model before.
     let after = wants(&settings.models, on_disk, dependents_want_purpose(settings));
     changes(before, after)
 }
@@ -129,6 +127,29 @@ pub fn left_out(wants: Wants, owners: Owners) -> Vec<Left> {
 
 // MARK: What the page is shown
 
+/// What `start_search_download` does, as the halves that are chosen and missing say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Nothing to fetch (everything chosen is here, or nothing is chosen, or the folder is DigUp's and only read): a download
+    /// that is running is stopped.
+    Nothing,
+    /// The one running is fetching just these: left alone, so that an unrelated change of choice doesn't cost it a restart.
+    Keep,
+    /// Fetch these, in order, starting afresh (the one running, if any, is stopped and resumes from its part).
+    Start,
+}
+
+/// `missing`: the chosen halves that are not here. `running`: what the download that is running now was started for.
+pub fn plan_search_download(missing: &[Id], borrowed: bool, running: Option<&[Id]>) -> Plan {
+    if missing.is_empty() || borrowed {
+        Plan::Nothing
+    } else if running == Some(missing) {
+        Plan::Keep
+    } else {
+        Plan::Start
+    }
+}
+
 /// Where the search halves' download is (one thread fetches the chosen halves in order).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchProgress {
@@ -140,6 +161,8 @@ pub struct SearchProgress {
     pub problem: Option<String>,
     /// The thread is behind another download (the descriptions' model's).
     pub waiting_for_turn: bool,
+    /// The halves the running download was started to fetch (what `plan_search_download` compares with).
+    pub target: Vec<Id>,
 }
 
 /// How a search half looks on the page.
@@ -247,13 +270,26 @@ mod tests {
     }
 
     #[test]
-    fn switching_the_text_half_off_switches_off_what_needs_it_and_leaves_the_descriptions_switches_alone() {
+    fn switching_the_text_half_off_turns_off_what_needs_it_without_writing_it_and_back_on_restores_it() {
         let mut now = Settings { describe_documents: true, ..Settings::default() };
         now.code_enhance.insert("/code".into(), Enhance { structure: true, purpose: true });
         let changes = turn(&mut now, Id::Text, false, ALL);
         assert_eq!(changes, vec![(Id::Text, false), (Id::Media, false), (Id::Purpose, false)]);
         assert!(now.describe_documents, "the person's switch is theirs: the sentences already written are kept");
         assert_eq!(now.code_enhance["/code"], Enhance { structure: true, purpose: true });
+        assert_eq!((now.models.media, now.models.purpose), (None, None), "nothing is written for what needs it");
+        // Back on: the pictures half and the descriptions' model are what they were.
+        let changes = turn(&mut now, Id::Text, true, NOTHING);
+        assert_eq!(changes, vec![(Id::Text, true), (Id::Media, true), (Id::Purpose, true)]);
+    }
+
+    #[test]
+    fn a_choice_made_before_the_text_half_went_off_comes_back_with_it() {
+        let mut now = settings(r#"{"models": {"media": false, "purpose": true}}"#);
+        turn(&mut now, Id::Text, false, NOTHING);
+        assert_eq!((now.models.media, now.models.purpose), (Some(false), Some(true)));
+        let changes = turn(&mut now, Id::Text, true, NOTHING);
+        assert_eq!(changes, vec![(Id::Text, true), (Id::Purpose, true)], "the pictures half stays off as it was chosen");
     }
 
     #[test]
@@ -332,5 +368,15 @@ mod tests {
         let failed = SearchProgress { failed: Some((Id::Media, "disk full".into())), ..SearchProgress::default() };
         assert_eq!(shown_half(Id::Media, false, true, false, &failed).why.as_deref(), Some("disk full"));
         assert_eq!(shown_half(Id::Media, true, true, false, &failed).state, "ready", "a file that is there is not a failure");
+    }
+
+    #[test]
+    fn a_running_download_is_left_alone_when_an_unrelated_choice_changes() {
+        let both = [Id::Text, Id::Media];
+        assert_eq!(plan_search_download(&both, false, Some(&both)), Plan::Keep);
+        assert_eq!(plan_search_download(&both, false, None), Plan::Start, "nothing running");
+        assert_eq!(plan_search_download(&[Id::Text], false, Some(&both)), Plan::Start, "its own want changed");
+        assert_eq!(plan_search_download(&[], false, Some(&both)), Plan::Nothing, "everything it was fetching is no longer wanted");
+        assert_eq!(plan_search_download(&both, true, None), Plan::Nothing, "DigUp's folder is only read");
     }
 }

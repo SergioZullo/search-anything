@@ -26,6 +26,9 @@ pub struct Options {
     /// This app's own models folder: where the descriptions' model (which engines are given by its path) is kept and fetched
     /// even when `models` is DigUp's, which is only read. The same as `models.folder` unless that is borrowed.
     pub own_models: PathBuf,
+    /// DigUp's Models folder, read only, where a descriptions' model that an earlier version wrote there may be (it is used in
+    /// place once its SHA-256 has been checked, and never written to). None with `--models`.
+    pub digup_models: Option<PathBuf>,
     /// The folders to search and keep indexed, instead of the settings' (dev runs; setup is then skipped).
     pub roots: Vec<PathBuf>,
     /// Code search's folders, instead of the settings' (dev runs).
@@ -82,6 +85,7 @@ impl Options {
             index_given: false,
             models: Models { folder: PathBuf::new(), borrowed: false },
             own_models: PathBuf::new(),
+            digup_models: None,
             roots: Vec::new(),
             code_roots: Vec::new(),
             hotkey: None,
@@ -148,6 +152,7 @@ impl Options {
                 let ours = ours.ok_or("can't tell where the model goes: pass --models, or set HOME")?;
                 options.own_models = ours.clone();
                 let digup = places::digup_folder(os, env).map(|data| data.join("Models"));
+                options.digup_models = digup.clone();
                 places::choose_models(None, &ours, digup.as_deref())
             }
         };

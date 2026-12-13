@@ -129,6 +129,22 @@ pub fn purpose() -> &'static Pin {
 /// The two halves of the search model, in the order they are fetched.
 pub const SEARCH_HALVES: [Id; 2] = [Id::Text, Id::Media];
 
+/// The file is in `folder` at the right size and has been checked against its sum (the record of checked files says so; this
+/// reads nothing and waits for nothing). For a file in DigUp's folder, which is used only once it is known to be the model.
+pub fn known_good(folder: &Path, pin: &Pin) -> bool {
+    let file = folder.join(pin.file);
+    let Some((size, modified)) = std::fs::metadata(&file).ok().and_then(|meta| Some((meta.len(), meta.modified().ok()?))) else {
+        return false;
+    };
+    if size != pin.bytes {
+        return false;
+    }
+    match CHECKED.try_lock() {
+        Ok(known) => remembered(&known, &file, size, modified) == Some(true),
+        Err(_) => false,
+    }
+}
+
 /// The file, when it is in `folder` at the right size. Whole and checked by the way it got its name.
 pub fn present(folder: &Path, pin: &Pin) -> Option<PathBuf> {
     let file = folder.join(pin.file);
@@ -275,6 +291,12 @@ fn check_in(known: &std::sync::Mutex<Checked>, file: &Path, sha256: &str, stop: 
     if good { Check::Good(file.to_path_buf()) } else { Check::NotTheModel }
 }
 
+/// For a test of what is done with a file that has been checked: says `file` passed its check, as `verify` would after reading it.
+#[cfg(test)]
+pub fn pretend_checked(file: &Path) {
+    remember_verified(file, &AtomicBool::new(false));
+}
+
 /// Notes that `file`, as it is now (size and modification time), has the sum that was asked for: a download works the sum out
 /// as its own check, so `verified` need not read 1.3 GB again to say the same.
 fn remember_verified(file: &Path, stop: &AtomicBool) {
@@ -300,6 +322,45 @@ pub enum Outcome {
     /// The transfer broke off (a dropped link, a server that answered nothing): what was fetched is kept to resume, and
     /// trying again after a wait may well work.
     Dropped(String),
+    /// A server that said "not now" (HTTP 429, or 503 with a `Retry-After`): like `Dropped`, and the wait is at least what it
+    /// asked, up to `MOST_RETRY_AFTER`.
+    Throttled(String, Duration),
+    /// There is no network (curl 6: name not resolved, 7: can't connect, 28: timed out): tried again with no count limit, as
+    /// long as the app runs, since a laptop that is closed on a train comes back.
+    Offline(String),
+}
+
+/// The longest wait a server's `Retry-After` is honoured for: five minutes. A server that asks for more is waited for no longer
+/// than this (the transfer is tried again then, and the server may say so again).
+pub const MOST_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// What a finished curl means. `code` is its exit code, `http` the status it printed (`%{http_code}`, 0 when none was got),
+/// `retry_after` the server's `Retry-After` in seconds when it gave one as a number, `why` the words for a person.
+///
+/// * Permanent: an address curl won't speak or understand (1, 3), and an HTTP answer that retrying doesn't change (every 4xx
+///   but 408 and 429: 401, 403 and 404 are a file that is gone or not ours to read).
+/// * Throttled: 429, and 503 with a `Retry-After`.
+/// * No network: 6, 7 and 28. (35, a failed TLS handshake, is not here: a network that is up with a certificate that is wrong
+///   is not one that comes back, so it counts against `MOST_DROPS` like the other breaks.)
+/// * Anything else (a reset, a timeout of the speed limit, 408, other 5xx): a break to try again after a wait, `MOST_DROPS` times.
+pub fn classify(code: Option<i32>, http: u16, retry_after: Option<u64>, why: String) -> Outcome {
+    match code {
+        Some(0) => Outcome::Done,
+        Some(1 | 3) => Outcome::Failed(why),
+        Some(22) => match http {
+            429 => Outcome::Throttled(why, throttle_wait(retry_after)),
+            503 if retry_after.is_some() => Outcome::Throttled(why, throttle_wait(retry_after)),
+            408 | 500..=599 => Outcome::Dropped(why),
+            _ => Outcome::Failed(why),
+        },
+        Some(6 | 7 | 28) => Outcome::Offline(why),
+        _ => Outcome::Dropped(why),
+    }
+}
+
+/// What a server asked to wait, at most `MOST_RETRY_AFTER`; with no ask, nothing (the usual wait applies).
+fn throttle_wait(retry_after: Option<u64>) -> Duration {
+    Duration::from_secs(retry_after.unwrap_or(0)).min(MOST_RETRY_AFTER)
 }
 
 /// What a fetch is asked for. `file` is the final name in the folder. `proto` is what curl may speak (`=https`); only a test
@@ -398,27 +459,48 @@ pub fn wait_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
     !stop.load(Ordering::SeqCst)
 }
 
-/// [`download`], and again after each break of the transfer (up to `MOST_DROPS`), resuming what was fetched. `on_drop` is told
-/// why and for how long it waits; `pause` does the waiting and says false when a stop ended it.
+/// [`download`], and again after each break of the transfer, resuming what was fetched. A break counts against `MOST_DROPS`,
+/// except no network (`Outcome::Offline`), which is waited out for as long as the app runs, and a server's `Retry-After`,
+/// which sets a longer wait. `on_drop` is told why, for how long it waits and whether the cause is no network; `pause` does
+/// the waiting and says false when a stop ended it.
 pub fn download_retrying(
-    folder: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: impl Fn(u64), on_drop: impl Fn(&str, Duration),
+    folder: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: impl Fn(u64), on_drop: impl Fn(&str, Duration, bool),
     pause: impl Fn(Duration) -> bool,
 ) -> Outcome {
-    let mut drops = 0;
+    retrying(|| download(folder, fetch, stop, &progress), on_drop, pause)
+}
+
+/// The loop of [`download_retrying`] over any step that gives an outcome (a test gives scripted ones).
+fn retrying(
+    mut step: impl FnMut() -> Outcome, on_drop: impl Fn(&str, Duration, bool), pause: impl Fn(Duration) -> bool,
+) -> Outcome {
+    let (mut drops, mut offline) = (0, 0);
     loop {
-        match download(folder, fetch, stop, &progress) {
+        let (why, wait, is_offline) = match step() {
             Outcome::Dropped(why) => {
                 drops += 1;
                 if drops > MOST_DROPS {
                     return Outcome::Failed(why);
                 }
-                let wait = wait_after(drops);
-                on_drop(&why, wait);
-                if !pause(wait) {
-                    return Outcome::Stopped;
+                (why, wait_after(drops), false)
+            }
+            Outcome::Throttled(why, asked) => {
+                drops += 1;
+                if drops > MOST_DROPS {
+                    return Outcome::Failed(why);
                 }
+                (why, wait_after(drops).max(asked), false)
+            }
+            Outcome::Offline(why) => {
+                // No limit: only the wait grows, to a minute. Its own count, so a break after the network is back starts short.
+                offline += 1;
+                (why, wait_after(offline), true)
             }
             other => return other,
+        };
+        on_drop(&why, wait, is_offline);
+        if !pause(wait) {
+            return Outcome::Stopped;
         }
     }
 }
@@ -443,6 +525,22 @@ impl<'a> Turn<'a> {
                 waiting();
             }
             std::thread::sleep(POLL);
+        }
+    }
+}
+
+impl<'a> Turn<'a> {
+    /// The turn if it comes free within `wait`, else None (for what must not wait for hours behind a download).
+    pub fn take_within(busy: &'a AtomicBool, wait: Duration) -> Option<Turn<'a>> {
+        let began = std::time::Instant::now();
+        loop {
+            if busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return Some(Turn(busy));
+            }
+            if began.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(POLL.min(Duration::from_millis(50)));
         }
     }
 }
@@ -477,14 +575,30 @@ fn curl_arguments(part: &Path, fetch: &Fetch<'_>) -> Vec<std::ffi::OsString> {
     for arg in [
         "--disable", "--fail", "--location", "--silent", "--show-error", "--continue-at", "-",
         "--connect-timeout", CONNECT_SECONDS, "--speed-limit", SLOWEST_BYTES, "--speed-time", SLOWEST_SECONDS,
-        "--max-time", LONGEST_SECONDS, "--proto", fetch.proto, "--proto-redir", fetch.proto, "--max-redirs", MAX_REDIRECTS,
-        "--output",
+        "--max-time", LONGEST_SECONDS, "--write-out", "%{http_code}\n%header{retry-after}", "--proto", fetch.proto, "--proto-redir", fetch.proto, "--max-redirs", MAX_REDIRECTS,
     ] {
         args.push(arg.into());
     }
+    // Longer than the file can be is not the file: a server that sends more is stopped (a little over the pinned size).
+    args.push("--max-filesize".into());
+    args.push((fetch.bytes + MAX_FILESIZE_MARGIN).to_string().into());
+    args.push("--output".into());
     args.push(part.into());
     args.push(fetch.url.into());
     args
+}
+
+/// What curl may be sent over the pinned size before it stops (the size announced for a resumed range is never more than
+/// the file's).
+const MAX_FILESIZE_MARGIN: u64 = 1 << 20;
+
+/// The status and `Retry-After` curl printed (`--write-out`): `"429\n120"`. Anything unreadable is 0 and none (an older curl
+/// prints the unknown `%header` as it is).
+fn written_out(text: &str) -> (u16, Option<u64>) {
+    let mut lines = text.lines();
+    let http = lines.next().and_then(|line| line.trim().parse().ok()).unwrap_or(0);
+    let retry_after = lines.next().and_then(|line| line.trim().parse().ok());
+    (http, retry_after)
 }
 
 /// Where the process id of the curl fetching `part` is kept, so that a curl left behind by a program that was killed can be
@@ -535,7 +649,7 @@ pub fn end_orphan(part: &Path) {
 fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl Fn(u64)) -> Outcome {
     end_orphan(part);
     let mut command = Command::new("curl");
-    command.args(curl_arguments(part, fetch)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    command.args(curl_arguments(part, fetch)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -562,11 +676,14 @@ fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl
                 if status.success() {
                     break Outcome::Done;
                 }
+                let mut written = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(200).read_to_string(&mut written);
+                }
+                let (http, retry_after) = written_out(&written);
                 let first = message.lines().next().unwrap_or("").trim();
                 let why = if first.is_empty() { "the download stopped".to_string() } else { format!("the download stopped: {first}") };
-                // What trying again can't change: an address curl won't speak or understand (1, 3), a server that answers
-                // "no" (22: the pinned revision is gone, or the file). The rest (no network, a timeout, a reset) may pass.
-                break if matches!(status.code(), Some(1 | 3 | 22)) { Outcome::Failed(why) } else { Outcome::Dropped(why) };
+                break classify(status.code(), http, retry_after, why);
             }
             Ok(None) => {}
             Err(error) => {
@@ -1039,7 +1156,7 @@ mod tests {
         let (told, paused) = (std::sync::Mutex::new(0u32), std::sync::Mutex::new(Vec::new()));
         let outcome = download_retrying(
             &folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {},
-            |why, _| {
+            |why, _, _| {
                 assert!(why.contains("stopped"), "{why}");
                 *told.lock().unwrap() += 1;
             },
@@ -1053,11 +1170,111 @@ mod tests {
         assert_eq!(paused.lock().unwrap().len(), MOST_DROPS as usize);
     }
 
+    fn why() -> String {
+        "the download stopped".to_string()
+    }
+
+    #[test]
+    fn an_http_answer_that_retrying_cannot_change_is_permanent() {
+        for http in [400, 401, 403, 404, 410] {
+            assert_eq!(classify(Some(22), http, None, why()), Outcome::Failed(why()), "{http}");
+        }
+        assert_eq!(classify(Some(3), 0, None, why()), Outcome::Failed(why()));
+        assert_eq!(classify(Some(1), 0, None, why()), Outcome::Failed(why()));
+    }
+
+    #[test]
+    fn a_server_that_is_busy_or_broken_is_tried_again_not_given_up_on() {
+        for http in [408, 500, 502, 503, 504] {
+            assert_eq!(classify(Some(22), http, None, why()), Outcome::Dropped(why()), "{http}");
+        }
+        assert_eq!(classify(Some(56), 0, None, why()), Outcome::Dropped(why()), "a reset");
+        assert_eq!(classify(Some(35), 0, None, why()), Outcome::Dropped(why()), "a TLS failure counts against the limit");
+    }
+
+    #[test]
+    fn too_many_requests_waits_as_long_as_the_server_asks_up_to_five_minutes() {
+        assert_eq!(classify(Some(22), 429, Some(120), why()), Outcome::Throttled(why(), Duration::from_secs(120)));
+        assert_eq!(classify(Some(22), 429, Some(86_400), why()), Outcome::Throttled(why(), MOST_RETRY_AFTER));
+        assert_eq!(classify(Some(22), 429, None, why()), Outcome::Throttled(why(), Duration::ZERO));
+        assert_eq!(classify(Some(22), 503, Some(30), why()), Outcome::Throttled(why(), Duration::from_secs(30)));
+        assert_eq!(MOST_RETRY_AFTER, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn no_network_is_its_own_kind() {
+        for code in [6, 7, 28] {
+            assert_eq!(classify(Some(code), 0, None, why()), Outcome::Offline(why()), "{code}");
+        }
+        assert_eq!(classify(Some(0), 200, None, why()), Outcome::Done);
+    }
+
+    #[test]
+    fn what_curl_wrote_out_is_read_and_what_it_could_not_say_is_nothing() {
+        assert_eq!(written_out("429\n120"), (429, Some(120)));
+        assert_eq!(written_out("404\n"), (404, None));
+        assert_eq!(written_out("503\n%header{retry-after}"), (503, None), "an older curl");
+        assert_eq!(written_out("503\nWed, 21 Oct 2026 07:28:00 GMT"), (503, None), "a date is not waited for");
+        assert_eq!(written_out(""), (0, None));
+    }
+
+    #[test]
+    fn the_curl_arguments_carry_the_status_and_a_size_limit_over_the_pinned_size() {
+        let args: Vec<String> = curl_arguments(Path::new("/m/f.part"), &fetch("https://x/f", 1000, ABC))
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|arg| arg == "--max-filesize").unwrap();
+        assert_eq!(args[at + 1], (1000 + MAX_FILESIZE_MARGIN).to_string());
+        assert!(args.iter().any(|arg| arg.contains("%{http_code}")));
+        let output = args.iter().position(|arg| arg == "--output").unwrap();
+        assert_eq!(args[output + 1], "/m/f.part", "the part follows --output");
+    }
+
+    #[test]
+    fn no_network_is_waited_out_with_no_count_limit_and_says_so() {
+        let mut script = (0..(MOST_DROPS * 3)).map(|_| Outcome::Offline("couldn't resolve host".into())).collect::<Vec<_>>();
+        script.push(Outcome::Done);
+        let mut script = script.into_iter();
+        let (told, waits) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+        let outcome = retrying(
+            || script.next().unwrap(),
+            |_, _, offline| told.lock().unwrap().push(offline),
+            |wait| {
+                waits.lock().unwrap().push(wait);
+                true
+            },
+        );
+        assert_eq!(outcome, Outcome::Done, "past the limit that other breaks have");
+        assert!(told.lock().unwrap().iter().all(|offline| *offline));
+        assert_eq!(told.lock().unwrap().len(), (MOST_DROPS * 3) as usize);
+        assert!(waits.lock().unwrap().iter().all(|wait| *wait <= Duration::from_secs(60)), "the wait stays capped");
+    }
+
+    #[test]
+    fn other_breaks_still_stop_at_the_limit_and_a_throttle_waits_what_it_was_asked() {
+        let mut script = std::iter::repeat_with(|| Outcome::Dropped("reset".into()));
+        let outcome = retrying(|| script.next().unwrap(), |_, _, offline| assert!(!offline), |_| true);
+        assert_eq!(outcome, Outcome::Failed("reset".into()));
+        let mut once = vec![Outcome::Done, Outcome::Throttled("slow down".into(), Duration::from_secs(200))];
+        let waits = std::sync::Mutex::new(Vec::new());
+        let outcome = retrying(
+            || once.pop().unwrap(),
+            |_, _, _| {},
+            |wait| {
+                waits.lock().unwrap().push(wait);
+                true
+            },
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(*waits.lock().unwrap(), [Duration::from_secs(200)]);
+    }
+
     #[test]
     fn a_stop_during_the_wait_between_tries_ends_the_download_and_keeps_the_part() {
         let folder = temp("retry-stop");
         std::fs::write(folder.join(format!("{FILE}.part")), b"a").unwrap();
-        let outcome = download_retrying(&folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {}, |_, _| {}, |_| false);
+        let outcome = download_retrying(&folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {}, |_, _, _| {}, |_| false);
         assert_eq!(outcome, Outcome::Stopped);
         assert!(folder.join(format!("{FILE}.part")).exists());
     }

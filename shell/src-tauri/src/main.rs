@@ -239,7 +239,7 @@ impl Shell {
     /// The descriptions' model as the window shows it. A file in the models folder that is whole counts as ready.
     fn purpose_model_state(&self) -> Value {
         let state = self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if state["state"] == "none" && models::present(&self.options.own_models, models::purpose()).is_some() {
+        if state["state"] == "none" && models::present(pin_folder(&self.options, models::Id::Purpose), models::purpose()).is_some() {
             return json!({"state": "ready"});
         }
         state
@@ -248,8 +248,9 @@ impl Shell {
     /// The model file when it is whole and is the pinned one (its SHA-256 is checked once for the file as it is). A file of the
     /// right size that isn't it is said, so that the page shows it, and is not handed to the engine.
     fn verified_purpose_model(&self) -> Option<PathBuf> {
-        // The descriptions' model is kept in the app's own folder, even when the search model is DigUp's (only read).
-        let folder = &self.options.own_models;
+        // The descriptions' model is kept in the app's own folder, even when the search model is DigUp's (only read), or used
+        // in place from DigUp's when that is where an earlier version put it.
+        let folder = pin_folder(&self.options, models::Id::Purpose);
         models::present(folder, models::purpose())?;
         // Not stoppable: this is called off the page's thread, as `verified` was.
         let (found, why) = match models::verify(folder, models::purpose(), &AtomicBool::new(false)) {
@@ -411,13 +412,16 @@ fn update_settings_if_changed_in<R>(
     change: impl FnOnce(&mut Settings) -> Result<(R, bool), String>,
 ) -> Result<R, String> {
     let _saving = save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The change is made to a copy, which is saved first and takes the place of the settings only if that worked: a save that
+    // fails leaves the settings in memory as they were, matching the file.
     let (done, copy) = {
-        let mut settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (done, changed) = change(&mut settings)?;
-        (done, changed.then(|| settings.clone()))
+        let mut copy = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let (done, changed) = change(&mut copy)?;
+        (done, changed.then_some(copy))
     };
     if let Some(copy) = copy {
         copy.save(path).map_err(|error| format!("can't save the settings: {error}"))?;
+        *settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = copy;
     }
     Ok(done)
 }
@@ -443,11 +447,11 @@ fn on_disk(folder: &Path) -> model_choices::OnDisk {
     model_choices::OnDisk { text: has(models::Id::Text), media: has(models::Id::Media), purpose: has(models::Id::Purpose) }
 }
 
-/// What is on disk of each model: the search halves in the models folder (maybe DigUp's), the descriptions' model in the app's
-/// own.
+/// What is on disk of each model: the search halves in the models folder (maybe DigUp's), the descriptions' model where
+/// `pin_folder` says.
 fn on_disk_in(options: &Options) -> model_choices::OnDisk {
     let search = on_disk(&options.models.folder);
-    model_choices::OnDisk { purpose: models::present(&options.own_models, models::purpose()).is_some(), ..search }
+    model_choices::OnDisk { purpose: models::present(pin_folder(options, models::Id::Purpose), models::purpose()).is_some(), ..search }
 }
 
 /// Something that needs the descriptions' model is switched on (the documents', or a code folder's method descriptions).
@@ -1392,6 +1396,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         let handle = handle.clone();
         std::thread::spawn(move || start_search_download(&handle));
     }
+    adopt_digups_purpose_model(&handle);
     if !shell.folders().is_empty() || !shell.code_folders().is_empty() {
         watch_folders(&handle);
     } else {
@@ -1701,8 +1706,9 @@ fn stop_download(run: &Ordered<DownloadRun>, thread: &Ordered<Option<std::thread
     }
 }
 
-/// Ends the download and removes what it had fetched (`.part` and its `.pid`, which can be most of 1.3 GB), and tells the page
-/// there is none. A whole model file is left alone. For when nobody wants the model any more.
+/// Ends the download and tells the page there is none. What it had fetched (`.part`, which can be most of 1.3 GB) and a whole
+/// model file are left: only the delete command throws bytes away, and a part is picked up where it stopped if the model is
+/// switched on again. For when nobody wants the model any more.
 fn discard_download(
     folder: &Path,
     run: &Ordered<DownloadRun>,
@@ -1711,11 +1717,8 @@ fn discard_download(
 ) {
     stop_download(run, thread);
     let part = folder.join(format!("{}.part", models::purpose().file));
-    // A curl a dead program left on the part would write it again after it is removed.
-    // A curl a dead program left on the part would write it again after it is removed.
+    // A curl a dead program left on the part would go on writing it: ended (only its id file goes, not the part).
     models::end_orphan(&part);
-    let _ = std::fs::remove_file(&part);
-    let _ = std::fs::remove_file(format!("{}.pid", part.display()));
     *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "none"});
 }
 
@@ -1734,7 +1737,7 @@ fn fetch_purpose_model_if_wanted(app: &AppHandle, only_if_absent: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let wanted = purpose_wanted(&shell.settings, &shell.options);
-    if wanted && (!only_if_absent || models::present(&shell.options.own_models, models::purpose()).is_none()) {
+    if wanted && (!only_if_absent || models::present(pin_folder(&shell.options, models::Id::Purpose), models::purpose()).is_none()) {
         fetch_purpose_model(app);
     }
 }
@@ -2383,7 +2386,12 @@ async fn set_purpose(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Strin
 /// had been switched on in Settings → Models, and is fetched if it isn't here (1.3 GB, once, from the pinned address).
 fn descriptions_switched_on(app: &AppHandle, shell: &Shell) -> Result<(), String> {
     let there = on_disk_in(&shell.options);
-    let changes = shell.update_settings(|settings| Ok(model_choices::dependents_switched_on(settings, there)))?;
+    let changes = shell.update_settings_if_changed(|settings| {
+        let before = settings.models;
+        let changes = model_choices::dependents_switched_on(settings, there);
+        let changed = settings.models != before;
+        Ok((changes, changed))
+    })?;
     if changes.iter().any(|(id, _)| *id != models::Id::Purpose) {
         // The text half came on with it: the helpers and the downloads follow.
         models_applied(app);
@@ -2467,7 +2475,7 @@ fn resume_purpose_model(app: &AppHandle) {
 /// engine gets it (a new config) when it is whole.
 fn fetch_purpose_model(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let folder = shell.options.own_models.clone();
+    let folder = pin_folder(&shell.options, models::Id::Purpose).to_path_buf();
     {
         let mut state = shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(state["state"].as_str(), Some("downloading" | "checking" | "queued")) {
@@ -2501,7 +2509,12 @@ fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
     let pin = models::purpose();
     // `folder` is the app's own (`Options::own_models`), never DigUp's: that one is only read (an earlier version wrote the
     // model there when the search model was DigUp's).
-    debug_assert_eq!(folder, shell.options.own_models);
+    // When the file is DigUp's (used in place) it is only checked: a download goes to our own folder, never there.
+    if purpose_is_digups(&shell.options) && models::present(folder, pin).is_none() {
+        say(json!({"state": "failed", "why": "the model in DigUp's folder is no longer there"}));
+        return;
+    }
+    let folder: &Path = if purpose_is_digups(&shell.options) { folder } else { &shell.options.own_models };
     // A model that is here and is the right one is only said to be ready (its sum is worked out here, off the page's thread).
     if models::verified_unless_stopped(folder, pin, &run.stop).is_some() {
         if say(json!({"state": "ready"})) {
@@ -2539,15 +2552,17 @@ fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
                 say(json!({"state": "downloading", "bytes": bytes, "total": pin.bytes}));
             }
         },
-        |why, _| {
-            say(json!({"state": "downloading", "bytes": told.load(Ordering::Relaxed), "total": pin.bytes, "problem": why}));
+        |why, _, offline| {
+            let problem = if offline { format!("Waiting for the network: {why}") } else { why.to_string() };
+            say(json!({"state": "downloading", "bytes": told.load(Ordering::Relaxed), "total": pin.bytes, "problem": problem}));
         },
         |wait| models::wait_unless_stopped(wait, &run.stop),
     );
     let state = match outcome {
         models::Outcome::Done => json!({"state": "ready"}),
         models::Outcome::Stopped => json!({"state": "none"}),
-        models::Outcome::Failed(why) | models::Outcome::Dropped(why) => json!({"state": "failed", "why": why}),
+        // `download_retrying` ends only with these three: a break is waited out or becomes a `Failed`.
+        models::Outcome::Failed(why) | models::Outcome::Dropped(why) | models::Outcome::Offline(why) | models::Outcome::Throttled(why, _) => json!({"state": "failed", "why": why}),
     };
     let ready = state["state"] == "ready";
     if say(state) && ready {
@@ -2618,9 +2633,41 @@ fn emit_models(app: &AppHandle) {
     let _ = app.emit("models", models_view(&shell));
 }
 
-/// The folder a model is kept in: the descriptions' model in the app's own, the search halves where the search model is.
+/// The folder a model is kept in: the search halves where the search model is; the descriptions' model in the app's own, or,
+/// when ours has none and DigUp's Models folder has one that has been checked against the pinned SHA-256 (an earlier version
+/// wrote it there), in DigUp's, where it is used in place and only read.
 fn pin_folder(options: &Options, id: models::Id) -> &Path {
-    if id == models::Id::Purpose { &options.own_models } else { &options.models.folder }
+    if id != models::Id::Purpose {
+        return &options.models.folder;
+    }
+    let pin = models::purpose();
+    match &options.digup_models {
+        Some(theirs) if models::present(&options.own_models, pin).is_none() && models::known_good(theirs, pin) => theirs,
+        _ => &options.own_models,
+    }
+}
+
+/// The descriptions' model is DigUp's file, used in place.
+fn purpose_is_digups(options: &Options) -> bool {
+    options.digup_models.as_deref().is_some_and(|theirs| pin_folder(options, models::Id::Purpose) == theirs)
+}
+
+/// Checks, once and off the page's thread, a descriptions' model in DigUp's folder that ours has no copy of; when it is the
+/// pinned one, it is used where it is (`pin_folder`) and the app follows. Nothing is written there.
+fn adopt_digups_purpose_model(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let pin = models::purpose();
+    let Some(theirs) = shell.options.digup_models.clone() else { return };
+    if models::present(&shell.options.own_models, pin).is_some() || models::present(&theirs, pin).is_none() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Read only: one pass over the file (1.3 GB, at low priority of this thread), remembered by size and date.
+        if matches!(models::verify(&theirs, pin, &AtomicBool::new(false)), models::Check::Good(_)) {
+            models_applied(&app);
+        }
+    });
 }
 
 /// A download of `pin` left a part in `folder`.
@@ -2645,15 +2692,27 @@ fn start_search_download(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     // One start at a time: two that overlapped could each begin a run and one would lose its stop flag.
     let starting = shell.search_start.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    stop_download(&shell.search_run, &shell.search_thread);
     let wants = shell.model_wants();
     let folder = shell.options.models.folder.clone();
-    *shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = model_choices::SearchProgress::default();
     // A half switched off keeps what it had fetched, as it keeps a whole file: only the delete command removes either.
     let missing: Vec<models::Id> =
         models::SEARCH_HALVES.into_iter().filter(|id| wants.get(*id) && models::present(&folder, models::pin(*id)).is_none()).collect();
-    // DigUp's folder is only read, and holds both halves: nothing is fetched into it.
-    if missing.is_empty() || shell.options.models.borrowed {
+    let running = shell.search_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|thread| !thread.is_finished());
+    // What it was started for and is not here yet: a half that has arrived since is no longer what it is fetching.
+    let target: Vec<models::Id> = shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).target.iter()
+        .copied().filter(|id| models::present(&folder, models::pin(*id)).is_none()).collect();
+    // DigUp's folder is only read, and holds both halves: nothing is fetched into it. And a download that is fetching just
+    // what is missing is not stopped for a change of something else.
+    let plan = model_choices::plan_search_download(&missing, shell.options.models.borrowed, running.then_some(target.as_slice()));
+    if plan == model_choices::Plan::Keep {
+        drop(starting);
+        emit_models(app);
+        return;
+    }
+    stop_download(&shell.search_run, &shell.search_thread);
+    *shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        model_choices::SearchProgress { target: missing.clone(), ..model_choices::SearchProgress::default() };
+    if plan == model_choices::Plan::Nothing {
         drop(starting);
         model_event(app, json!({"event": if wants.text { "done" } else { "off" }}));
         emit_models(app);
@@ -2729,9 +2788,10 @@ fn download_search_halves(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
                     say(json!({"event": "progress", "all_bytes": before + bytes, "all_total": total}));
                 }
             },
-            |why, _| {
-                progress(&|state| state.problem = Some(why.to_string()));
-                say(json!({"event": "retry", "message": why}));
+            |why, _, offline| {
+                let problem = if offline { format!("Waiting for the network: {why}") } else { why.to_string() };
+                progress(&|state| state.problem = Some(problem.clone()));
+                say(json!({"event": if offline { "offline" } else { "retry" }, "message": problem}));
             },
             |wait| models::wait_unless_stopped(wait, &run.stop),
         );
@@ -2745,7 +2805,7 @@ fn download_search_halves(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
             }
             // Stopped by a change of choice (the one that stopped it says the new state) or by quitting.
             models::Outcome::Stopped => return,
-            models::Outcome::Failed(why) | models::Outcome::Dropped(why) => {
+            models::Outcome::Failed(why) | models::Outcome::Dropped(why) | models::Outcome::Offline(why) | models::Outcome::Throttled(why, _) => {
                 progress(&|state| {
                     state.failed = Some((id, why.clone()));
                     state.current = None;
@@ -2795,7 +2855,15 @@ fn set_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String, on: bool)
     if on && shell.options.models.borrowed && id != models::Id::Purpose && !there.get(id) {
         return Err("This model is DigUp's, which RayDex only reads, so it can't be downloaded here.".to_string());
     }
-    let changes = shell.update_settings(|settings| Ok(model_choices::turn(settings, id, on, there)))?;
+    // Saved first: the choices in memory change only if the file did.
+    let changes = shell.update_settings_if_changed(|settings| {
+        let before = settings.models;
+        let changes = model_choices::turn(settings, id, on, there);
+        let changed = settings.models != before;
+        Ok((changes, changed))
+    })?;
+    // From now on the folder is the person's own: it is not given up for DigUp's if a file of it is deleted.
+    let _ = places::mark_chosen(&shell.options.own_models);
     if !changes.is_empty() {
         models_applied(&app);
     }
@@ -2812,16 +2880,28 @@ async fn delete_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String) 
         return Err("These models are DigUp's, which RayDex only reads, so they can't be deleted here.".to_string());
     }
     let pin = models::pin(id);
+    let folder = pin_folder(&shell.options, id).to_path_buf();
+    // Only inside the app's own folder, whatever the settings or the options say: DigUp's file is only read.
+    if !folder.join(pin.file).starts_with(&shell.options.own_models) {
+        return Err(format!("“{}” is DigUp's file, which RayDex only reads, so it can't be deleted here.", pin.title));
+    }
     if shell.model_wants().get(id) {
         return Err(format!("“{}” is switched on. Switch it off first.", pin.title));
     }
-    // Whatever is fetching it stops first.
+    // Whatever is fetching it stops first, and no download starts while the files go (a switch on at the same moment waits
+    // for the turn); a download that is still ending is waited for a few seconds.
     if id == models::Id::Purpose {
         stop_purpose_download(&shell);
     } else {
         stop_download(&shell.search_run, &shell.search_thread);
     }
-    let folder = pin_folder(&shell.options, id).to_path_buf();
+    let Some(_turn) = models::Turn::take_within(&shell.download_busy, Duration::from_secs(10)) else {
+        return Err("A download is still ending. Try again in a moment.".to_string());
+    };
+    if shell.model_wants().get(id) {
+        return Err(format!("“{}” was switched on. Switch it off first.", pin.title));
+    }
+    let _ = places::mark_chosen(&shell.options.own_models);
     remove_partial_files(&folder, pin);
     match std::fs::remove_file(folder.join(pin.file)) {
         Ok(()) => {}
@@ -2831,6 +2911,7 @@ async fn delete_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String) 
     if id == models::Id::Purpose {
         *shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "none"});
     }
+    drop(_turn);
     if id != models::Id::Purpose {
         // The other half may have been fetching: stopping the thread stopped it too.
         let app = app.clone();
@@ -3425,6 +3506,8 @@ fn model_event(app: &AppHandle, event: Value) {
         "file" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"]}),
         "queued" => json!({"state": "queued"}),
         // Where it got to stays shown while it waits to try again.
+        // No network: the same bytes, and the state the setup window and the tray say "waiting for the network" for.
+        "offline" => json!({"state": "waiting", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),
         "retry" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),
         "done" => json!({"state": "ready"}),
         "off" => json!({"state": "off"}),
@@ -3876,7 +3959,7 @@ mod tests {
     }
 
     #[test]
-    fn a_download_nobody_wants_any_more_loses_its_part_and_pid_and_is_stopped() {
+    fn a_download_nobody_wants_any_more_is_stopped_and_keeps_its_part_for_delete_to_remove() {
         let folder = Scratch::new("discard");
         let part = folder.0.join(format!("{}.part", crate::models::purpose().file));
         let pid = folder.0.join(format!("{}.part.pid", crate::models::purpose().file));
@@ -3889,7 +3972,8 @@ mod tests {
         let thread = leaf("thread", None);
         let state = leaf("state", serde_json::json!({"state": "downloading"}));
         super::discard_download(&folder.0, &run, &thread, &state);
-        assert!(!part.exists() && !pid.exists(), "the part and its pid file go");
+        assert!(part.exists(), "the part stays: only the delete command throws bytes away");
+        assert!(!pid.exists(), "the id of a curl that is gone goes");
         assert!(whole.exists(), "a whole model is not the download's to delete");
         assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(state.lock().unwrap()["state"], "none");
@@ -3987,6 +4071,45 @@ mod tests {
         assert!(super::on_disk_in(&options).purpose);
         assert_eq!(super::pin_folder(&options, Purpose), with_ours.0);
         assert_eq!(super::pin_folder(&options, Text), digup.0);
+    }
+
+    #[test]
+    fn a_descriptions_model_an_old_version_left_in_digups_folder_is_used_in_place_once_checked() {
+        use crate::models::Id::Purpose;
+        let digup = models_folder("old-bug-digup", &[Purpose]);
+        let ours = models_folder("old-bug-ours", &[]);
+        let mut options = crate::options::Options::parse(
+            ["--index", "i", "--models", "m"].map(String::from),
+            crate::places::Os::Linux,
+            &crate::places::Env::default(),
+        )
+        .unwrap();
+        options.own_models = ours.0.clone();
+        options.digup_models = Some(digup.0.clone());
+        let theirs = digup.0.join(crate::models::purpose().file);
+        // Present by size only, not yet checked against the pinned sum: not used (and one is fetched into ours).
+        assert_eq!(super::pin_folder(&options, Purpose), ours.0);
+        assert!(!super::on_disk_in(&options).purpose);
+        crate::models::pretend_checked(&theirs);
+        assert_eq!(super::pin_folder(&options, Purpose), digup.0, "checked: used where it is");
+        assert!(super::purpose_is_digups(&options));
+        assert!(super::on_disk_in(&options).purpose);
+        // A copy of ours takes over, and DigUp's file is not touched.
+        let copy = ours.0.join(crate::models::purpose().file);
+        fs::File::create(&copy).unwrap().set_len(crate::models::purpose().bytes).unwrap();
+        assert_eq!(super::pin_folder(&options, Purpose), ours.0);
+        assert!(theirs.exists());
+    }
+
+    #[test]
+    fn a_file_in_digups_folder_is_not_the_apps_to_delete() {
+        use crate::models::Id::Purpose;
+        let source = include_str!("main.rs");
+        let from = source.find("async fn delete_model(").unwrap();
+        let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        assert!(body.contains("starts_with(&shell.options.own_models)"), "refused by path, not only by a flag");
+        assert!(body.contains("DigUp's file"), "and it says whose it is");
+        let _ = Purpose;
     }
 
     #[test]
