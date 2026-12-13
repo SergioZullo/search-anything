@@ -562,9 +562,11 @@ function renderSide() {
   cancelPreviews();   // the coloring of the one that was shown stops; a new preview asks for its own
   const hit = state.hasResults && !state.codePhase && state.query.trim() ? selectedHit() : null;
   $side.hidden = !state.showsPreview || !hit;
+  $splitter.hidden = $side.hidden;
   $side.replaceChildren();
   if (!hit) return;
-  $side.append(previewPicture(hit), facts(hit), why(hit), actions(hit));
+  $side.append(paneBar(hit), facts(hit), why(hit), previewPicture(hit));
+  layoutSplit();
 }
 
 /// The big picture: the photo or screenshot, the frame at the moment (it plays from there), the page, the moment in a
@@ -573,13 +575,13 @@ function previewPicture(hit) {
   const box = element("div", "preview-picture");
   if (hit.kind === "audio") {
     box.append(audioMoment(hit));
-    box.style.height = "150px";
+    box.classList.add("short");
     return box;
   }
   // Code and text documents: the file itself, in color (preview.js), else the stretch the index stored.
   const rich = previewKind(hit, extensionOf(hit.path)) != null;
   if (hit.kind === "code") {
-    box.append(textView(hit, false));
+    box.append(textView(hit, false, true));
     if (rich) box.classList.add("text");
     else addPlace(box, span(hit));
     return box;
@@ -591,7 +593,7 @@ function previewPicture(hit) {
     return box;
   }
   if (hit.segment === "chunk") {
-    box.append(textView(hit, false));
+    box.append(textView(hit, false, true));
     if (rich) box.classList.add("text");
     else {
       const parts = Number(hit.info?.chunks || 0);
@@ -614,7 +616,7 @@ function previewPicture(hit) {
   // The cell's picture first (already drawn), then the bigger one.
   const small = renders.get(`${hit.path}|${what[0]}|${what[1]}|${Math.round(240 * (window.devicePixelRatio || 1))}`);
   small?.then((file) => { if (!image.dataset.big) image.src = fileURL(file); }).catch(() => {});
-  rendered(hit.path, what[0], what[1], Math.round(300 * (window.devicePixelRatio || 1)))
+  rendered(hit.path, what[0], what[1], Math.round(720 * (window.devicePixelRatio || 1)))
     .then((file) => { image.dataset.big = "1"; image.src = fileURL(file); })
     .catch(() => {});
   image.ondblclick = () => open(hit);
@@ -833,10 +835,10 @@ function passage(hit) {
 }
 
 /// A code or text result's text: the file in color when the shell can read it (preview.js), else the stretch stored.
-function textView(hit, big) {
+function textView(hit, big, side = false) {
   const stored = () => (hit.kind === "code" ? codeLines(hit) : passage(hit));
   if (previewKind(hit, extensionOf(hit.path)) == null) return stored();
-  return richPreview(hit, state.text, stored, { big });
+  return richPreview(hit, state.text, stored, { big, noCopy: side });
 }
 
 /// The lines of code that matched, numbered as in the file: the query's words marked, the line it opens at lit, and
@@ -890,7 +892,7 @@ function why(hit) {
   reason.append(element("span", "", reasonOf(hit)));
   box.append(reason);
   // Code shows its lines above, the words marked there.
-  if (hit.excerpt && hit.kind !== "code") {
+  if (hit.excerpt && hit.kind !== "code" && previewKind(hit, extensionOf(hit.path)) == null) {
     const excerpt = element("div", "excerpt");
     excerpt.dir = "auto";
     excerpt.innerHTML = marked(hit.excerpt);
@@ -899,15 +901,119 @@ function why(hit) {
   return box;
 }
 
-function actions(hit) {
-  const box = element("div", "actions");
-  const openButton = element("button", "primary", "Open");
-  openButton.onclick = () => open(hit);
-  const revealButton = element("button", "", `Show in ${FILE_MANAGER}`);
-  revealButton.onclick = () => reveal(hit);
-  box.append(openButton, ...openWithButtons(hit, showMenu, failed), revealButton);
-  return box;
+const PANE_ICONS = {
+  reveal: '<svg viewBox="0 0 24 24"><path d="M3.5 7.5 V17 a1.5 1.5 0 0 0 1.5 1.5 H19 a1.5 1.5 0 0 0 1.5 -1.5 V9.5 a1.5 1.5 0 0 0 -1.5 -1.5 H12 L10 5.5 H5 a1.5 1.5 0 0 0 -1.5 1.5 Z"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5 V6.5 a2 2 0 0 0 -2 -2 h-7 a2 2 0 0 0 -2 2 v7 a2 2 0 0 0 2 2 h2"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="M5 12.5 L10 17.5 L19 7"/></svg>',
+};
+
+/// The toolbar over the preview (split-core.js says which buttons): Open, Open With, then the icon buttons. The shortcuts
+/// are the window's (↩, ⌘↩, ⌘C); these are the same actions by mouse.
+function paneBar(hit) {
+  const bar = element("div", "pane-bar");
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", "Actions for this file");
+  const [direct, choose] = openWithButtons(hit, showMenu, failed);
+  for (const spec of toolbarSpec(FILE_MANAGER, MOD)) {
+    if (spec.id === "with") {
+      choose.classList.add("with");
+      choose.title = spec.title;
+      bar.append(direct, choose);
+      continue;
+    }
+    const button = element("button", spec.primary ? "primary" : "icon");
+    if (spec.text) button.textContent = spec.text;
+    else button.innerHTML = PANE_ICONS[spec.icon];
+    button.title = spec.title;
+    button.setAttribute("aria-label", spec.label);
+    if (spec.id === "open") button.onclick = () => open(hit);
+    if (spec.id === "reveal") button.onclick = () => reveal(hit);
+    if (spec.id === "copy") {
+      button.onmousedown = (event) => event.preventDefault();
+      button.onclick = () => {
+        navigator.clipboard.writeText(hit.path).then(() => {
+          button.innerHTML = PANE_ICONS.check;
+          button.setAttribute("aria-label", "Path copied");
+          setTimeout(() => { button.innerHTML = PANE_ICONS.copy; button.setAttribute("aria-label", spec.label); }, 1200);
+        }).catch(() => {});
+      };
+    }
+    if (spec.icon && spec.id === "reveal") bar.append(element("span", "spacer"));
+    bar.append(button);
+  }
+  return bar;
 }
+
+// MARK: The divider between the results and the preview
+
+const $split = document.querySelector(".split"), $splitter = $("splitter");
+let keptPreviewWidth = null;   // what the person chose (the shell keeps it in the settings), null: the default
+let shownPreviewWidth = 0;
+
+function splitTotal() {
+  return $split.getBoundingClientRect().width;
+}
+
+/// Sets the preview's width for this window (kept or default, fitted) and tells the divider's ARIA.
+function layoutSplit(width = widthFor(keptPreviewWidth, splitTotal())) {
+  const total = splitTotal();
+  if (!total) return;
+  shownPreviewWidth = width;
+  $split.style.setProperty("--side-w", `${width}px`);
+  $splitter.setAttribute("aria-valuemin", String(SPLIT.min));
+  $splitter.setAttribute("aria-valuemax", String(maxWidth(total)));
+  $splitter.setAttribute("aria-valuenow", String(width));
+  $splitter.setAttribute("aria-valuetext", `Preview ${width} pixels wide`);
+}
+
+let keepTimer = null;
+/// What the person chose goes to the settings, a moment after the last move (a drag is many).
+function keepPreviewWidth(width) {
+  keptPreviewWidth = width;
+  clearTimeout(keepTimer);
+  keepTimer = setTimeout(() => invoke("set_preview_width", { width }).catch(() => {}), 250);
+}
+
+$splitter.onpointerdown = (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  $splitter.setPointerCapture(event.pointerId);
+  $splitter.classList.add("dragging");
+  document.body.classList.add("resizing");
+  const right = $split.getBoundingClientRect().right;
+  const total = splitTotal();
+  $splitter.onpointermove = (move) => {
+    const width = widthFromPointer(move.clientX, right, total);
+    layoutSplit(width);
+    keepPreviewWidth(width);
+  };
+  const end = () => {
+    $splitter.onpointermove = null;
+    $splitter.classList.remove("dragging");
+    document.body.classList.remove("resizing");
+  };
+  $splitter.onpointerup = end;
+  $splitter.onpointercancel = end;
+};
+$splitter.ondblclick = () => resetPreviewWidth();
+$splitter.onkeydown = (event) => {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const change = widthFromKey(shownPreviewWidth, event.key, event.shiftKey, splitTotal());
+  if (!change) return;
+  event.preventDefault();
+  event.stopPropagation();   // the arrows and ↩ are the results' while the field has focus, the divider's now
+  if (change.reset) return resetPreviewWidth();
+  layoutSplit(change.width);
+  keepPreviewWidth(change.width);
+};
+
+function resetPreviewWidth() {
+  keptPreviewWidth = null;
+  clearTimeout(keepTimer);
+  invoke("set_preview_width", { width: null }).catch(() => {});
+  layoutSplit();
+}
+window.addEventListener("resize", () => layoutSplit());
 
 // MARK: The status bar
 
@@ -1190,6 +1296,8 @@ async function start() {
   const info = await invoke("window_info");
   state.info = { ...state.info, ...info };
   state.app = info.state || {};
+  keptPreviewWidth = keptWidth(info.previewWidth);
+  layoutSplit();
   if (info.search) {
     state.filter = info.search.kind || null;
     $query.value = info.search.query || "";

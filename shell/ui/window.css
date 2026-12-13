@@ -148,14 +148,47 @@ svg { display: block; }
 
 .content { flex: 1; min-width: 0; overflow-y: auto; position: relative; }
 
+/* The preview's width is --side-w on .split (window.js, split-core.js); the divider is what you drag. */
 .side {
   flex: none;
-  width: 324px;
-  overflow-y: auto;
-  padding: 16px;
-  border-left: 1px solid var(--line);
+  width: var(--side-w, 420px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+  padding: 10px 12px 12px;
   background: var(--pane);
 }
+
+/* A hairline that is a wider target than it looks: 9 px to grab, 1 px drawn, the accent while hovered, dragged or focused. */
+.splitter {
+  flex: none;
+  position: relative;
+  width: 9px;
+  margin: 0 -4px 0 -4px;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+}
+.splitter::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 1px;
+  background: var(--line);
+  transition: background-color 0.12s, box-shadow 0.12s;
+}
+.splitter:hover::before, .splitter.dragging::before, .splitter:focus-visible::before {
+  background: var(--lens);
+  box-shadow: 0 0 0 1px var(--lens);
+}
+.splitter:focus-visible { outline: none; }
+body.resizing { cursor: col-resize; }
+body.resizing * { user-select: none !important; -webkit-user-select: none !important; }
+@media (prefers-reduced-motion: reduce) { .splitter::before { transition: none; } }
 
 .grid {
   display: grid;
@@ -391,14 +424,16 @@ svg { display: block; }
 /* The preview pane */
 
 .preview-picture {
-  height: 230px;
+  flex: 1;
+  min-height: 140px;
+  align-items: flex-start;   /* a picture sits right under the facts, not in the middle of what is left */
+  container-type: size;   /* so that a picture can be as big as this box (100cqw, 100cqh) and no bigger */
   display: flex;
-  align-items: center;
   justify-content: center;
   position: relative;
 }
 
-.preview-picture.text { height: 300px; }
+.preview-picture.short { flex: none; height: 150px; }
 .preview-picture .frame {
   position: relative;
   max-width: 100%;
@@ -408,7 +443,8 @@ svg { display: block; }
   overflow: hidden;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18), 0 0 0 0.5px var(--line);
 }
-.preview-picture .frame img { max-width: 292px; max-height: 230px; display: block; }
+/* The picture takes all the room there is, whole, and the badges stay on it (the frame is as big as the picture). */
+.preview-picture .frame img { max-width: 100cqw; max-height: 100cqh; display: block; }
 .preview-picture video { max-width: 100%; max-height: 100%; border-radius: var(--radius-md); background: black; }
 .preview-picture .placeholder {
   width: 100%;
@@ -528,15 +564,34 @@ svg { display: block; }
 .code-lines .line.focus { background: var(--ray-glow); }
 .code-lines .number { flex: none; text-align: right; color: var(--ink-muted); }
 
-.facts { margin-top: 12px; display: flex; flex-direction: column; gap: 3px; }
+/* The toolbar on top of the preview: what you do with the file, so the text below keeps the height. */
+.pane-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pane-bar .spacer { flex: 1; min-width: 0; }
+.pane-bar button {
+  height: 26px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.pane-bar button:hover { background: var(--fill); }
+.pane-bar button.primary { background: var(--lens); color: var(--on-lens); border-color: transparent; }
+.pane-bar button.primary:hover { filter: brightness(1.08); background: var(--lens); }
+.pane-bar button:active { filter: brightness(0.92); }
+.pane-bar button.icon { width: 28px; padding: 0; display: grid; place-items: center; border-color: transparent; background: none; color: var(--secondary); }
+.pane-bar button.icon:hover { background: var(--fill); color: var(--text); }
+.pane-bar button.icon svg { width: 16px; height: 16px; }
+
+/* The facts: the name, where it is, what it is. */
+.facts { flex: none; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .facts .title {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  word-break: break-all;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   user-select: text;
   -webkit-user-select: text;
 }
@@ -544,34 +599,21 @@ svg { display: block; }
 .facts .folder:hover { color: var(--text); }
 .facts .details { font-size: 11px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.why { margin-top: 12px; }
+.why { flex: none; }
 .why .reason { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; }
-.why .reason svg { width: 16px; height: 16px; flex: none; fill: none; stroke: var(--ray-ink); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.why .reason svg { width: 14px; height: 14px; flex: none; fill: none; stroke: var(--ray-ink); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .why .reason.words svg { stroke: var(--secondary); stroke-width: 1.75; }
 .why .excerpt {
-  margin: 6px 0 0 22px;
+  margin: 4px 0 0 20px;
+  max-height: 5.6em;
   font-size: 12px;
   line-height: 1.4;
   color: var(--secondary);
   overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
   user-select: text;
   -webkit-user-select: text;
 }
 .why .excerpt b { color: var(--text); }
-
-.actions { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; }
-.actions button {
-  padding: 5px 14px;
-  font-size: 12.5px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-}
-.actions button.primary { background: var(--lens); color: var(--on-lens); border-color: transparent; }
-.actions button:active { filter: brightness(0.92); }
 
 .side .message { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px; color: var(--secondary); padding: 0 12px; }
 .side .message strong { color: var(--text); font-size: 14px; }

@@ -144,6 +144,22 @@ pub struct WindowPlace {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub maximized: bool,
+    /// How wide the preview beside the results was left (logical pixels); None: the window's own default.
+    pub preview_width: Option<f64>,
+}
+
+/// The least and most a kept preview width may be (the page fits it to the window; this keeps a damaged value out).
+pub const PREVIEW_WIDTH: std::ops::RangeInclusive<f64> = 200.0..=4000.0;
+
+impl Settings {
+    /// Keeps the preview's width (None: back to the default) without touching where the window was.
+    pub fn set_preview_width(&mut self, width: Option<f64>) -> Result<(), String> {
+        if let Some(width) = width.filter(|width| !PREVIEW_WIDTH.contains(width)) {
+            return Err(format!("a preview width of {width} is out of range"));
+        }
+        self.window.get_or_insert_with(WindowPlace::default).preview_width = width;
+        Ok(())
+    }
 }
 
 /// An extension as it is kept: lowercase, no dot. None when it isn't one (empty, too long, or holding a "/" or a space).
@@ -293,6 +309,31 @@ mod tests {
         let path = std::env::temp_dir().join(format!("search-anything-settings-{}-{name}.json", std::process::id()));
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn the_preview_width_is_kept_beside_the_window_place_and_can_be_cleared() {
+        let mut settings = Settings::load(&temp_file("width", BEFORE));
+        settings.set_preview_width(Some(512.0)).unwrap();
+        let window = settings.window.as_ref().unwrap();
+        assert_eq!((window.preview_width, window.width, window.x), (Some(512.0), 900.0, Some(10)));
+        settings.set_preview_width(None).unwrap();
+        assert_eq!(settings.window.as_ref().unwrap().preview_width, None);
+    }
+
+    #[test]
+    fn a_preview_width_out_of_range_is_refused_and_nothing_changes() {
+        let mut settings = Settings::default();
+        assert!(settings.set_preview_width(Some(f64::NAN)).is_err());
+        assert!(settings.set_preview_width(Some(50.0)).is_err());
+        assert!(settings.set_preview_width(Some(1.0e9)).is_err());
+        assert!(settings.window.is_none());
+    }
+
+    #[test]
+    fn a_window_place_from_before_the_preview_width_loads_without_one() {
+        let settings = Settings::load(&temp_file("nowidth", BEFORE));
+        assert_eq!(settings.window.unwrap().preview_width, None);
     }
 
     #[test]
