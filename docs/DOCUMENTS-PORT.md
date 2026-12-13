@@ -27,7 +27,7 @@ file:line in the Swift tree; the Swift sources are the authority where this file
 | txt text md markdown typ | doc | `readText` (Extractors.swift:59, 63-67) | same | yes: `PLAIN_TEXT_TYPES` (crawl/src/config.rs:55; engines.rs:27-30) |
 | html htm | doc | `plainText(fromHTML: readText)` (Extractors.swift:58) | same | no |
 | docx | doc | Cocoa `.officeOpenXML` (Extractors+Apple.swift:202) | `word/document.xml` → HTML → text (Docs+Portable.swift:10-12) | no |
-| doc | doc | Cocoa `.docFormat` (:203) | throws `unreadable: legacy Word (.doc) files aren't read on this system` (Docs+Portable.swift:18-19) | no |
+| doc | doc | Cocoa `.docFormat` (:203) | throws `unreadable: legacy Word (.doc) files aren't read on this system` (Docs+Portable.swift:18-19) | yes, not a port (2026-12-13, the owner's decision): `docs/src/doc.rs` and `ole.rs`, from [MS-DOC] and [MS-CFB], for every system; see section 3.7 |
 | odt | doc | Cocoa `.openDocument` (:204) | `content.xml` → HTML (Docs+Portable.swift:13-15) | no |
 | rtf | doc | Cocoa `.rtf` (:205) | `RTF.text` (Docs+Portable.swift:16-17, 97-200) | no |
 | xlsx pptx ods odp | doc | `OfficeText`, every platform (Extractors.swift:57; OfficeText.swift) | same | no |
@@ -194,6 +194,27 @@ file:line in the Swift tree; the Swift sources are the authority where this file
 
 ### 3.6 `readText` (Extractors.swift:63-67)
 - `String(contentsOf:usedEncoding:)` sniffs BOM, UTF-16/32 (and the xattr on macOS); else ISO Latin-1.
+### 3.7 Word 97-2003 `.doc` (not a port; 2026-12-13)
+
+The Swift sources read this type only with Cocoa on the Mac (3.1) and refuse it elsewhere (3.2), so there is nothing to port.
+The owner's decision of 2026-12-13 is that the app does not depend on the Swift engine, so `docs` has a reader of its own,
+`doc.rs` over `ole.rs`, written from Microsoft's open specifications (no GPL code) and run in the same worker as the other
+types. Text only.
+
+- Container ([MS-CFB]): header (signature, sector size 512 or 4096, mini cutoff 4096), the FAT from the header's 109 entries
+  and the DIFAT chain, the directory (128-byte entries, scanned; the root's children found by its tree's links), the mini
+  stream for streams under 4096 bytes. Streams used: `WordDocument`, `0Table` or `1Table` (the FIB's `fWhichTblStm`).
+- Header ([MS-DOC] 2.5, the FIB): `wIdent` 0xA5EC, `nFib` at least 0xC1 (Word 97); `fEncrypted` (0x0100) or `fObfuscated`
+  (0x8000) is `password-protected`; `csw` 14, `cslw` 22, `cbRgFcLcb` at least 34; the lengths of the parts of the text
+  (`ccpText`, `ccpFtn`, `ccpHdd`, `ccpAtn`, `ccpEdn`, `ccpTxbx`) at 0x4C, and the `Clx` at `fcClx`/`lcbClx` (0x1A2, 0x1A6).
+- Text ([MS-DOC] 2.9, `Clx`, `PlcPcd`, `Pcd`): property groups (`clxt` 1) skipped, then the piece table (`clxt` 2): positions
+  and 8-byte pieces. A piece's `fc` has `fCompressed` in bit 30: set, one byte a character at `fc / 2`, Windows-1252 (0x80
+  to 0x9F as the Windows marks); clear, UTF-16LE at `fc`. Read: main text, footnotes, endnotes, text boxes.
+- Marks: 0x0D, 0x0B, 0x0C and 0x0E become a line end; 0x09 stays; 0x07 ends a cell's line (a second right after it, the row's
+  mark, adds nothing); 0x1E is `-`; fields (0x13 code, 0x14 separator, 0x15 end) keep their result and drop the code, nested to
+  256 levels; every other control and the C1 block are dropped.
+- Limits and the oracle against Cocoa: `rust/DECISIONS.md`, "Intended differences".
+
 
 ## 4. Indexing
 

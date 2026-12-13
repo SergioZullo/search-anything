@@ -109,8 +109,11 @@ and a memory cap inside the indexing budget.
 - [ ] A. xlsx, pptx, ods, odp, html: the same Swift code on every platform, so byte-equal text. Built 2026-12-13: the
       `docs` crate, each file read in a worker process (30 s, 96 to 256 MB), owned by Rust unless `documentsEngine` is
       `swift`. Unticked until the oracle and the evals are run
-- [ ] B. docx, odt, rtf (.doc on the Mac): the portable readers differ from Cocoa's text on the Mac, an intended difference
-      shown with evals before and after. Built 2026-12-13 as A is; `.doc` stays with Swift. Unticked until the evals are run
+- [ ] B. docx, odt, rtf, doc: the portable readers differ from Cocoa's text on the Mac, an intended difference
+      shown with evals before and after. Built 2026-12-13 as A is. `.doc` (Word 97-2003) no longer stays with Swift (the owner's
+      decision, 2026-12-13: the app must not depend on it): a Rust reader of the compound file and the piece table
+      (`rust/crates/docs/src/doc.rs`, `ole.rs`), text only, in the same worker; owned by Rust unless `documentsEngine` is
+      `swift`. Oracle against Cocoa on textutil's samples: see DECISIONS. Unticked until the evals are run
 - [ ] C. PDF (read by the Rust engine by default since 2026-12-13, the owner's decision: the app must not depend on Swift; `pdfEngine` = `swift` still gives them back), all or nothing: PDFium (pinned chromium/8086) for text, titles and renders; pages in the index; scanned and
       garbled pages embedded as pictures (the model's image half, measured against the memory limit first); Apple Vision OCR
       on the Mac; per-kind scoring as Swift does

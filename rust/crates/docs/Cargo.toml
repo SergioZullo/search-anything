@@ -1,6 +1,6 @@
 [package]
 name = "docs"
-description = "The words of a document, from its bytes: xlsx, pptx, ods, odp, docx, odt, rtf, html. The port of the Swift engine's portable readers"
+description = "The words of a document, from its bytes: xlsx, pptx, ods, odp, docx, odt, rtf, html, and Word 97-2003 doc. The port of the Swift engine's portable readers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,3 +25,6 @@ encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] 
 [dev-dependencies]
 # The oracle example reads the Swift engine's JSON.
 serde_json = "1"
+# Writes the compound files the `.doc` tests read (`src/doc_tests.rs`): a second implementation of the format, to read
+# what this crate's own reader (`src/ole.rs`) is checked against. Not in the shipped program. 0.14.0 has no `unsafe`.
+cfb = "0.14"

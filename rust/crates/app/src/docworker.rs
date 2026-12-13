@@ -206,6 +206,21 @@ pub const MAX_ZIP_FILE_BYTES: u64 = 2 << 30;
 /// text while it is cleaned (measured 171 MB at the cap, inside the worker's memory cap).
 pub const MAX_WHOLE_FILE_BYTES: u64 = 48 << 20;
 
+/// The largest Word 97-2003 file that is read: `docs`' `max_doc_file_bytes` (128 MiB). Its allocation table (1/128 of the
+/// file) is held whole and its text is read in 64 KiB pieces, so what it costs is mostly the text it makes (at most
+/// 10 MB, `Limits::max_output_bytes`) and not the file's size.
+pub const MAX_DOC_FILE_BYTES: u64 = 128 << 20;
+
+/// The most a Word 97-2003 file is expected to need, besides [`BASE_NEED`]: its text at the output cap (10 MB, in a string
+/// that grows by doubling, 16 MB) and the piece table (at most 8 MiB, `Limits::max_doc_clx_bytes`), and the allocation table
+/// of a file at the size limit (1 MB). Measured 2026-12-13 (release build, peak resident set of the reader alone): a file of
+/// 60 MB of text 14.7 MB; 500,000 pieces 8.9 MB; 100 MB of marks that are dropped 2.6 MB; a directory bomb of 120 MB 2.4 MB.
+const DOC_MOST_NEED: u64 = 28 << 20;
+const _: () = assert!(
+    BASE_NEED + DOC_MOST_NEED < MEMORY_CAP,
+    "a Word file is never assumed to need the most"
+);
+
 /// The most of a file the worker puts through one buffer when it reads a zip.
 const READ_BUFFER: usize = 64 << 10;
 
@@ -214,6 +229,7 @@ pub fn file_limit(extension: &str) -> u64 {
     match extension {
         "pdf" => MAX_PDF_FILE_BYTES,
         "html" | "htm" | "rtf" => MAX_WHOLE_FILE_BYTES,
+        "doc" => MAX_DOC_FILE_BYTES,
         _ => MAX_ZIP_FILE_BYTES,
     }
 }
@@ -324,7 +340,8 @@ pub fn is_short_of_room(limit_bytes: u64, own_bytes: Option<u64>, need: u64) -> 
     own_bytes.is_some_and(|own| limit_bytes.saturating_sub(own) < need)
 }
 
-/// What reading this file is expected to take of memory, at most [`MEMORY_CAP`]. html and rtf are read whole and cleaned
+/// What reading this file is expected to take of memory, at most [`MEMORY_CAP`]. A Word 97-2003 file is 4 times its size up to
+/// [`DOC_MOST_NEED`]. html and rtf are read whole and cleaned
 /// in copies: measured 3.3 times the file (15 MB: 50 MB) to 3.5 times (48 MiB: 171 MB), so 4 times. A zip is read part by
 /// part, and the most it holds is its largest part (63 MiB inflated measured 236 MB, 3.7 times), so 4 times the largest
 /// part its central directory declares; the file's own size does not matter (a 300 MB deck of pictures took 2.8 MB).
@@ -338,6 +355,11 @@ pub fn need_of(extension: &str, file: &std::fs::File) -> u64 {
         "html" | "htm" | "rtf" => file
             .metadata()
             .map_or(0, |meta| meta.len().saturating_mul(4)),
+        // The text a file makes is at most about its size (a byte a character, or two), so 4 times its size until
+        // [`DOC_MOST_NEED`]: a 1 MB file is expected to need 4 MB, and none more than 28 MB.
+        "doc" => file.metadata().map_or(DOC_MOST_NEED, |meta| {
+            meta.len().saturating_mul(4).min(DOC_MOST_NEED)
+        }),
         _ => {
             // The release profile unwinds, so a panic in the look is caught and counted as the most.
             let looked = std::panic::catch_unwind(|| {
@@ -1474,5 +1496,15 @@ mod tests {
         big.set_len(100 << 20).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(need_of("html", &big), MEMORY_CAP);
         assert_eq!(need_of("rtf", &big), MEMORY_CAP);
+        // A Word 97-2003 file: 4 times its size, and never more than the text and tables it can make (it is not read whole).
+        assert_eq!(need_of("doc", &small), BASE_NEED + 4000);
+        assert_eq!(need_of("doc", &big), BASE_NEED + DOC_MOST_NEED);
+    }
+
+    #[test]
+    fn a_word_file_has_its_own_size_limit() {
+        assert_eq!(file_limit("doc"), MAX_DOC_FILE_BYTES);
+        assert_eq!(MAX_DOC_FILE_BYTES, 128 << 20);
+        assert!(file_limit("doc") < file_limit("docx") && file_limit("doc") > file_limit("rtf"));
     }
 }

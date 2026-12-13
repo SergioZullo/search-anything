@@ -34,11 +34,11 @@ rewrite uses.
 ```
  Tauri shell: windows, tray, settings, folder watcher
    │ JSON lines, same protocol
-   ├─► search-anything-engine (Rust) ── owns code, plain text, Office, web pages and rich text
+   ├─► search-anything-engine (Rust) ── owns code, plain text, Office, web pages, rich text and Word `.doc`
    │     index    one at a time, in the background, ends when done
    │     search   small; loads the encoder when needed, ends when idle, starts again on the next search
    │     enhance  optional, only for folders that ask for it
-   └─► digup (Swift) ── owns .doc, pictures, audio, video, until each is ported; then it goes
+   └─► digup (Swift) ── owns pictures, audio, video, until each is ported; then it goes
 ```
 
 The shell gives each file one owner by its type: the Swift engine is started with `--exclude-ext` for every type the Rust
@@ -46,7 +46,7 @@ engine reads. A search asks both and merges what comes back.
 
 | Owner | Types |
 |---|---|
-| Rust | code (code folders); `txt text md markdown typ`; `xlsx pptx ods odp html htm docx odt rtf` (the `docs` crate, each file read in a worker process of its own); `pdf` (the PDF reader, below) |
+| Rust | code (code folders); `txt text md markdown typ`; `xlsx pptx ods odp html htm docx doc odt rtf` (the `docs` crate, each file read in a worker process of its own); `pdf` (the PDF reader, below) |
 | Swift | `doc`, pictures, audio, video |
 
 The second Rust row moves to Swift as a whole when the setting `documentsEngine` is `swift` (Settings file; both engines plan
@@ -73,7 +73,7 @@ Nothing is downloaded that the person didn't choose, and with nothing the app st
 | Model | Size | Adds | Needs |
 |---|---|---|---|
 | Text half (EmbeddingGemma 2) | 310 MB | "Find text by meaning": vectors for code, text, documents; the query's vector | |
-| Pictures half | 555 MB | "Find photos and scanned pages": the Swift engine (pictures, sound, video, `.doc`) | text half |
+| Pictures half | 555 MB | "Find photos and scanned pages": the Swift engine (pictures, sound, video) | text half |
 | Qwen3.5-2B | 1.3 GB | "Summaries and document descriptions" | text half |
 
 New installs have the two search halves on, as before, and the 1.3 GB model off; an install keeps what it has; flipping a switch
@@ -81,7 +81,7 @@ is the only thing that writes a choice. Off never deletes (Delete… does, after
 of them, one at a time, resumed, checked by size and SHA-256 before a file gets its name.
 
 **Basic mode** (the text half off): the Rust engine writes the words of everything it owns and leaves the vectors owed; search
-matches words. The Swift engine needs both halves and is not started without them, so pictures, sound, video and `.doc` are not
+matches words. The Swift engine needs both halves and is not started without them, so pictures, sound and video are not
 indexed, nor PDFs while `pdfEngine` is `swift` (not the default) nor Office files while `documentsEngine` is `swift`: the page says
 which model brings them in.
 

@@ -633,11 +633,7 @@ fn missing_word_parts_and_encrypted_docx_are_unreadable() {
 }
 
 #[test]
-fn legacy_word_and_other_types_are_refused() {
-    assert_eq!(
-        failure("doc", b"x").as_deref(),
-        Some("unreadable: legacy Word (.doc) files aren't read on this system")
-    );
+fn other_types_are_refused() {
     assert_eq!(
         text("pdf", b"x"),
         Err(DocError::Unsupported("pdf".to_owned()))
