@@ -16,6 +16,13 @@ pub const WORD_WEIGHT: f64 = 2.0;
 pub const CODE_WORD_WEIGHT: f64 = 1.0;
 /// A file with at least this share of the query's words qualifies without standing out in meaning.
 pub const COVERAGE_TO_QUALIFY: f64 = 0.5;
+/// Added to a document's score when two or more of the query's words stand within [`NEAR_WINDOW`] words of each other in
+/// one stretch. Not in the original (DECISIONS, 2026-12-13). Measured 2026-12-13 on a real folder where the one file
+/// that says the query's three words together came 3rd behind files holding them apart: 1.0 lifted it to 2nd, 1.5 to
+/// 1st, and the evals (synthetic, multilingual) did not move at 0.5 to 2.0. Not applied to code or to lookups.
+pub const TOGETHER_BONUS: f64 = 1.5;
+/// How many words may lie between the query's words for them to count as together (an FTS5 `NEAR` distance).
+pub const NEAR_WINDOW: usize = 10;
 /// The deviation is never taken as smaller than this (`Searcher.meaning`).
 pub const MIN_DEVIATION: f64 = 0.02;
 
@@ -85,6 +92,10 @@ pub struct Candidate {
     pub coverage: f64,
     /// It is of a kind the query asked for ("pdf", "screenshot").
     pub hinted: bool,
+    /// Two or more of the query's words stand close together in one stretch of it.
+    pub together: bool,
+    /// Where the word search put it (0 is best, by bm25), when it found it. Breaks ties only.
+    pub keyword_rank: Option<usize>,
 }
 
 /// Whether a file is in the results at all: it stands out in meaning, or holds half of the words.
@@ -98,6 +109,9 @@ pub fn score(c: &Candidate, lookup: bool, word_weight: f64) -> f64 {
     let mut score = meaning * c.z.unwrap_or(0.0).max(0.0) + words * c.coverage.powf(1.5);
     if c.hinted {
         score += 1.0;
+    }
+    if c.together && !lookup {
+        score += TOGETHER_BONUS;
     }
     score
 }
@@ -115,7 +129,15 @@ pub fn rank(
         .filter(|c| qualifies(c, gate))
         .map(|c| (*c, score(c, lookup, word_weight)))
         .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(
+                a.0.keyword_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.0.keyword_rank.unwrap_or(usize::MAX)),
+            )
+            .then(a.0.id.cmp(&b.0.id))
+    });
     scored.truncate(limit);
     scored
 }
@@ -202,6 +224,8 @@ mod tests {
             z,
             coverage,
             hinted: false,
+            together: false,
+            keyword_rank: None,
         }
     }
 
@@ -223,6 +247,35 @@ mod tests {
         // A lookup halves meaning and doubles the words.
         let lookup = score(&c(1, Some(3.0), 0.5), true, WORD_WEIGHT);
         assert!((lookup - (1.5 + 4.0 * 0.5f64.powf(1.5))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn words_together_add_the_bonus_to_documents_but_not_to_lookups() {
+        let mut file = c(1, Some(3.0), 1.0);
+        let apart = score(&file, false, WORD_WEIGHT);
+        file.together = true;
+        assert!((score(&file, false, WORD_WEIGHT) - apart - TOGETHER_BONUS).abs() < 1e-12);
+        let lookup_apart = score(&c(1, Some(3.0), 1.0), true, WORD_WEIGHT);
+        assert!((score(&file, true, WORD_WEIGHT) - lookup_apart).abs() < 1e-12);
+    }
+
+    #[test]
+    fn words_together_lift_a_file_over_one_with_a_little_more_meaning() {
+        let mut together = c(2, Some(3.25), 1.0);
+        together.together = true;
+        let apart = c(1, Some(4.26), 1.0);
+        let ranked = rank(&[apart, together], false, WORD_WEIGHT, Z_GATE, 2);
+        assert_eq!(ranked[0].0.id, 2);
+    }
+
+    #[test]
+    fn equal_scores_go_to_the_better_word_match_before_the_lower_id() {
+        let mut a = c(1, None, 1.0);
+        let mut b = c(2, None, 1.0);
+        a.keyword_rank = Some(5);
+        b.keyword_rank = Some(0);
+        let ranked = rank(&[a, b], false, WORD_WEIGHT, Z_GATE, 2);
+        assert_eq!(ranked[0].0.id, 2);
     }
 
     #[test]

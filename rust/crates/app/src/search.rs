@@ -815,6 +815,14 @@ impl Searcher {
         // Ranking.
         let lookup_query = query::is_lookup(&terms) || identifier.is_some();
         let hinted = query::kind_hints(&q.text);
+        let mut near: HashSet<i64> = HashSet::new();
+        // Words that stand together in one stretch count for more than the same words scattered. One more FTS query,
+        // over the files the word search found (at most 100), for documents only.
+        if !is_code && identifier.is_none() && patterns.len() >= 2 && !words.is_empty() {
+            let ids: Vec<i64> = words.iter().map(|w| w.file).collect();
+            let expression = format!("NEAR({}, {})", patterns.join(" "), rank::NEAR_WINDOW);
+            near.extend(snapshot.files_matching(&expression, &ids)?);
+        }
         let mut ids: Vec<i64> = best.keys().copied().collect();
         for w in &words {
             if !best.contains_key(&w.file) {
@@ -831,6 +839,8 @@ impl Searcher {
                 z: best.get(id).map(|b| b.0),
                 coverage: coverage.get(id).copied().unwrap_or(0.0),
                 hinted: hinted.iter().any(|h| h.as_str() == kind),
+                together: near.contains(id),
+                keyword_rank: words.iter().position(|w| w.file == *id),
             });
         }
         let mut ranked = rank::rank(&candidates, lookup_query, word_weight, q.z_gate, usize::MAX);
@@ -1160,6 +1170,8 @@ fn fuse(
                 z: None,
                 coverage: 0.0,
                 hinted: false,
+                together: false,
+                keyword_rank: None,
             },
             fused(content),
         ));

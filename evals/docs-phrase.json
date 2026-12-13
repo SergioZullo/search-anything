@@ -1,0 +1,6 @@
+{
+ "base": "~/DigUpTestbed",
+ "queries": [
+  {"q": "kiln glaze schedule", "expect": ["synthetic/docs/Studio memo.txt"], "tag": "phrase"}
+ ]
+}
