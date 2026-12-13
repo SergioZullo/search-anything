@@ -58,7 +58,7 @@ fn home_from_env() -> Option<PathBuf> {
 /// The plain text types of `engine::kinds::DOC_EXTENSIONS`.
 pub const PLAIN_TEXT_TYPES: &[&str] = &["txt", "text", "md", "markdown", "typ"];
 
-/// PDFs, which the Rust engine reads when `pdf` is in `main_types` (the shell's `pdfEngine`, "swift" by default). Not in
+/// PDFs, which the Rust engine reads when `pdf` is in `main_types` (the shell's `pdfEngine`, "rust" by default). Not in
 /// [`DOCUMENT_TYPES`]: those follow `documentsEngine`, and PDFs have a setting of their own.
 pub const PDF_TYPE: &str = "pdf";
 

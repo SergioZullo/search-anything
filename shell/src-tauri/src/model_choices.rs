@@ -334,12 +334,12 @@ mod tests {
 
     #[test]
     fn with_either_half_off_the_swift_engine_cannot_run_and_what_it_owns_is_listed() {
-        let owners = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Swift };
+        let owners = Owners::default();
         let both = Wants { text: true, media: true, purpose: false };
         assert!(left_out(both, owners).is_empty());
         for wants in [Wants { text: true, media: false, purpose: false }, Wants::default()] {
             let left = left_out(wants, owners);
-            assert_eq!(left, vec![Left { what: "pictures, sound, video, .doc files and PDF files".into(), needs: Id::Media }]);
+            assert_eq!(left, vec![Left { what: "pictures, sound, video and .doc files".into(), needs: Id::Media }]);
         }
     }
 
@@ -347,7 +347,9 @@ mod tests {
     fn the_list_follows_who_reads_pdfs_and_documents() {
         let off = Wants { text: true, media: false, purpose: false };
         let rust_pdf = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Rust };
-        assert_eq!(left_out(off, rust_pdf)[0].what, "pictures, sound, video and .doc files");
+        assert_eq!(left_out(off, rust_pdf)[0].what, "pictures, sound, video and .doc files", "the default: PDFs are not left out");
+        let swift_pdf = Owners { documents: DocumentsEngine::Rust, pdf: PdfEngine::Swift };
+        assert_eq!(left_out(off, swift_pdf)[0].what, "pictures, sound, video, .doc files and PDF files");
         let swift_all = Owners { documents: DocumentsEngine::Swift, pdf: PdfEngine::Swift };
         assert!(left_out(off, swift_all)[0].what.ends_with("PDF files and Office files, web pages and rich text"));
     }

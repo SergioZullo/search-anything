@@ -38,7 +38,7 @@ rewrite uses.
    │     index    one at a time, in the background, ends when done
    │     search   small; loads the encoder when needed, ends when idle, starts again on the next search
    │     enhance  optional, only for folders that ask for it
-   └─► digup (Swift) ── owns PDF, .doc, pictures, audio, video, until each is ported; then it goes
+   └─► digup (Swift) ── owns .doc, pictures, audio, video, until each is ported; then it goes
 ```
 
 The shell gives each file one owner by its type: the Swift engine is started with `--exclude-ext` for every type the Rust
@@ -46,8 +46,8 @@ engine reads. A search asks both and merges what comes back.
 
 | Owner | Types |
 |---|---|
-| Rust | code (code folders); `txt text md markdown typ`; `xlsx pptx ods odp html htm docx odt rtf` (the `docs` crate, each file read in a worker process of its own) |
-| Swift | `pdf`, `doc`, pictures, audio, video |
+| Rust | code (code folders); `txt text md markdown typ`; `xlsx pptx ods odp html htm docx odt rtf` (the `docs` crate, each file read in a worker process of its own); `pdf` (the PDF reader, below) |
+| Swift | `doc`, pictures, audio, video |
 
 The second Rust row moves to Swift as a whole when the setting `documentsEngine` is `swift` (Settings file; both engines plan
 again). A worker is the engine started as `extract <type>`: it is given the document as its open standard input (the indexer opened it without following a link and hashed it through a 64 KiB buffer, never holding it; a zip is read through `Read + Seek`, so a deck of 300 MB costs the worker a few MB), answers
@@ -56,7 +56,7 @@ leaves of its limit; a file that needs more than is left waits), and ends with i
 batch: `failed` with a short reason only for what the file itself makes a reader do (too much processor time, the whole
 memory cap, a crash), and pending, to be read later, for what the machine did.
 
-A PDF (when the Rust engine owns them, the shell's `pdfEngine` setting) is read the same way, by a second program next to the
+A PDF (the Rust engine owns them unless the shell's `pdfEngine` setting is `swift`; `rust` is the default, so the app does not depend on the Swift engine) is read the same way, by a second program next to the
 engine, `search-anything-pdf` (`search-anything-pdf <ms> <pdfium> <from> <to>`: the open file as standard input, one frame of
 the pages on standard output, 30 pages a step). It is the only program that loads PDFium, and so the only one signed with
 `scripts/pdf.entitlements` (library validation off, which a local signing identity needs to load a library of its own bundle);
@@ -73,7 +73,7 @@ Nothing is downloaded that the person didn't choose, and with nothing the app st
 | Model | Size | Adds | Needs |
 |---|---|---|---|
 | Text half (EmbeddingGemma 2) | 310 MB | "Find text by meaning": vectors for code, text, documents; the query's vector | |
-| Pictures half | 555 MB | "Find photos and scanned pages": the Swift engine (pictures, sound, video, `.doc`, PDFs by default) | text half |
+| Pictures half | 555 MB | "Find photos and scanned pages": the Swift engine (pictures, sound, video, `.doc`) | text half |
 | Qwen3.5-2B | 1.3 GB | "Summaries and document descriptions" | text half |
 
 New installs have the two search halves on, as before, and the 1.3 GB model off; an install keeps what it has; flipping a switch
@@ -82,7 +82,7 @@ of them, one at a time, resumed, checked by size and SHA-256 before a file gets 
 
 **Basic mode** (the text half off): the Rust engine writes the words of everything it owns and leaves the vectors owed; search
 matches words. The Swift engine needs both halves and is not started without them, so pictures, sound, video and `.doc` are not
-indexed, nor PDFs while `pdfEngine` is `swift` (the default) nor Office files while `documentsEngine` is `swift`: the page says
+indexed, nor PDFs while `pdfEngine` is `swift` (not the default) nor Office files while `documentsEngine` is `swift`: the page says
 which model brings them in.
 
 ### Crates (`rust/`)

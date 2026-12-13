@@ -228,7 +228,7 @@ function renderDescribe() {
   }
 }
 
-/// The "Read PDFs with the new engine (test)" switch: on when the saved PDF engine is "rust".
+/// The "Read PDFs with the new engine" switch: on when the saved PDF engine is "rust", which a settings file without the key means.
 function renderPdf() {
   $("pdf-rust").checked = info.pdfEngine === "rust";
 }

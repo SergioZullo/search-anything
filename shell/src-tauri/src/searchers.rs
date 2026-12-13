@@ -353,6 +353,7 @@ mod tests {
     #[test]
     fn the_picture_of_a_page_of_a_pdf_the_swift_engine_reads_is_asked_of_the_swift_engine() {
         let both = searchers(stand_in("r", MD, "0", false), stand_in("s", PDF, "0", false), 5);
+        both.folders.lock().unwrap().pdf = crate::settings::PdfEngine::Swift;
         let reply = run(both.ask(json!({"op": "render", "path": "/a/y.pdf", "kind": "pdf", "loc": 3, "pixels": 1024}))).unwrap();
         assert_eq!(reply["op"], "render");
         assert!(both.swift.is_running() && !both.rust.is_running());

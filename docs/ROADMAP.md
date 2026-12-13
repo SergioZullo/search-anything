@@ -111,7 +111,7 @@ and a memory cap inside the indexing budget.
       `swift`. Unticked until the oracle and the evals are run
 - [ ] B. docx, odt, rtf (.doc on the Mac): the portable readers differ from Cocoa's text on the Mac, an intended difference
       shown with evals before and after. Built 2026-12-13 as A is; `.doc` stays with Swift. Unticked until the evals are run
-- [ ] C. PDF, all or nothing: PDFium (pinned chromium/8086) for text, titles and renders; pages in the index; scanned and
+- [ ] C. PDF (read by the Rust engine by default since 2026-12-13, the owner's decision: the app must not depend on Swift; `pdfEngine` = `swift` still gives them back), all or nothing: PDFium (pinned chromium/8086) for text, titles and renders; pages in the index; scanned and
       garbled pages embedded as pictures (the model's image half, measured against the memory limit first); Apple Vision OCR
       on the Mac; per-kind scoring as Swift does
 - [ ] D. A level that describes documents and pages with Qwen3.5-2B and its vision file: off by default, downloaded only

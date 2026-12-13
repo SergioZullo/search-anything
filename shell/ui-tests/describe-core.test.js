@@ -51,7 +51,7 @@ test("the PDF switch sits after the describe switch, with the wording from the b
   const folders = HTML.slice(HTML.indexOf('id="folders"'), HTML.indexOf('id="filters"'));
   assert.ok(folders.indexOf('id="pdf-rust"') > folders.indexOf('id="describe-documents"'), "after the describe switch");
   assert.match(folders, /<input type="checkbox" id="pdf-rust">/);
-  assert.match(folders, /<span class="name">Read PDFs with the new engine \(test\)<\/span>/);
+  assert.match(folders, /<span class="name">Read PDFs with the new engine<\/span>/);
   assert.match(folders, /<span class="info">Faster and lighter; scanned pages are found by their text, not as pictures\.<\/span>/);
 });
 

@@ -63,9 +63,9 @@ pub struct Settings {
     /// gives them back to the original engine. In the settings file as `documentsEngine`. No control for it yet; it would
     /// sit in Settings → Folders, beside the file types to leave out, and call `set_documents_engine`.
     pub documents_engine: DocumentsEngine,
-    /// Which engine reads PDFs: "swift" (the default: the original engine, which also embeds the pictures of pages) or
-    /// "rust" (the Rust engine reads their words, with the Mac's OCR for scans). In the settings file as `pdfEngine`. No
-    /// control for it yet; it would sit beside `documentsEngine` and call `set_pdf_engine`.
+    /// Which engine reads PDFs: "rust" (the default: the Rust engine reads their words, with the Mac's OCR for scans)
+    /// or "swift" (the original engine, which also embeds the pictures of pages). In the settings file as `pdfEngine`; a
+    /// file without the key gets Rust. The switch in Settings → Folders calls `set_pdf_engine`.
     pub pdf_engine: PdfEngine,
     /// Write a short description of each document the Rust engine reads, with the small language model of the code folders'
     /// descriptions (the same 1.3 GB file: fetched once, only when this or a code folder's descriptions are switched on).
@@ -117,8 +117,9 @@ pub enum DocumentsEngine {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PdfEngine {
-    #[default]
     Swift,
+    /// The default (the owner's decision, 2026-12-13): the app must not depend on the Swift engine to read PDFs.
+    #[default]
     Rust,
 }
 
