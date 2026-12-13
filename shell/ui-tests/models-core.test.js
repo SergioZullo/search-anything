@@ -32,7 +32,7 @@ test("each state has a line, and only a stopped or failed download offers anothe
 
 test("a model that is switched off and still on disk says what it takes and that nothing was deleted", () => {
   const status = core.modelStatus(item({ on: false, state: "ready" }));
-  assert.match(status.text, /Downloaded, switched off\. Using 310 MB of disk space\./);
+  assert.match(status.text, /Downloaded, switched off\. The file is 310 MB\./);
 });
 
 test("one that is not downloaded says what switching it on costs", () => {

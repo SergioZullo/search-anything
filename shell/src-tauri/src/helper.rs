@@ -45,7 +45,7 @@ impl Helper {
             Engine::Swift => (options.helper.clone(), options.index.clone(), None),
             Engine::Rust => (options.engine.clone(), crate::options::text_index(&options.index), Some(options.pdfium.clone())),
         };
-        Helper { program, index, models: options.models.folder.clone(), processor_only, pdfium }
+        Helper { program, index, models: options.own_models.clone(), processor_only, pdfium }
     }
 
     pub fn program(&self) -> &std::path::Path {

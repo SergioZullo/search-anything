@@ -17,7 +17,7 @@ function modelStatus(item) {
     case "failed":
       return { text: `Couldn't be downloaded: ${item.why || "try again"}`, retry: true, tone: "problem" };
     case "ready":
-      return { text: item.on ? "Ready" : `Downloaded, switched off. Using ${item.size} of disk space.`, retry: false, tone: "" };
+      return { text: item.on ? "Ready" : `Downloaded, switched off. The file is ${item.size}.`, retry: false, tone: "" };
     default:
       // Not here. On means a download that stopped before it was whole; off means nothing was asked.
       return item.on

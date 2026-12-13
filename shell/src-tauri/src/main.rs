@@ -124,7 +124,8 @@ struct Shell {
     search_thread: Ordered<Option<std::thread::JoinHandle<()>>>,
     /// One start of the search model's download at a time (`start_search_download`).
     search_start: Ordered<()>,
-    /// DigUp's Models folder is being looked at for a descriptions' model to take a copy of: no download of it starts yet.
+    /// DigUp's Models folder is being looked at for model files to take into ours (`adopt_digups_models`): no download starts
+    /// yet, so that nothing is fetched that is already on this computer.
     adopting: AtomicBool,
     search_progress: Ordered<model_choices::SearchProgress>,
     /// A download is running (either): the next waits for it, so that there is one at a time (models::Turn).
@@ -241,7 +242,7 @@ impl Shell {
     /// The descriptions' model as the window shows it. A file in the models folder that is whole counts as ready.
     fn purpose_model_state(&self) -> Value {
         let state = self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if state["state"] == "none" && models::present(pin_folder(&self.options, models::Id::Purpose), models::purpose()).is_some() {
+        if state["state"] == "none" && models::present(&self.options.own_models, models::purpose()).is_some() {
             return json!({"state": "ready"});
         }
         state
@@ -252,7 +253,7 @@ impl Shell {
     fn verified_purpose_model(&self) -> Option<PathBuf> {
         // The descriptions' model is kept in the app's own folder, even when the search model is DigUp's (only read), or used
         // in place from DigUp's when that is where an earlier version put it.
-        let folder = pin_folder(&self.options, models::Id::Purpose);
+        let folder = &self.options.own_models;
         models::present(folder, models::purpose())?;
         // Not stoppable: this is called off the page's thread, as `verified` was.
         let (found, why) = match models::verify(folder, models::purpose(), &AtomicBool::new(false)) {
@@ -287,7 +288,7 @@ impl Shell {
     /// The folder the helpers are told to read models from: the models folder, or while the search model is off an empty
     /// place, because the engines find a model only by its file there and the file is kept (DECISIONS 17).
     fn used_models(&self) -> PathBuf {
-        used_models_folder(self.model_wants(), &self.options.models.folder)
+        used_models_folder(self.model_wants(), &self.options.own_models)
     }
 
     /// The Rust engine's filters and limits are files beside the settings (never in the index folder).
@@ -449,11 +450,10 @@ fn on_disk(folder: &Path) -> model_choices::OnDisk {
     model_choices::OnDisk { text: has(models::Id::Text), media: has(models::Id::Media), purpose: has(models::Id::Purpose) }
 }
 
-/// What is on disk of each model: the search halves in the models folder (maybe DigUp's), the descriptions' model where
-/// `pin_folder` says.
+/// What is on disk of each model, in the app's own models folder.
 fn on_disk_in(options: &Options) -> model_choices::OnDisk {
-    let search = on_disk(&options.models.folder);
-    model_choices::OnDisk { purpose: models::present(pin_folder(options, models::Id::Purpose), models::purpose()).is_some(), ..search }
+    let search = on_disk(&options.own_models);
+    model_choices::OnDisk { purpose: models::present(&options.own_models, models::purpose()).is_some(), ..search }
 }
 
 /// Something that needs the descriptions' model is switched on (the documents', or a code folder's method descriptions).
@@ -1245,7 +1245,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     // The search model switched off: the searchers are told to look for it where none is (see `used_models_folder`).
     let used = used_models_folder(
         model_choices::wants(&settings.models, on_disk_in(&options), model_choices::dependents_want_purpose(&settings)),
-        &options.models.folder,
+        &options.own_models,
     );
     let rust_search = SearchService::new(
         Helper::for_engine(&options, Engine::Rust, settings.processor_only).in_models(used.clone()).launch(rust_args, logs.join("engine-search.log"), false),
@@ -1393,13 +1393,9 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         warm.swift_files.store(warm.status.lock().unwrap().engine_files(Engine::Swift), Ordering::Relaxed);
         changed(&counted);
     });
-    // What the person chose to have (Settings → Models) is fetched, or said to be here: DigUp's borrowed files are only read.
-    // Off this thread, as the first state was: it says it with the app's other start-up news, after setup has returned.
-    {
-        let handle = handle.clone();
-        std::thread::spawn(move || start_search_download(&handle));
-    }
-    adopt_digups_purpose_model(&handle);
+    // What a copy of DigUp's has of the models is taken into ours first; then what the person chose to have (Settings → Models)
+    // is fetched, or said to be here. Off this thread: it says it with the app's other start-up news, after setup has returned.
+    adopt_digups_models(&handle);
     if !shell.folders().is_empty() || !shell.code_folders().is_empty() {
         watch_folders(&handle);
     } else {
@@ -1738,13 +1734,13 @@ fn discard_unwanted_purpose_download(shell: &Shell) {
 /// same lock as `discard_unwanted_purpose_download`.
 fn fetch_purpose_model_if_wanted(app: &AppHandle, only_if_absent: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    // Not before DigUp's folder has been looked at (`adopt_digups_purpose_model`, which asks again when it is done).
+    // Not before DigUp's folder has been looked at (`adopt_digups_models`, which asks again when it is done).
     if shell.adopting.load(Ordering::SeqCst) {
         return;
     }
     let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let wanted = purpose_wanted(&shell.settings, &shell.options);
-    if wanted && (!only_if_absent || models::present(pin_folder(&shell.options, models::Id::Purpose), models::purpose()).is_none()) {
+    if wanted && (!only_if_absent || models::present(&shell.options.own_models, models::purpose()).is_none()) {
         fetch_purpose_model(app);
     }
 }
@@ -2125,9 +2121,7 @@ fn storage(shell: &Shell) -> Value {
         "index": index.display().to_string(),
         "indexBytes": documents,
         "codeBytes": code,
-        "models": shell.options.models.folder.display().to_string(),
-        // DigUp's own model files, read where they are: nothing was downloaded for this app.
-        "modelsBorrowed": shell.options.models.borrowed,
+        "models": shell.options.own_models.display().to_string(),
     })
 }
 
@@ -2487,7 +2481,7 @@ fn resume_purpose_model(app: &AppHandle) {
 /// engine gets it (a new config) when it is whole.
 fn fetch_purpose_model(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let folder = pin_folder(&shell.options, models::Id::Purpose).to_path_buf();
+    let folder = shell.options.own_models.clone();
     {
         let mut state = shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(state["state"].as_str(), Some("downloading" | "checking" | "queued")) {
@@ -2584,12 +2578,11 @@ fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
 /// Swift engine can't run.
 fn models_view(shell: &Shell) -> Value {
     let wants = shell.model_wants();
-    let folder = &shell.options.models.folder;
+    let folder = &shell.options.own_models;
     let there = on_disk_in(&shell.options);
     let progress = shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let running = shell.search_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|thread| !thread.is_finished());
     let purpose = shell.purpose_model_state();
-    let borrowed = shell.options.models.borrowed;
     let items: Vec<Value> = models::TABLE
         .iter()
         .map(|pin| {
@@ -2615,9 +2608,9 @@ fn models_view(shell: &Shell) -> Value {
                 "on": on, "present": present, "state": shown.state, "bytes": shown.bytes, "why": shown.why, "problem": shown.problem,
                 "needs": pin.requires.map(|id| models::pin(id).title),
                 "needsId": pin.requires.map(models::Id::key),
-                // A file (or what a download left of one) may be deleted when nothing uses it, and only from the app's own folder:
-                // DigUp's search model is only read, the descriptions' model is always ours.
-                "canDelete": (present || has_part(pin_folder(&shell.options, pin.id), pin)) && check_delete(&shell.options, pin.id, on).is_ok(),
+                // A file (or what a download left of one) may be deleted when nothing uses it. A link to another program's copy
+                // is ours to remove: that takes our name for the file away and leaves the other's alone.
+                "canDelete": (present || has_part(&shell.options.own_models, pin)) && check_delete(&shell.options, pin.id, on).is_ok(),
             })
         })
         .collect();
@@ -2630,7 +2623,7 @@ fn models_view(shell: &Shell) -> Value {
         })
         .collect();
     json!({
-        "folder": folder.display().to_string(), "borrowed": borrowed, "items": items, "left": left,
+        "folder": folder.display().to_string(), "items": items, "left": left,
         // Nothing chosen: only the words in files are searched.
         "basic": !wants.text,
     })
@@ -2641,67 +2634,65 @@ fn emit_models(app: &AppHandle) {
     let _ = app.emit("models", models_view(&shell));
 }
 
-/// The folder a model is kept in: the search halves where the search model is (maybe DigUp's, read only); the descriptions'
-/// model always in the app's own, whatever DigUp's folder holds (a copy there is adopted into ours, see below).
-fn pin_folder(options: &Options, id: models::Id) -> &Path {
-    if id == models::Id::Purpose { &options.own_models } else { &options.models.folder }
-}
-
-/// Once, off the page's thread, before any download of the descriptions' model may start: when ours has none and DigUp's
-/// Models folder has one that passes the pinned SHA-256 (an earlier version wrote it there), a hard link to it, or failing
-/// that a copy, is made in OUR folder (`models::adopt_from`). DigUp's folder is only read. Afterwards the model is always
-/// ours. `adopting` holds the downloads back until this is done, and they are asked again at its end.
-fn adopt_digups_purpose_model(app: &AppHandle) {
-    let shell = app.state::<Arc<Shell>>().inner().clone();
-    let pin = models::purpose();
-    let theirs = shell.options.digup_models.clone().filter(|theirs| {
-        models::present(&shell.options.own_models, pin).is_none() && models::present(theirs, pin).is_some()
-    });
-    let Some(theirs) = theirs else {
-        shell.adopting.store(false, Ordering::SeqCst);
-        return;
-    };
+/// Once, off the page's thread, before any download may start: every model file of the pins table that ours lacks and DigUp's
+/// Models folder has, and that the person has not switched off, is taken into OUR folder by `models::adopt_from`: a hard link
+/// when that can be made (no space used, nothing fetched), else a copy, either one only after the file there has passed its
+/// pinned SHA-256. DigUp's folder is only read. Afterwards the models are always ours: engines, downloads, Delete. A file that
+/// is not the pinned model is not taken, and is downloaded as if it weren't there. `adopting` holds the downloads back until
+/// this is done; at its end what was taken is applied (`models_applied`), or the downloads are asked for as chosen.
+fn adopt_digups_models(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let shell = app.state::<Arc<Shell>>().inner().clone();
-        // One pass over the file (1.3 GB) to check it, read only, on this thread.
-        let result = models::adopt_from(&theirs, &shell.options.own_models, pin, &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
-        if let models::Adopted::Failed(why) = &result {
-            eprintln!("digup-shell: the descriptions' model in DigUp's folder wasn't taken: {why}");
-        }
+        let taken = take_digups_models(&shell);
         shell.adopting.store(false, Ordering::SeqCst);
-        if matches!(result, models::Adopted::Linked | models::Adopted::Copied) {
+        if taken {
             models_applied(&app);
         } else {
+            start_search_download(&app);
             fetch_purpose_model_if_wanted(&app, true);
         }
     });
 }
 
-/// Leaves the mark that our models folder is in use (`places::choose_models`), unless the search model is DigUp's (borrowed):
-/// then our folder is not the one it reads, and a mark would turn the next start from it to an empty folder. A failure is said.
-fn mark_chosen(shell: &Shell) {
-    if shell.options.models.borrowed {
-        return;
-    }
-    if let Err(error) = places::mark_chosen(&shell.options.own_models) {
-        eprintln!("digup-shell: can't mark {} as in use: {error}", shell.options.own_models.display());
-    }
+/// The pinned files to take: those ours lacks and `theirs` has by size, of the models the person has not switched off (a model
+/// that was deleted, or kept apart, is not brought back: the folder is theirs from then on). The descriptions' model follows the
+/// text half, as everywhere (`model_choices::wants`).
+fn digups_to_take(theirs: &Path, own: &Path, wants: model_choices::Wants, choices: &settings::ModelChoices) -> Vec<&'static models::Pin> {
+    models::TABLE
+        .iter()
+        .filter(|pin| match pin.id {
+            models::Id::Purpose => wants.text && choices.purpose != Some(false),
+            id => wants.get(id),
+        })
+        .filter(|pin| models::present(own, pin).is_none() && models::present(theirs, pin).is_some())
+        .collect()
 }
 
-/// Whether Delete may remove `id`'s files: not DigUp's (by path, with links resolved: a link is refused whatever it points
-/// to), not while it is switched on. Gives the folder they are in.
+/// Whether anything was taken.
+fn take_digups_models(shell: &Shell) -> bool {
+    let Some(theirs) = shell.options.digup_models.as_deref() else {
+        return false;
+    };
+    let choices = shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).models;
+    let pins = digups_to_take(theirs, &shell.options.own_models, shell.model_wants(), &choices);
+    // The check of each file is one read of all of it (865 MB and 1.3 GB), read only, on this thread.
+    let done = models::adopt_all(theirs, &shell.options.own_models, &pins, &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
+    for (id, result) in &done {
+        match result {
+            models::Adopted::Failed(why) => eprintln!("digup-shell: {} wasn't taken from the other copy: {why}", models::pin(*id).file),
+            models::Adopted::NotTheModel => eprintln!("digup-shell: {} in the other copy isn't the pinned model: not taken", models::pin(*id).file),
+            _ => {}
+        }
+    }
+    done.iter().any(|(_, result)| matches!(result, models::Adopted::Linked | models::Adopted::Copied))
+}
+
+/// Whether Delete may remove `id`'s files: not through a symbolic link, not while it is switched on. Gives the folder they are
+/// in. A model that was taken from DigUp's is a second name for its file: removing ours leaves theirs as it is.
 fn check_delete(options: &Options, id: models::Id, wanted: bool) -> Result<PathBuf, String> {
     let pin = models::pin(id);
-    let digups = || format!("“{}” is DigUp's file, which RayDex only reads, so it can't be deleted here.", pin.title);
-    if options.models.borrowed && id != models::Id::Purpose {
-        return Err("These models are DigUp's, which RayDex only reads, so they can't be deleted here.".to_string());
-    }
-    let folder = pin_folder(options, id).to_path_buf();
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !real(&folder).starts_with(real(&options.own_models)) {
-        return Err(digups());
-    }
+    let folder = options.own_models.clone();
     if folder.join(pin.file).symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!("“{}” is a link, which RayDex won't delete. Remove it yourself.", pin.title));
     }
@@ -2731,10 +2722,14 @@ fn remove_partial_files(folder: &Path, pin: &models::Pin) {
 /// the state (`model_event`). What a half that is no longer chosen had fetched goes; a whole file stays.
 fn start_search_download(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
+    // Not before DigUp's folder has been looked at (`adopt_digups_models`, which asks again when it is done).
+    if shell.adopting.load(Ordering::SeqCst) {
+        return;
+    }
     // One start at a time: two that overlapped could each begin a run and one would lose its stop flag.
     let starting = shell.search_start.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let wants = shell.model_wants();
-    let folder = shell.options.models.folder.clone();
+    let folder = shell.options.own_models.clone();
     // A half switched off keeps what it had fetched, as it keeps a whole file: only the delete command removes either.
     let missing: Vec<models::Id> =
         models::SEARCH_HALVES.into_iter().filter(|id| wants.get(*id) && models::present(&folder, models::pin(*id)).is_none()).collect();
@@ -2742,9 +2737,8 @@ fn start_search_download(app: &AppHandle) {
     // What it was started for and is not here yet: a half that has arrived since is no longer what it is fetching.
     let target: Vec<models::Id> = shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).target.iter()
         .copied().filter(|id| models::present(&folder, models::pin(*id)).is_none()).collect();
-    // DigUp's folder is only read, and holds both halves: nothing is fetched into it. And a download that is fetching just
-    // what is missing is not stopped for a change of something else.
-    let plan = model_choices::plan_search_download(&missing, shell.options.models.borrowed, running.then_some(target.as_slice()));
+    // A download that is fetching just what is missing is not stopped for a change of something else.
+    let plan = model_choices::plan_search_download(&missing, running.then_some(target.as_slice()));
     if plan == model_choices::Plan::Keep {
         drop(starting);
         emit_models(app);
@@ -2893,9 +2887,6 @@ fn models_info(shell: State<'_, Arc<Shell>>) -> Value {
 fn set_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String, on: bool) -> Result<Value, String> {
     let id = models::Id::from_key(&id).ok_or_else(|| format!("{id} isn't a model"))?;
     let there = on_disk_in(&shell.options);
-    if on && shell.options.models.borrowed && id != models::Id::Purpose && !there.get(id) {
-        return Err("This model is DigUp's, which RayDex only reads, so it can't be downloaded here.".to_string());
-    }
     // Saved first: the choices in memory change only if the file did.
     let changes = shell.update_settings_if_changed(|settings| {
         let before = settings.models;
@@ -2903,16 +2894,13 @@ fn set_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String, on: bool)
         let changed = settings.models != before;
         Ok((changes, changed))
     })?;
-    // From now on the folder is the person's own: it is not given up for DigUp's if a file of it is deleted.
-    mark_chosen(&shell);
     if !changes.is_empty() {
         models_applied(&app);
     }
     Ok(models_view(&shell))
 }
 
-/// Settings → Models: the file of a model that is switched off, deleted to give its space back. Only when nothing wants it,
-/// and never in DigUp's folder.
+/// Settings → Models: the file of a model that is switched off, deleted to give its space back. Only when nothing wants it.
 #[tauri::command]
 async fn delete_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String) -> Result<Value, String> {
     let id = models::Id::from_key(&id).ok_or_else(|| format!("{id} isn't a model"))?;
@@ -2935,7 +2923,6 @@ fn delete_model_now(app: &AppHandle, shell: &Arc<Shell>, id: models::Id) -> Resu
         return Err("Another model is downloading. Try again when it has finished, or switch it off.".to_string());
     };
     check_delete(&shell.options, id, shell.model_wants().get(id))?;
-    mark_chosen(shell);
     remove_partial_files(&folder, pin);
     match std::fs::remove_file(folder.join(pin.file)) {
         Ok(()) => {}
@@ -4085,95 +4072,107 @@ mod tests {
         crate::model_choices::wants(&settings.models, super::on_disk(folder), crate::model_choices::dependents_want_purpose(&settings))
     }
 
-    #[test]
-    fn the_descriptions_model_is_kept_in_our_own_folder_when_the_search_model_is_digups() {
-        use crate::models::Id::{Media, Purpose, Text};
-        let digup = models_folder("borrowed-digup", &[Text, Media, Purpose]);
-        let ours = models_folder("borrowed-ours", &[]);
+    fn options_with(digup: &Path, ours: &Path) -> crate::options::Options {
         let mut options = crate::options::Options::parse(
             ["--index", "i", "--models", "m"].map(String::from),
             crate::places::Os::Linux,
             &crate::places::Env::default(),
         )
         .unwrap();
-        options.models = crate::places::Models { folder: digup.0.clone(), borrowed: true };
-        options.own_models = ours.0.clone();
-        // A model file in DigUp's folder under the descriptions' name is not ours: only our own folder is looked in.
-        assert_eq!(super::on_disk_in(&options), crate::model_choices::Wants { text: true, media: true, purpose: false });
-        let with_ours = models_folder("borrowed-ours-has", &[Purpose]);
-        options.own_models = with_ours.0.clone();
-        assert!(super::on_disk_in(&options).purpose);
-        assert_eq!(super::pin_folder(&options, Purpose), with_ours.0);
-        assert_eq!(super::pin_folder(&options, Text), digup.0);
-    }
-
-    fn options_with(digup: &Path, ours: &Path, borrowed: bool) -> crate::options::Options {
-        let mut options = crate::options::Options::parse(
-            ["--index", "i", "--models", "m"].map(String::from),
-            crate::places::Os::Linux,
-            &crate::places::Env::default(),
-        )
-        .unwrap();
-        options.models = crate::places::Models { folder: if borrowed { digup.to_path_buf() } else { ours.to_path_buf() }, borrowed };
         options.own_models = ours.to_path_buf();
         options.digup_models = Some(digup.to_path_buf());
         options
     }
 
     #[test]
-    fn the_descriptions_model_is_always_looked_for_in_our_folder_never_in_digups() {
-        use crate::models::Id::{Purpose, Text};
-        let digup = models_folder("never-digup", &[Text, Purpose]);
-        let ours = models_folder("never-ours", &[]);
-        let options = options_with(&digup.0, &ours.0, true);
-        assert_eq!(super::pin_folder(&options, Purpose), ours.0);
-        assert!(!super::on_disk_in(&options).purpose, "a copy in DigUp's folder is not ours until it is adopted");
-        assert_eq!(super::pin_folder(&options, Text), digup.0);
+    fn an_install_that_borrowed_digups_models_finds_none_in_its_own_folder_until_they_are_taken() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let digup = models_folder("upgrade-digup", &[Text, Media, Purpose]);
+        let ours = models_folder("upgrade-ours", &[]);
+        let options = options_with(&digup.0, &ours.0);
+        // Nothing of DigUp's counts as ours; only our folder is looked in, for every model.
+        assert_eq!(super::on_disk_in(&options), crate::model_choices::Wants { text: false, media: false, purpose: false });
+        let all = crate::model_choices::Wants { text: true, media: true, purpose: true };
+        let none = crate::settings::ModelChoices::default();
+        let ids = |pins: Vec<&crate::models::Pin>| pins.into_iter().map(|pin| pin.id).collect::<Vec<_>>();
+        // A settings file from the borrowing days (no choice made): all three are taken.
+        assert_eq!(ids(super::digups_to_take(&digup.0, &ours.0, all, &none)), [Text, Media, Purpose]);
     }
 
     #[test]
-    fn delete_refuses_digups_files_links_and_a_model_that_is_on_and_gives_our_folder_otherwise() {
-        use crate::models::Id::{Media, Purpose};
-        let digup = models_folder("del-digup", &[Media, Purpose]);
-        let ours = models_folder("del-ours", &[Purpose]);
-        let borrowed = options_with(&digup.0, &ours.0, true);
-        let refused = super::check_delete(&borrowed, Media, false).unwrap_err();
-        assert!(refused.contains("DigUp's"), "{refused}");
-        // The descriptions' model is ours even then.
-        assert_eq!(super::check_delete(&borrowed, Purpose, false).unwrap(), ours.0);
-        assert!(super::check_delete(&borrowed, Purpose, true).unwrap_err().contains("switched on"));
-        // Our models folder reached through a link into DigUp's: refused by path after links are resolved.
-        #[cfg(unix)]
-        {
-            let elsewhere = Scratch::new("del-elsewhere");
-            let linked = elsewhere.0.join("through");
-            std::os::unix::fs::symlink(&digup.0, &linked).unwrap();
-            let mut sneaky = options_with(&digup.0, &ours.0, false);
-            sneaky.models.folder = linked;
-            assert!(super::check_delete(&sneaky, Media, false).unwrap_err().contains("DigUp's"));
+    fn what_ours_has_or_the_person_switched_off_is_not_taken_from_digups_folder() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let digup = models_folder("take-digup", &[Text, Media, Purpose]);
+        let ours = models_folder("take-ours", &[Text]);
+        let ids = |pins: Vec<&crate::models::Pin>| pins.into_iter().map(|pin| pin.id).collect::<Vec<_>>();
+        let all = crate::model_choices::Wants { text: true, media: true, purpose: true };
+        let none = crate::settings::ModelChoices::default();
+        assert_eq!(ids(super::digups_to_take(&digup.0, &ours.0, all, &none)), [Media, Purpose], "ours has the text half");
+        let off = crate::model_choices::Wants { media: false, ..all };
+        assert_eq!(ids(super::digups_to_take(&digup.0, &ours.0, off, &none)), [Purpose], "pictures switched off and deleted: not brought back");
+        let purpose_off = crate::settings::ModelChoices { purpose: Some(false), ..none };
+        assert_eq!(ids(super::digups_to_take(&digup.0, &ours.0, all, &purpose_off)), [Media]);
+        let text_off = crate::model_choices::Wants { text: false, media: false, purpose: false };
+        assert!(super::digups_to_take(&digup.0, &ours.0, text_off, &none).is_empty(), "the search model off: nothing");
+        let lacking = models_folder("take-lacking", &[Media]);
+        assert_eq!(ids(super::digups_to_take(&lacking.0, &ours.0, all, &none)), [Media], "only what theirs has");
+    }
+
+    #[test]
+    fn delete_refuses_a_link_and_a_model_that_is_on_and_gives_our_folder_otherwise_for_every_model() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let digup = models_folder("del-digup", &[Text, Media, Purpose]);
+        let ours = models_folder("del-ours", &[]);
+        let options = options_with(&digup.0, &ours.0);
+        for id in [Text, Media, Purpose] {
+            assert_eq!(super::check_delete(&options, id, false).unwrap(), ours.0);
+            let on = super::check_delete(&options, id, true).unwrap_err();
+            assert!(on.contains("switched on") && !on.contains("DigUp"), "{on}");
         }
-        // A model that is itself a link is refused, not followed.
+        // A model that is itself a symbolic link is refused, not followed.
         #[cfg(unix)]
         {
             let file = ours.0.join(crate::models::pin(Media).file);
             std::os::unix::fs::symlink(digup.0.join(crate::models::pin(Media).file), &file).unwrap();
-            let own = options_with(&digup.0, &ours.0, false);
-            assert!(super::check_delete(&own, Media, false).unwrap_err().contains("link"));
+            let refused = super::check_delete(&options, Media, false).unwrap_err();
+            assert!(refused.contains("link") && !refused.contains("DigUp"), "{refused}");
         }
     }
 
     #[test]
-    fn a_borrowing_install_does_not_mark_our_folder_and_one_that_is_ours_does() {
-        use crate::models::Id::Text;
-        let digup = models_folder("mark-digup", &[Text]);
-        let ours = models_folder("mark-ours", &[]);
+    fn deleting_a_model_that_was_taken_by_a_hard_link_leaves_the_other_copy_as_it_was() {
+        use crate::models::Id::Media;
+        let digup = models_folder("hard-digup", &[Media]);
+        let ours = models_folder("hard-ours", &[]);
+        let name = crate::models::pin(Media).file;
+        fs::hard_link(digup.0.join(name), ours.0.join(name)).unwrap();
+        let before = fs::metadata(digup.0.join(name)).unwrap();
+        let options = options_with(&digup.0, &ours.0);
+        // A hard link is a plain file as far as Delete can tell: it is ours to remove.
+        let folder = super::check_delete(&options, Media, false).unwrap();
+        fs::remove_file(folder.join(name)).unwrap();
+        let after = fs::metadata(digup.0.join(name)).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
+        assert!(crate::models::present(&ours.0, crate::models::pin(Media)).is_none());
+    }
+
+    #[test]
+    fn the_search_model_is_taken_from_digups_folder_before_any_download_starts() {
         let source = include_str!("main.rs");
-        let from = source.find("fn mark_chosen(").unwrap();
-        let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
-        assert!(body.contains("if shell.options.models.borrowed"), "{body}");
-        assert!(body.contains("eprintln!"), "a failure is said");
-        // The same rule as the choice of folder: with nothing marked, a borrowing install starts borrowing again.
-        let _ = (digup, ours);
+        let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let body = |command: &str| {
+            let from = production.find(command).unwrap();
+            &production[from..from + production[from..].find("\n}\n").unwrap()]
+        };
+        assert!(body("fn start_search_download(").contains("shell.adopting.load("), "the search halves' download waits");
+        assert!(body("fn fetch_purpose_model_if_wanted(").contains("shell.adopting.load("), "the descriptions' download waits");
+        let adopt = body("fn adopt_digups_models(");
+        assert!(adopt.contains("std::thread::spawn"), "off the page's thread");
+        assert!(adopt.contains("adopting.store(false"), "and the downloads are let go when it is done");
+        assert!(body("fn take_digups_models(").contains("adopt_all("));
+        for gone in ["models.borrowed", "models.folder", "fn pin_folder(", "fn mark_chosen(", "choose_models("] {
+            assert!(!production.contains(gone), "{gone} is gone: the models folder is always ours");
+        }
     }
 
     #[test]
@@ -4316,29 +4315,21 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_downloaded_into_digups_folder_and_nothing_is_deleted_there() {
+    fn nothing_is_written_in_digups_folder_and_the_descriptions_model_is_fetched_into_ours() {
         let source = include_str!("main.rs");
-        for command in ["fn check_delete(", "fn start_search_download("] {
-            let from = source.find(command).unwrap();
-            let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
-            assert!(body.contains("models.borrowed"), "{command} does not look at whether the folder is DigUp's");
-        }
-        let now = source.find("fn delete_model_now(").unwrap();
-        assert!(source[now..now + source[now..].find("\n}\n").unwrap()].contains("check_delete("), "deleting asks first");
-        // Nothing that reads DigUp's folder for the descriptions' model can write: it is only `models::adopt_from`, with `theirs`.
         let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let now = production.find("fn delete_model_now(").unwrap();
+        assert!(production[now..now + production[now..].find("\n}\n").unwrap()].contains("check_delete("), "deleting asks first");
+        // The only code that looks at DigUp's folder is `digups_to_take` and `adopt_all`, which read it.
+        assert_eq!(production.matches("digup_models").count(), 1, "only `take_digups_models` names it");
         assert!(!production.contains("known_good") && !production.contains("purpose_is_digups"));
-        // The descriptions' model is kept in the app's own folder, so it can be fetched and deleted when the search model is
-        // DigUp's: what fetches it never looks at the models folder.
         let method = source.find("fn verified_purpose_model(").unwrap();
-        assert!(!source[method..method + source[method..].find("\n    }\n").unwrap()].contains("options.models.folder"));
+        assert!(!source[method..method + source[method..].find("\n    }\n").unwrap()].contains("options.digup_models"));
         for command in ["fn fetch_purpose_model(", "fn download_purpose_model("] {
             let from = source.find(command).unwrap();
             let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
-            assert!(!body.contains("options.models.folder"), "{command} reaches for the search model's folder");
+            assert!(!body.contains("digup_models"), "{command} reaches for DigUp's folder");
         }
-        let set = &source[source.find("fn set_model(").unwrap()..];
-        assert!(set[..set.find("\n}\n").unwrap()].contains("models.borrowed"));
     }
 
     /// Every command that changes what is chosen has the helpers, the downloads and indexing follow.

@@ -77,7 +77,7 @@ Nothing is downloaded that the person didn't choose, and with nothing the app st
 | Qwen3.5-2B | 1.3 GB | "Summaries and document descriptions" | text half |
 
 New installs have the two search halves on, as before, and the 1.3 GB model off; an install keeps what it has; flipping a switch
-is the only thing that writes a choice. Off never deletes (Delete… does, after asking), and switching the text half off leaves what uses the descriptions' model as it was: the engine waits for the model and keeps what it wrote. The descriptions' model is kept in RayDex's own folder even when the search model is DigUp's (read only). One downloader (`models.rs`) fetches all
+is the only thing that writes a choice. Off never deletes (Delete… does, after asking), and switching the text half off leaves what uses the descriptions' model as it was: the engine waits for the model and keeps what it wrote. All models are kept in RayDex's own folder. At start, before any download, the ones DigUp's Models folder has and ours lacks are hard-linked (else copied) into ours after their SHA-256 is checked; DigUp's folder is only read. One downloader (`models.rs`) fetches all
 of them, one at a time, resumed, checked by size and SHA-256 before a file gets its name.
 
 **Basic mode** (the text half off): the Rust engine writes the words of everything it owns and leaves the vectors owed; search

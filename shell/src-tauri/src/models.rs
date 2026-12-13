@@ -339,6 +339,14 @@ pub fn adopt_from(
     }
 }
 
+/// `adopt_from` for each of `pins`, one after the other (the check of a file is one read of all of it), in the order given.
+/// What each became is given with its id; one that failed does not hold the next back. Stops between files and inside a check.
+pub fn adopt_all(
+    theirs: &Path, own: &Path, pins: &[&Pin], stop: &AtomicBool, link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Vec<(Id, Adopted)> {
+    pins.iter().map(|pin| (pin.id, adopt_from(theirs, own, pin, stop, &link))).collect()
+}
+
 /// Notes that `file`, as it is now (size and modification time), has the sum that was asked for: a download works the sum out
 /// as its own check, so `verified` need not read 1.3 GB again to say the same.
 fn remember_verified(file: &Path, stop: &AtomicBool) {
@@ -1304,6 +1312,82 @@ mod tests {
         assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0);
         assert_eq!(std::fs::read(theirs.join("model.gguf")).unwrap(), b"abd");
         assert_eq!(std::fs::read_dir(&theirs.0).unwrap().count(), 1);
+    }
+
+    /// A pin of the table's shape that a file of `bytes` is the model of.
+    fn small_pin_named(id: Id, file: &'static str, bytes: u64, sha256: &'static str) -> Pin {
+        Pin { id, file, bytes, sha256, ..small_pin() }
+    }
+
+    /// Two small stand-ins for the search halves, and a DigUp-like folder holding both (their sums: sha256 of "abc" and "abd").
+    fn halves() -> (Pin, Pin) {
+        (small_pin_named(Id::Text, "text.gguf", 3, ABC), small_pin_named(Id::Media, "media.gguf", 3, ABC))
+    }
+
+    fn mtimes(folder: &Path) -> Vec<(std::ffi::OsString, std::time::SystemTime, Vec<u8>)> {
+        let mut all: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), e.metadata().unwrap().modified().unwrap(), std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn both_search_halves_are_linked_into_ours_and_theirs_stay_byte_identical_with_the_same_mtime() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("all-link-theirs"), temp("all-link-own"));
+        let (text, media) = halves();
+        std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
+        std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
+        let before = mtimes(&theirs);
+        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
+        assert_eq!(done, vec![(Id::Text, Adopted::Linked), (Id::Media, Adopted::Linked)]);
+        assert_eq!(std::fs::read(own.join("text.gguf")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(own.join("media.gguf")).unwrap(), b"abc");
+        assert_eq!(mtimes(&theirs), before);
+    }
+
+    #[test]
+    fn both_search_halves_are_copied_when_linking_fails_and_theirs_stay_byte_identical_with_the_same_mtime() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("all-copy-theirs"), temp("all-copy-own"));
+        let (text, media) = halves();
+        std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
+        std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
+        let before = mtimes(&theirs);
+        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |_, _| Err(std::io::Error::other("another volume")));
+        assert_eq!(done, vec![(Id::Text, Adopted::Copied), (Id::Media, Adopted::Copied)]);
+        assert_eq!(std::fs::read(own.join("media.gguf")).unwrap(), b"abc");
+        assert_eq!(mtimes(&theirs), before);
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 2, "no `.adopt` copy is left");
+    }
+
+    #[test]
+    fn a_corrupt_half_is_not_adopted_and_the_other_still_is() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("all-bad-theirs"), temp("all-bad-own"));
+        let (text, media) = halves();
+        std::fs::write(theirs.join("text.gguf"), b"abd").unwrap();
+        std::fs::write(theirs.join("media.gguf"), b"abc").unwrap();
+        let done = adopt_all(&theirs, &own, &[&text, &media], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to));
+        assert_eq!(done, vec![(Id::Text, Adopted::NotTheModel), (Id::Media, Adopted::Linked)]);
+        assert!(present(&own, &text).is_none(), "so the shell downloads it");
+        assert!(present(&own, &media).is_some());
+    }
+
+    #[test]
+    fn deleting_our_link_leaves_the_file_in_theirs() {
+        let _turn = take_turn();
+        let (theirs, own) = (temp("all-del-theirs"), temp("all-del-own"));
+        let (text, _) = halves();
+        std::fs::write(theirs.join("text.gguf"), b"abc").unwrap();
+        assert_eq!(adopt_all(&theirs, &own, &[&text], &AtomicBool::new(false), |from, to| std::fs::hard_link(from, to))[0].1, Adopted::Linked);
+        std::fs::remove_file(own.join("text.gguf")).unwrap();
+        assert_eq!(std::fs::read(theirs.join("text.gguf")).unwrap(), b"abc");
     }
 
     #[test]

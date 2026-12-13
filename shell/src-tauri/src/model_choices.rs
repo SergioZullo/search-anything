@@ -130,8 +130,7 @@ pub fn left_out(wants: Wants, owners: Owners) -> Vec<Left> {
 /// What `start_search_download` does, as the halves that are chosen and missing say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// Nothing to fetch (everything chosen is here, or nothing is chosen, or the folder is DigUp's and only read): a download
-    /// that is running is stopped.
+    /// Nothing to fetch (everything chosen is here, or nothing is chosen): a download that is running is stopped.
     Nothing,
     /// The one running is fetching just these: left alone, so that an unrelated change of choice doesn't cost it a restart.
     Keep,
@@ -140,8 +139,8 @@ pub enum Plan {
 }
 
 /// `missing`: the chosen halves that are not here. `running`: what the download that is running now was started for.
-pub fn plan_search_download(missing: &[Id], borrowed: bool, running: Option<&[Id]>) -> Plan {
-    if missing.is_empty() || borrowed {
+pub fn plan_search_download(missing: &[Id], running: Option<&[Id]>) -> Plan {
+    if missing.is_empty() {
         Plan::Nothing
     } else if running == Some(missing) {
         Plan::Keep
@@ -373,10 +372,9 @@ mod tests {
     #[test]
     fn a_running_download_is_left_alone_when_an_unrelated_choice_changes() {
         let both = [Id::Text, Id::Media];
-        assert_eq!(plan_search_download(&both, false, Some(&both)), Plan::Keep);
-        assert_eq!(plan_search_download(&both, false, None), Plan::Start, "nothing running");
-        assert_eq!(plan_search_download(&[Id::Text], false, Some(&both)), Plan::Start, "its own want changed");
-        assert_eq!(plan_search_download(&[], false, Some(&both)), Plan::Nothing, "everything it was fetching is no longer wanted");
-        assert_eq!(plan_search_download(&both, true, None), Plan::Nothing, "DigUp's folder is only read");
+        assert_eq!(plan_search_download(&both, Some(&both)), Plan::Keep);
+        assert_eq!(plan_search_download(&both, None), Plan::Start, "nothing running");
+        assert_eq!(plan_search_download(&[Id::Text], Some(&both)), Plan::Start, "its own want changed");
+        assert_eq!(plan_search_download(&[], Some(&both)), Plan::Nothing, "everything it was fetching is no longer wanted");
     }
 }
