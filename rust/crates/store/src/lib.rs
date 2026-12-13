@@ -32,6 +32,7 @@ mod lock;
 mod reader;
 mod scan;
 mod schema;
+mod together;
 mod types;
 mod vecfile;
 mod writer;
@@ -40,6 +41,7 @@ pub use error::{Error, Result};
 pub use reader::{Reader, Snapshot};
 pub use scan::{Hit, Nearest, RowMask, ScoreStats, VectorMap};
 pub use schema::{BM25_WEIGHTS, SCHEMA_VERSION, TOKENIZER, kind_rank};
+pub use together::near_expression;
 pub use types::{
     Batch, CommitReport, ContentKey, Counts, DESCRIPTION_FIRST_LINE, DESCRIPTION_GAVE_UP,
     DESCRIPTION_GAVE_UP_FINAL, DESCRIPTION_META, DESCRIPTION_NOTHING, DESCRIPTION_WRITTEN,

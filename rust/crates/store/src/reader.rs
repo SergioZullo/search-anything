@@ -448,6 +448,41 @@ impl Snapshot<'_> {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Of the files `among`, those with a stretch of their own words (a name or a description never counts) where
+    /// `expression` (made by [`crate::near_expression`]) matches, each with the first such stretch found. FTS5 works out
+    /// the match over every stretch that has the words before the `IN` list narrows it, so the cost follows the index,
+    /// not `among` (measured in DECISIONS, 2026-12-13).
+    pub fn files_matching_together(
+        &self,
+        expression: &str,
+        among: &[i64],
+    ) -> Result<Vec<(i64, i64)>> {
+        if among.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = among
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = self.tx.prepare(&format!(
+            "SELECT f.id, s.id FROM fts JOIN stretches s ON s.id = fts.rowid JOIN files f ON f.content = s.content
+             WHERE fts MATCH ?1 AND s.first_line <> 0 AND f.id IN ({ids}) ORDER BY s.id"
+        ))?;
+        let rows = stmt.query_map([expression], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let (file, stretch) = row?;
+            if seen.insert(file) {
+                out.push((file, stretch));
+            }
+        }
+        Ok(out)
+    }
+
     /// Of the stretches `ids`, those that are a model's description of their document.
     pub fn description_stretches(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
         let mut out = std::collections::HashSet::new();

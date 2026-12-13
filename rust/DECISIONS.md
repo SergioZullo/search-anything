@@ -89,6 +89,7 @@ Each is its own change, after parity passes, with evals before and after where i
 | `index_state` (ready, none, unreadable) in search replies and status | "not indexed yet" looked like "nothing found" |
 | A closed stdout stops the service in order (commit, exit 0); every request with an id gets an answer; a negative or non-number `limit` is an error | none of these had an answer before |
 | `index` exits 1 and says how many files are left when it was stopped or files are pending | it said 0 (done) |
+| Document search: a file gets +1.5 when two or more of the query's words stand within 10 words of each other in one stretch of its own words (one FTS5 `NEAR` query over the at most 100 files the word search found). Per file, not per hit: any such stretch counts, never its name or a model's description, and the hit points at that stretch when the words found it. Not made for code, lookups, identifiers, one-word queries, nor when two words have one stem or one is a prefix of another ("studio studios", "pottery pot*": NEAR would match a single occurrence) or a word has no token. Equal scores go to the better word match (bm25 order), then the lower id; with meaning off, all files score alike, so this is the order (2026-12-13) | The one file that says "Angular local state" came 3rd: file-wide word coverage gave every file holding the three words anywhere the same +2.0, so meaning alone decided. A bonus of 1.0 only reached 2nd, 1.5 reached 1st (6.748 against 6.258) on the owner's folder. Evals before and after: see below |
 | An index whose side has no folders left is emptied by `--prune`, as Swift's is; with no folder chosen at all a prune removes nothing and says `prune_skipped` | a lost settings file must not cost the index |
 | `--option=value` is a usage error for every option that takes a value | it was ignored as an unknown flag |
 | A turn of `index-service` that finished no file, made no commit and has no sync waiting rests 500 ms | a state the loop couldn't see once made it spin (re-audit, 2026-12-11) |
@@ -166,3 +167,19 @@ thread that reads files stays at background.
 | multilingual ALL | 0.65 / 0.67 / 0.67 / 0.66, miss 16, empty 0 | 0.62 / 0.67 / 0.67 / 0.65, miss 16, empty 0 | 0.65 / 0.67 / 0.67 / 0.66, miss 16, empty 0 |
 
 Per query, off against on: before the fix 2 worse (synthetic 31, multilingual 15), none better, and the two no-answer queries above had a hit (synthetic 5 and 30; synthetic 29 lost its one weak hit to the moved scale); after the fix none worse, none better, and for all 85 queries the top 10 (path, segment and place) are identical with the level on and off. So the level does no harm to search on the testbed, and says nothing about whether it helps on a real library: the documents are a few lines each, no testbed query is answered by a description alone, and it stays off by default and ROADMAP D open. Peak footprint of the whole indexing run with descriptions on, the real encoder and model (never together): 218 MB (221 MB with them off).
+
+## Words together in one stretch (2026-12-13)
+
+Candidates measured on `.dev/rank-eval` (the doc-oracle testbed plus `synthetic/docs/Studio memo.txt` and `Pottery studio handbook.md`, which `scripts/testbed/make_docs.swift` now writes; evals `synthetic.json`, `multilingual.json`, new `docs-phrase.json`). The testbed holds documents only, so the media queries miss before and after. Release build, embeddinggemma models.
+
+| Eval | Before: n R@1 R@5 R@10 MRR | After (bonus 1.5, window 10) |
+|---|---|---|
+| docs-phrase | 1  0.00 1.00 1.00 0.50 | 1  1.00 1.00 1.00 1.00 |
+| synthetic | 37  0.43 0.46 0.46 0.45 | 37  0.43 0.46 0.46 0.45 |
+| multilingual | 48  0.65 0.67 0.67 0.66 | 48  0.65 0.67 0.67 0.66 |
+
+Bonus 0.5, 1.0, 1.5 and 2.0, with windows 10 and 5, gave the same synthetic and multilingual tables, and not one query changed rank. `docs-phrase` went to 1st from 0.5 up (the note scored 7.94 against the handbook's 8.00 before). On the real folder: 1.0 lifted the phrase file from 3rd to 2nd, 1.5 to 1st, 2.0 to 1st with a wider margin; 1.5 was chosen as the smallest size with a margin that survives a different folder (0.49). Not tried: coverage counted per stretch (A). It needs a query for each word, where the phrase query is one, and B already fixed the case without moving any eval query. Code search is unchanged: there is no code testbed index here to measure it on.
+
+Cost (2026-12-13, release build, `search-service`, 20 multi-word queries three times each, 60 requests a run, the NEAR query on and off, alternating). FTS5 works out a NEAR over every stretch that has the words before the `IN` list narrows it, so the cost follows the index, not the 100 files. The largest index here, a real folder of 363 files and 1,599 stretches: mean 27.6 to 28.8 ms off, 27.9 to 28.2 ms on, median 26.5 to 27.2 off and 26.6 to 27.6 on (the runs differ by more than the two settings do). The testbed index (31 files): mean 5.0 off, 4.8 to 4.9 on. So under 1 ms is not measurable here. An index of hundreds of thousands of stretches was not tried; if a NEAR over it costs more than a few ms, restrict it to the best 100 word hits' stretches.
+
+A second round (same day) after a review: the stem rule, the lookup and one-word exclusions, and the pointing were added; the tables below were measured again after them and are the ones above.

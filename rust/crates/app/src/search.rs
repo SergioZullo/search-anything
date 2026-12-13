@@ -318,6 +318,12 @@ impl SymbolsSide {
 /// Contents whose shape is kept between searches.
 const SHAPES: usize = 512;
 
+/// Whether a query is looked at for words standing together: documents only, with words found, and not a lookup
+/// (codes, ids, numbers) or an identifier, whose words are not a phrase.
+fn together_wanted(is_code: bool, lookup: bool, identifier: bool, has_words: bool) -> bool {
+    !is_code && !lookup && !identifier && has_words
+}
+
 struct Word {
     file: i64,
     stretch: Option<i64>,
@@ -815,6 +821,22 @@ impl Searcher {
         // Ranking.
         let lookup_query = query::is_lookup(&terms) || identifier.is_some();
         let hinted = query::kind_hints(&q.text);
+        // Words that stand together in one stretch count for more than the same words scattered. One more FTS query, for
+        // documents only (not code, not a lookup, not an identifier), and only when the words are different words to the
+        // index (`store::near_expression`). The bonus is per file: any stretch of its own words, never its name or a
+        // description. Cost: FTS5 works out the NEAR over every stretch that has the words, then keeps the files asked
+        // for (at most 100): measured in DECISIONS, 2026-12-13.
+        let mut near: HashMap<i64, i64> = HashMap::new();
+        if together_wanted(
+            is_code,
+            lookup_query,
+            identifier.is_some(),
+            !words.is_empty(),
+        ) && let Some(expression) = store::near_expression(&patterns, rank::NEAR_WINDOW)?
+        {
+            let ids: Vec<i64> = words.iter().map(|w| w.file).collect();
+            near.extend(snapshot.files_matching_together(&expression, &ids)?);
+        }
         let mut ids: Vec<i64> = best.keys().copied().collect();
         for w in &words {
             if !best.contains_key(&w.file) {
@@ -831,6 +853,8 @@ impl Searcher {
                 z: best.get(id).map(|b| b.0),
                 coverage: coverage.get(id).copied().unwrap_or(0.0),
                 hinted: hinted.iter().any(|h| h.as_str() == kind),
+                together: near.contains_key(id),
+                keyword_rank: words.iter().position(|w| w.file == *id),
             });
         }
         let mut ranked = rank::rank(&candidates, lookup_query, word_weight, q.z_gate, usize::MAX);
@@ -874,7 +898,8 @@ impl Searcher {
             if use_meaning && let Some((_, _, row)) = semantic {
                 stretch_id = snapshot.stretch_of_row(row)?;
             } else if let Some((_, w)) = keyword {
-                stretch_id = w.stretch;
+                // A file that earned the bonus points at the stretch that earned it.
+                stretch_id = near.get(&cand.id).copied().or(w.stretch);
             }
             // A hit the symbols found and the code search did not: the stretch that holds the symbol.
             let from_symbol = forced.get(&cand.id).copied();
@@ -1160,6 +1185,8 @@ fn fuse(
                 z: None,
                 coverage: 0.0,
                 hinted: false,
+                together: false,
+                keyword_rank: None,
             },
             fused(content),
         ));
@@ -1260,4 +1287,50 @@ fn code_place(
         stretch,
         lookup::first_line(&words, &s.text, s.first_line as usize),
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code: a failure is the report
+mod together_tests {
+    use super::*;
+
+    #[test]
+    fn code_lookups_and_identifiers_make_no_near_query() {
+        assert!(together_wanted(false, false, false, true));
+        assert!(!together_wanted(true, false, false, true));
+        assert!(!together_wanted(false, true, false, true));
+        assert!(!together_wanted(false, false, true, true));
+        assert!(!together_wanted(false, false, false, false));
+    }
+
+    #[test]
+    fn what_people_type_never_makes_an_error() {
+        for q in [
+            "kiln glaze schedule",
+            "a \"quoted\" phrase",
+            "star* wars*",
+            "NEAR(a b) AND c",
+            "ইলিশ মাছ রান্না",
+            "وصفة الكبسة",
+            "東京 旅行",
+            "studio studios",
+            "pottery pot",
+            "x",
+        ] {
+            let terms = query::terms(q);
+            for prefix_last in [false, true] {
+                let patterns = query::patterns(&terms, prefix_last);
+                store::near_expression(&patterns, rank::NEAR_WINDOW).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_typed_as_the_start_of_another_makes_no_near_query() {
+        let patterns = query::patterns(&query::terms("pottery pot"), true);
+        assert_eq!(
+            store::near_expression(&patterns, rank::NEAR_WINDOW).unwrap(),
+            None
+        );
+    }
 }
