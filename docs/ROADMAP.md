@@ -98,3 +98,22 @@ core by `ps` over 10 minutes (117 samples).
 ## 5. The rest of the files
 
 PDF, Office, pictures and screenshots, audio, video, each moved to Rust with its evals. Then the Swift engine and the SwiftUI app are removed.
+
+Documents first (planned 2026-12-13; spec in [DOCUMENTS-PORT.md](DOCUMENTS-PORT.md)). A file type belongs to one engine,
+by extension, and moves to Rust only when Rust does everything Swift does for it; a setting sends documents back to Swift.
+Portable readers first, Mac-only extras behind a platform switch. Every reader runs in a worker process with a time limit
+and a memory cap inside the indexing budget.
+
+- [ ] 0. The oracle: the testbed indexed by Swift, every segment dumped (kind, page, text), the synthetic and
+      multilingual evals scored. Parity is checked against it
+- [ ] A. xlsx, pptx, ods, odp, html: the same Swift code on every platform, so byte-equal text. Built 2026-12-13: the
+      `docs` crate, each file read in a worker process (30 s, 96 to 256 MB), owned by Rust unless `documentsEngine` is
+      `swift`. Unticked until the oracle and the evals are run
+- [ ] B. docx, odt, rtf (.doc on the Mac): the portable readers differ from Cocoa's text on the Mac, an intended difference
+      shown with evals before and after. Built 2026-12-13 as A is; `.doc` stays with Swift. Unticked until the evals are run
+- [ ] C. PDF, all or nothing: PDFium (pinned chromium/8086) for text, titles and renders; pages in the index; scanned and
+      garbled pages embedded as pictures (the model's image half, measured against the memory limit first); Apple Vision OCR
+      on the Mac; per-kind scoring as Swift does
+- [ ] D. A level that describes documents and pages with Qwen3.5-2B and its vision file: off by default, downloaded only
+      when switched on (668 MB, the owner approves), shipped only if it beats the plain index on the evals.
+      OCRia-nano was looked at and set aside: no llama.cpp support, and a licence that limits commercial use

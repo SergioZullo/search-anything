@@ -31,6 +31,8 @@ pub struct Folders {
     pub code_skipped: Vec<String>,
     /// The ignore list: a hit of the Swift engine in what it leaves out isn't shown.
     pub ignore: Vec<String>,
+    /// Who reads the document types the Rust engine has readers for.
+    pub documents: crate::settings::DocumentsEngine,
     /// Some code folder has descriptions on: code searches ask for the re-rank they allow.
     pub purpose: bool,
 }
@@ -40,7 +42,9 @@ impl Folders {
     pub fn request(&self, engine: Engine) -> Value {
         let mut types = self.types.clone();
         if engine == Engine::Swift {
-            types.extend(engines::left_to_rust());
+            types.extend(engines::left_to_rust(self.documents));
+        } else {
+            types.extend(engines::left_to_swift(self.documents));
         }
         let code = engine == Engine::Rust;
         json!({"op": "folders", "roots": self.roots, "skipped": self.skipped, "types": types,
@@ -366,6 +370,25 @@ mod tests {
         let reply = run(both.ask(json!({"op": "text", "segment": merge::tag_segment(Engine::Swift, 41), "code": false}))).unwrap();
         assert_eq!(reply["op"], "text");
         assert!(both.swift.is_running() && !both.rust.is_running());
+        both.stop();
+    }
+
+    /// A document of a type the Rust engine reads (a docx): its hit comes from the Rust engine as `doc`, a chunk, and the
+    /// old preview's `text` goes to that engine, with its own segment number, and not to the Swift one.
+    #[test]
+    fn a_docx_hit_of_the_rust_engine_is_asked_for_its_text_from_the_rust_engine() {
+        let docx = r#"{"path":"/a/minutes.docx","score":0.95,"segment_id":7,"kind":"doc","segment":"chunk","loc":2}"#;
+        let both = searchers(stand_in("r", docx, "0", false), stand_in("s", PDF, "0", false), 5);
+        let reply = run(both.ask(question(false))).unwrap();
+        let hits = reply["hits"].as_array().unwrap();
+        let hit = hits.iter().find(|hit| hit["path"] == "/a/minutes.docx").unwrap();
+        assert_eq!((hit["engine"].as_str(), hit["kind"].as_str(), hit["segment"].as_str()), (Some("rust"), Some("doc"), Some("chunk")));
+        let tagged = hit["segment_id"].as_i64().unwrap();
+        assert_eq!(merge::untag_segment(tagged), (Engine::Rust, 7));
+        both.swift.stop();
+        let text = run(both.ask(json!({"op": "text", "segment": tagged, "code": false}))).unwrap();
+        assert_eq!(text["op"], "text");
+        assert!(!both.swift.is_running(), "the text of a docx hit must not ask the Swift engine");
         both.stop();
     }
 

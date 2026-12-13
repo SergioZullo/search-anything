@@ -33,3 +33,6 @@ shell/src-tauri/THIRD-PARTY-NOTICES.txt
 
 # Claude Code runtime state
 .claude/scheduled_tasks.lock
+
+# The standalone PDF reader crate's build output
+rust/crates-wip/target/

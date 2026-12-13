@@ -1,6 +1,7 @@
 //! What a file's bytes become: stretches with their lines, and which of them go to the encoder. Code is cut as the
 //! Swift `CodeExtractor` does it (`engine::cut`), documents as `DocExtractor` does (`docchunk`). Nothing here touches
-//! the disk or the model.
+//! the disk or the model, and nothing here starts a process: the text of a document that has a reader (Office files, web
+//! pages, rich text: `crawl::DOCUMENT_TYPES`) comes from `docworker`, and arrives in [`prepare_text`].
 
 use crate::docchunk;
 use engine::kinds::{self, FileKind};
@@ -9,6 +10,17 @@ use engine::{cut, query, text};
 /// Most stretches one file may have: what one commit of the store takes (`store::MAX_BATCH_STRETCHES`). A document
 /// past it keeps its first ones and says so, as the Swift engine does at 5,000.
 pub const MAX_STRETCHES: usize = store::MAX_BATCH_STRETCHES;
+
+/// The version of the document readers' output (the `docs` crate), part of the content key of every document that has a
+/// reader. A reader that gets better is a new number, so that what it reads is a new content and not the old one's copy.
+/// Nothing re-reads a file only because this changed (see `rust/DECISIONS.md`): a file is read again when it changes, or
+/// when the index is made again.
+pub const READER_VERSION: u32 = 1;
+
+/// Whether the text of this file comes from a worker (a document type with a reader), not from its bytes as they are.
+pub fn needs_reader(kind: FileKind, path: &str) -> bool {
+    kind == FileKind::Doc && crawl::DOCUMENT_TYPES.contains(&kinds::extension_of(path).as_str())
+}
 
 /// One stretch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +71,15 @@ pub fn variant(kind: FileKind, path: &str) -> String {
             };
             format!("code:{shape}:{source}")
         }
+        FileKind::Doc if needs_reader(kind, path) => format!("doc:reader{READER_VERSION}"),
         _ => "doc".to_owned(),
     }
 }
 
 /// Cuts the bytes of the file at `path`. `home` is the person's home folder (where the search for a repo stops).
+///
+/// A document type that has a reader is not cut here: its bytes are not its text. Such a file comes back as failed, with
+/// words that say no reader was used, and a caller that has a worker reads it and calls [`prepare_text`] with the text.
 pub fn prepare(
     kind: FileKind,
     path: &str,
@@ -73,6 +89,10 @@ pub fn prepare(
 ) -> Prepared {
     match kind {
         FileKind::Code => prepare_code(path, data, cut_options, home),
+        _ if needs_reader(kind, path) => Prepared::Mark {
+            failed: true,
+            reason: "no reader was used for this type".into(),
+        },
         _ => prepare_document(path, data),
     }
 }
@@ -143,7 +163,17 @@ fn prepare_document(path: &str, data: &[u8]) -> Prepared {
         // As the original: UTF-8, else Latin-1 (every byte is the scalar of the same value).
         Err(_) => data.iter().map(|&b| char::from(b)).collect(),
     };
-    let all = docchunk::chunks(&body, docchunk::SIZE, docchunk::OVERLAP, MAX_STRETCHES + 1);
+    cut_document(path, &body)
+}
+
+/// The text a reader made of the document at `path`, cut as the Swift engine cuts a document (`Indexer.doc`): the same
+/// chunks, title (the file's name without its extension), prose rule and cap as for a plain text file.
+pub fn prepare_text(path: &str, text: &str) -> Prepared {
+    cut_document(path, text)
+}
+
+fn cut_document(path: &str, body: &str) -> Prepared {
+    let all = docchunk::chunks(body, docchunk::SIZE, docchunk::OVERLAP, MAX_STRETCHES + 1);
     if all.is_empty() {
         return Prepared::Mark {
             failed: false,

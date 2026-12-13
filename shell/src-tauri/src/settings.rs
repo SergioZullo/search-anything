@@ -59,9 +59,22 @@ pub struct Settings {
     pub presets: crawl::Presets,
     /// Which files code folders give (the crawl's `CodeTypes`): all, or only these extensions.
     pub code_types: CodeTypes,
+    /// Which engine reads Office files, web pages and rich text (`crawl::DOCUMENT_TYPES`): the Rust one by default. "swift"
+    /// gives them back to the original engine. In the settings file as `documentsEngine`. No control for it yet; it would
+    /// sit in Settings → Folders, beside the file types to leave out, and call `set_documents_engine`.
+    pub documents_engine: DocumentsEngine,
     /// What indexing may use (memory, speed, threads, when the person is active, low power, battery), as the governor
     /// names them. The hours stay in `index_hours` above; the engine is given them from there.
     pub limits: governor::Limits,
+}
+
+/// Who reads the document types that have a reader in Rust.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentsEngine {
+    #[default]
+    Rust,
+    Swift,
 }
 
 /// `crawl::CodeTypes` with a default of its own (all), so that a settings file without it loads.

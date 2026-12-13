@@ -18,20 +18,30 @@ impl Engine {
     }
 }
 
+use crate::settings::DocumentsEngine;
 use serde_json::Value;
 
 // MARK: Who owns a file
 
-/// The plain text types: the Rust engine's, in main folders. Everything else a main folder gives (Word, Excel, PDF, pictures,
-/// sound, video) is the Swift engine's, until it is ported. Code is the Rust engine's, in code folders.
-pub fn rust_owns_extension(extension: &str) -> bool {
+/// The plain text types are the Rust engine's, in main folders, and so are the document types its readers cover
+/// (`crawl::DOCUMENT_TYPES`) unless the person gave documents back to the Swift engine. Everything else a main folder gives
+/// (PDF, `.doc`, pictures, sound, video) is the Swift engine's, until it is ported. Code is the Rust engine's, in code folders.
+pub fn rust_owns_extension(extension: &str, documents: DocumentsEngine) -> bool {
     let extension = extension.trim_start_matches('.').to_lowercase();
     crawl::PLAIN_TEXT_TYPES.contains(&extension.as_str())
+        || (documents == DocumentsEngine::Rust && crawl::DOCUMENT_TYPES.contains(&extension.as_str()))
 }
 
 /// What the Swift engine is told to leave to the Rust one: `--exclude-ext` for each.
-pub fn left_to_rust() -> Vec<String> {
-    crawl::PLAIN_TEXT_TYPES.iter().map(|extension| (*extension).to_string()).collect()
+pub fn left_to_rust(documents: DocumentsEngine) -> Vec<String> {
+    let documents_types: &[&str] = if documents == DocumentsEngine::Rust { crawl::DOCUMENT_TYPES } else { &[] };
+    crawl::PLAIN_TEXT_TYPES.iter().chain(documents_types).map(|extension| (*extension).to_string()).collect()
+}
+
+/// What the Rust engine is told to leave to the Swift one (hits it may still hold from before the person's choice, until
+/// it has pruned them): the document types, when the Swift engine reads them.
+pub fn left_to_swift(documents: DocumentsEngine) -> Vec<String> {
+    if documents == DocumentsEngine::Swift { crawl::DOCUMENT_TYPES.iter().map(|extension| (*extension).to_string()).collect() } else { Vec::new() }
 }
 
 // MARK: Whose turn it is to index
@@ -177,6 +187,11 @@ pub fn rust_config(settings: &Settings, main: &[String], code: &[String]) -> cra
     // Folders skipped inside a main folder go in `main_excluded`, not as `/relative/` lines (those would be read against
     // every chosen folder). The crawl keeps the ones inside a main folder. The Swift engine gets the same list as `--exclude`.
     let mut config = crawl::Config {
+        main_types: crawl::PLAIN_TEXT_TYPES
+            .iter()
+            .chain(if settings.documents_engine == DocumentsEngine::Rust { crawl::DOCUMENT_TYPES } else { &[] })
+            .map(|extension| (*extension).to_string())
+            .collect(),
         main: main.iter().map(PathBuf::from).collect(),
         main_excluded: settings.skipped.iter().map(PathBuf::from).collect(),
         excluded_patterns: patterns,
@@ -292,7 +307,7 @@ pub fn left_out_folders(lines: &[String], roots: &[PathBuf]) -> Vec<String> {
 /// what the list leaves out and the folders no engine walks (hidden ones, `node_modules`…). Over-careful on purpose: a `.json`
 /// counts, and the Swift engine will read nothing of it. The look is bounded (`LOOK_FOLDERS`, `LOOK_TIME`); when it can't
 /// finish the answer is yes.
-pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf]) -> bool {
+pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf], documents: DocumentsEngine) -> bool {
     let plan = app_list_plan(lines, roots, Vec::new());
     let (started, mut looked) = (Instant::now(), 0usize);
     let mut waiting: std::collections::VecDeque<PathBuf> = roots.iter().cloned().collect();
@@ -315,7 +330,7 @@ pub fn swift_could_have_files(lines: &[String], roots: &[PathBuf]) -> bool {
                 }
             } else if kind.is_file() {
                 let Some(extension) = crate::settings::extension_of(&name) else { continue };
-                if !rust_owns_extension(&extension) && !left_out_by_list(&plan, &path) {
+                if !rust_owns_extension(&extension, documents) && !left_out_by_list(&plan, &path) {
                     return true;
                 }
             }
@@ -346,7 +361,7 @@ pub fn swift_index_arguments(settings: &Settings, main: &[String], prune: bool, 
     for folder in settings.skipped.iter().chain(listed_folders) {
         args.extend(["--exclude".to_string(), folder.clone()]);
     }
-    let mut types = left_to_rust();
+    let mut types = left_to_rust(settings.documents_engine);
     types.extend(settings.skip_types.iter().cloned());
     types.extend(extension_lines(&ignore_lines(settings)));
     types.sort();
@@ -370,19 +385,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const RUST: DocumentsEngine = DocumentsEngine::Rust;
+    const SWIFT: DocumentsEngine = DocumentsEngine::Swift;
+
     #[test]
-    fn plain_text_is_the_rust_engines_and_documents_and_media_are_not() {
-        for extension in ["txt", "MD", ".markdown", "text", "typ"] {
-            assert!(rust_owns_extension(extension), "{extension}");
+    fn plain_text_and_the_documents_with_readers_are_the_rust_engines_and_the_rest_are_not() {
+        for extension in ["txt", "MD", ".markdown", "text", "typ", "docx", "XLSX", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+            assert!(rust_owns_extension(extension, RUST), "{extension}");
         }
-        for extension in ["pdf", "docx", "xlsx", "html", "rtf", "png", "mp3", "mov", "cs"] {
-            assert!(!rust_owns_extension(extension), "{extension}");
+        for extension in ["pdf", "doc", "png", "mp3", "mov", "cs"] {
+            assert!(!rust_owns_extension(extension, RUST), "{extension}");
         }
     }
 
+    #[test]
+    fn documents_engine_swift_gives_the_document_types_back_and_keeps_plain_text() {
+        for extension in ["docx", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+            assert!(!rust_owns_extension(extension, SWIFT), "{extension}");
+        }
+        for extension in ["txt", "md", "text", "markdown", "typ"] {
+            assert!(rust_owns_extension(extension, SWIFT), "{extension}");
+        }
+        assert!(!left_to_rust(SWIFT).contains(&"docx".to_string()));
+        assert!(left_to_rust(RUST).contains(&"docx".to_string()));
+        assert!(left_to_swift(SWIFT).contains(&"docx".to_string()));
+        assert!(left_to_swift(RUST).is_empty());
+    }
+
     /// The Swift engine's document types are the original's `Rules.docExtensions`: read from its source, so that the day
-    /// either list changes this says so. Every one has exactly one owner: the plain text ones are left to Rust and the
-    /// rest stay with Swift, and what Rust owns is all among them.
+    /// either list changes this says so. Every one has exactly one owner, whichever engine the person chose for documents:
+    /// the types Rust owns are left to it (`--exclude-ext`) and the rest stay with Swift, and what Rust owns is all among them.
     #[test]
     fn every_document_type_has_one_owner_and_the_lists_agree() {
         let rules = include_str!("../../../Sources/DigUpKit/Rules.swift");
@@ -395,15 +427,19 @@ mod tests {
         let mut rust_sorted = rust_documents.clone();
         rust_sorted.sort();
         assert_eq!(swift_sorted, rust_sorted, "the engine's document list differs from the original's");
-        let left = left_to_rust();
-        for extension in &swift_documents {
-            let rust = rust_owns_extension(extension);
-            let excluded_from_swift = left.contains(extension);
-            assert_eq!(rust, excluded_from_swift, "{extension} is owned twice or by nobody");
+        for documents in [RUST, SWIFT] {
+            let left = left_to_rust(documents);
+            for extension in &swift_documents {
+                let rust = rust_owns_extension(extension, documents);
+                let excluded_from_swift = left.contains(extension);
+                assert_eq!(rust, excluded_from_swift, "{extension} is owned twice or by nobody ({documents:?})");
+            }
+            for extension in &left {
+                assert!(swift_documents.contains(extension), "{extension} is owned by Rust but is no document type");
+            }
         }
-        for extension in &left {
-            assert!(swift_documents.contains(extension), "{extension} is owned by Rust but is no document type");
-        }
+        // `doc` and the PDF stay with Swift whichever is chosen.
+        assert!(!rust_owns_extension("doc", RUST));
     }
 
     fn event(name: &str) -> Value {
@@ -535,10 +571,34 @@ mod tests {
         assert_eq!(&args[..2], ["index-service", "--backfill"]);
         assert!(!args.contains(&"--code-root".to_string()));
         assert!(args.windows(2).any(|pair| pair == ["--exclude", "/docs/drafts"]));
-        for extension in ["txt", "md", "text", "markdown", "typ", "heic", "psd", "log"] {
+        for extension in ["txt", "md", "text", "markdown", "typ", "heic", "psd", "log", "docx", "xlsx", "pptx", "html", "rtf"] {
             assert!(args.windows(2).any(|pair| pair[0] == "--exclude-ext" && pair[1] == extension), "{extension} in {args:?}");
         }
         assert_eq!(args.last().map(String::as_str), Some("/docs"));
+    }
+
+    #[test]
+    fn documents_engine_swift_routes_the_types_back_to_both_engines_plans() {
+        let settings = Settings { documents_engine: SWIFT, ..Settings::default() };
+        let args = swift_index_arguments(&settings, &["/docs".to_string()], false, &[]);
+        assert!(args.windows(2).any(|pair| pair == ["--exclude-ext", "txt"]), "plain text stays with Rust: {args:?}");
+        for extension in ["docx", "xlsx", "pptx", "ods", "odp", "html", "htm", "odt", "rtf"] {
+            assert!(!args.windows(2).any(|pair| pair[0] == "--exclude-ext" && pair[1] == extension), "{extension} must not be left out for Swift: {args:?}");
+        }
+        let config = rust_config(&settings, &["/docs".to_string()], &[]);
+        assert!(config.main_types.contains(&"md".to_string()));
+        assert!(!config.main_types.contains(&"docx".to_string()), "{:?}", config.main_types);
+        let rust = rust_config(&Settings::default(), &["/docs".to_string()], &[]);
+        for extension in crawl::DOCUMENT_TYPES {
+            assert!(rust.main_types.contains(&(*extension).to_string()), "{extension}");
+        }
+        assert!(!rust.main_types.contains(&"doc".to_string()) && !rust.main_types.contains(&"pdf".to_string()));
+    }
+
+    #[test]
+    fn the_setting_is_read_from_the_settings_file_and_defaults_to_rust() {
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().documents_engine, RUST);
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"documentsEngine":"swift"}"#).unwrap().documents_engine, SWIFT);
     }
 
     #[test]
@@ -614,12 +674,15 @@ mod tests {
         std::fs::create_dir_all(root.join("scans")).unwrap();
         std::fs::write(root.join("notes/a.md"), "x").unwrap();
         std::fs::write(root.join("notes/b.txt"), "x").unwrap();
-        assert!(!swift_could_have_files(&[], std::slice::from_ref(&root)), "only plain text");
+        assert!(!swift_could_have_files(&[], std::slice::from_ref(&root), RUST), "only plain text");
         std::fs::write(root.join("scans/c.pdf"), "x").unwrap();
-        assert!(swift_could_have_files(&[], std::slice::from_ref(&root)));
-        assert!(!swift_could_have_files(&lines("scans/"), std::slice::from_ref(&root)), "the list leaves the folder out");
-        assert!(!swift_could_have_files(&lines("*.pdf"), std::slice::from_ref(&root)), "and a type");
-        assert!(!swift_could_have_files(&[], &[]), "no folder, nothing");
+        assert!(swift_could_have_files(&[], std::slice::from_ref(&root), RUST));
+        std::fs::write(root.join("scans/d.docx"), "x").unwrap();
+        assert!(!swift_could_have_files(&lines("scans/"), std::slice::from_ref(&root), RUST));
+        assert!(!swift_could_have_files(&lines("scans/"), std::slice::from_ref(&root), SWIFT));
+        assert!(!swift_could_have_files(&lines("scans/"), std::slice::from_ref(&root), RUST), "the list leaves the folder out");
+        assert!(!swift_could_have_files(&lines("*.pdf"), std::slice::from_ref(&root), RUST), "and a type");
+        assert!(!swift_could_have_files(&[], &[], RUST), "no folder, nothing");
         let _ = std::fs::remove_dir_all(root);
     }
 

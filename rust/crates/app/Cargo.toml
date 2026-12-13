@@ -19,6 +19,8 @@ path = "src/main.rs"
 [dependencies]
 # The program's parts.
 engine = { path = "../engine" }
+# The words of Office files, web pages and rich text. Run only in a worker process (`docworker`).
+docs = { path = "../docs" }
 crawl = { path = "../crawl" }
 store = { path = "../store" }
 governor = { path = "../governor" }

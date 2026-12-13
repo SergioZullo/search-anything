@@ -11,6 +11,9 @@ use std::time::Duration;
 pub fn footprint_bytes() -> Option<u64> {
     None
 }
+pub fn footprint_of(_pid: u32) -> Option<u64> {
+    None
+}
 pub fn thermal() -> Option<Thermal> {
     None
 }

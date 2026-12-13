@@ -156,6 +156,13 @@ pub enum Scope {
     ThreadUtility,
 }
 
+/// The footprint (phys_footprint) of another process of this user, such as a worker the caller started, in bytes. None
+/// when it can't be read: the process has ended, or this system has no reading yet (see `other.rs`). A caller that
+/// enforces a memory cap with it must say what None means for it.
+pub fn footprint_of(pid: u32) -> Option<u64> {
+    os::footprint_of(pid)
+}
+
 /// Puts indexing behind the person's work. An error means the system refused; indexing then runs at normal
 /// priority, so the caller should say so.
 pub fn lower_priority(scope: Scope) -> io::Result<()> {

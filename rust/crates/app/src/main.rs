@@ -28,6 +28,10 @@ fn run() -> Result<i32> {
         return Ok(2);
     };
     let rest = &raw[1..];
+    // The hidden worker that reads one document (`docworker`): no options, no index, nothing from the person's files.
+    if command == app::docworker::COMMAND {
+        return Ok(app::docworker::serve(rest));
+    }
     let args = Args::parse(rest)?;
     let sink: Arc<dyn Sink> = Arc::new(Stdout::default());
     match command.as_str() {

@@ -17,12 +17,23 @@ use std::time::Duration;
 /// swapped pages count, mapped files the system can drop do not. From proc_pid_rusage (libc has its struct, so no
 /// layout is counted by hand here).
 pub fn footprint_bytes() -> Option<u64> {
-    // SAFETY: `info` is a zeroed rusage_info_v4, which proc_pid_rusage fills for `getpid()` when it returns 0; the
-    // pointer is cast to the `rusage_info_t` (void pointer) the C signature takes, and is not kept after the call.
+    footprint_of(std::process::id())
+}
+
+/// phys_footprint of another process of this user (a worker the caller started), by the same call. None when the
+/// process is gone (a child that just exited and was reaped) or may not be looked at, and for a number that is no pid.
+pub fn footprint_of(pid: u32) -> Option<u64> {
+    footprint_of_pid(libc::pid_t::try_from(pid).ok()?)
+}
+
+fn footprint_of_pid(pid: libc::pid_t) -> Option<u64> {
+    // SAFETY: `info` is a zeroed rusage_info_v4, which proc_pid_rusage fills for `pid` when it returns 0; the pointer
+    // is cast to the `rusage_info_t` (void pointer) the C signature takes, and is not kept after the call. A pid that
+    // doesn't exist (or isn't ours to look at) makes the call return -1 and leaves `info` unread.
     unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let out = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
-        (libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, out) == 0)
+        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, out) == 0)
             .then_some(info.ri_phys_footprint)
     }
 }

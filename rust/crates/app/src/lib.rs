@@ -4,6 +4,7 @@
 
 pub mod args;
 pub mod docchunk;
+pub mod docworker;
 pub mod emit;
 pub mod encoder;
 pub mod error;

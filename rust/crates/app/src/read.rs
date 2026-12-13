@@ -19,6 +19,16 @@ pub enum Read {
         /// The size and modification time (ns) of the open file as read: what the store checks again at the commit.
         stamp: (u64, i64),
     },
+    /// Hashed and not kept, for a file whose reader takes the open file itself (a document with a reader, `docworker`):
+    /// its size can be anything up to the reader's ceiling, so it is never held whole.
+    Streamed {
+        /// BLAKE3 of the whole file, hashed through a buffer of `HASH_BUFFER` bytes.
+        hash: [u8; 32],
+        /// The size and modification time (ns) of the open file as read: what the store checks again at the commit.
+        stamp: (u64, i64),
+        /// What `fstat` said of it: the reader's own open of the file must find the same.
+        identity: Stamp,
+    },
     /// Not to be read, and why (shown to the person as the file's note).
     Skipped(String),
     /// Could not be read, and why.
@@ -32,12 +42,15 @@ pub enum Read {
 
 /// What `fstat` said, to see a change.
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
-struct Stamp {
+pub struct Stamp {
     size: u64,
     mtime_ns: i128,
     inode: u64,
     device: u64,
 }
+
+/// The buffer a file is hashed through: the most of a streamed file that is in memory at a time.
+pub const HASH_BUFFER: usize = 64 << 10;
 
 fn stamp(meta: &std::fs::Metadata) -> Stamp {
     Stamp {
@@ -59,31 +72,34 @@ pub fn size_words(bytes: u64) -> String {
     }
 }
 
-/// Reads the file at `path` if it is a regular file of at most `limit` bytes.
-pub fn read_file(path: &Path, limit: u64) -> Read {
+/// Opens the file at `path` as every read here does: without following a link, and checked on the open file, not on the
+/// path (a regular file, at most `limit` bytes). What it can't be is a `Read`.
+fn open_checked(path: &Path, limit: u64) -> Result<(std::fs::File, Stamp), Read> {
     // O_NOFOLLOW: a link made since the crawl is not followed. O_NONBLOCK: opening a pipe someone swapped in doesn't
     // wait for a writer; a regular file is not affected.
-    let opened = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let mut file = match opened {
-        Ok(file) => file,
-        Err(e) => return failure(&e, path),
-    };
+        .open(path)
+        .map_err(|e| failure(&e, path))?;
     // On the open file, so nothing can be swapped between the check and the read.
-    let before = match file.metadata() {
-        Ok(meta) => meta,
-        Err(e) => return failure(&e, path),
-    };
+    let before = file.metadata().map_err(|e| failure(&e, path))?;
     if !before.is_file() {
-        return Read::Skipped("not a regular file".into());
+        return Err(Read::Skipped("not a regular file".into()));
     }
     if before.len() > limit {
-        return Read::Skipped(format!("over {}", size_words(limit)));
+        return Err(Read::Skipped(format!("over {}", size_words(limit))));
     }
-    let first = stamp(&before);
-    let mut data = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    Ok((file, stamp(&before)))
+}
+
+/// Reads the file at `path` if it is a regular file of at most `limit` bytes.
+pub fn read_file(path: &Path, limit: u64) -> Read {
+    let (mut file, first) = match open_checked(path, limit) {
+        Ok(opened) => opened,
+        Err(read) => return read,
+    };
+    let mut data = Vec::with_capacity(usize::try_from(first.size).unwrap_or(0));
     // One byte past the limit: a file that grew since the check is caught here, and no more is read.
     let mut reader = (&mut file).take(limit.saturating_add(1));
     if let Err(e) = reader.read_to_end(&mut data) {
@@ -105,6 +121,62 @@ pub fn read_file(path: &Path, limit: u64) -> Read {
         i64::try_from(first.mtime_ns).unwrap_or(i64::MAX),
     );
     Read::Bytes { data, hash, stamp }
+}
+
+/// Hashes the file at `path` without keeping it: `read_file`'s checks, through a buffer of `HASH_BUFFER` bytes, for a file
+/// that may be hundreds of MB. At most `limit` bytes are read (one more, to tell a file that grew).
+pub fn hash_file(path: &Path, limit: u64) -> Read {
+    let (mut file, first) = match open_checked(path, limit) {
+        Ok(opened) => opened,
+        Err(read) => return read,
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; HASH_BUFFER];
+    let mut total: u64 = 0;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return failure(&e, path),
+        };
+        total += n as u64;
+        if total > limit {
+            return Read::Skipped(format!("over {}", size_words(limit)));
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let after = match file.metadata() {
+        Ok(meta) => stamp(&meta),
+        Err(e) => return failure(&e, path),
+    };
+    if after != first || total != first.size {
+        return Read::Changed;
+    }
+    Read::Streamed {
+        hash: *hasher.finalize().as_bytes(),
+        stamp: (
+            first.size,
+            i64::try_from(first.mtime_ns).unwrap_or(i64::MAX),
+        ),
+        identity: first,
+    }
+}
+
+/// Opens the file again for a reader that takes the open file (`docworker`), the same way, and finds it as `identity`
+/// (what `hash_file` saw) or says it changed. The reader is given this open file, not the path.
+pub fn reopen(path: &Path, identity: Stamp) -> Result<std::fs::File, Read> {
+    let (file, now) = open_checked(path, u64::MAX)?;
+    if now == identity {
+        Ok(file)
+    } else {
+        Err(Read::Changed)
+    }
+}
+
+/// Whether the open file is still as `identity` says (looked at after a reader has read it).
+pub fn unchanged(file: &std::fs::File, identity: Stamp) -> bool {
+    file.metadata().is_ok_and(|meta| stamp(&meta) == identity)
 }
 
 /// Errors that go away by themselves or with the disk: not the file's own fault.
@@ -169,6 +241,44 @@ mod tests {
             .write_all(&[b'x'; 2000])
             .unwrap();
         assert!(matches!(read_file(&path, 1024), Read::Skipped(s) if s.starts_with("over ")));
+    }
+
+    #[test]
+    fn a_streamed_file_has_the_hash_of_its_bytes_and_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let data: Vec<u8> = (0..3 * HASH_BUFFER + 17).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        match hash_file(&path, 1 << 20) {
+            Read::Streamed { hash, stamp, .. } => {
+                assert_eq!(hash, *blake3::hash(&data).as_bytes());
+                assert_eq!(stamp.0, data.len() as u64);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(hash_file(&path, 100), Read::Skipped(s) if s.starts_with("over ")));
+    }
+
+    #[test]
+    fn a_file_that_changes_after_it_was_hashed_is_found_changed_by_the_reopen_and_by_the_look_after()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        std::fs::write(&path, b"first bytes").unwrap();
+        let Read::Streamed { identity, .. } = hash_file(&path, 1 << 20) else {
+            panic!("not streamed")
+        };
+        let file = reopen(&path, identity).unwrap();
+        assert!(unchanged(&file, identity));
+        // It grows while a reader has it open.
+        let mut grown = OpenOptions::new().append(true).open(&path).unwrap();
+        grown.write_all(b" and more").unwrap();
+        assert!(!unchanged(&file, identity));
+        assert!(matches!(reopen(&path, identity), Err(Read::Changed)));
+        // A link is not followed by the reopen either.
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(matches!(reopen(&link, identity), Err(Read::Failed(why)) if why.contains("link")));
     }
 
     #[test]

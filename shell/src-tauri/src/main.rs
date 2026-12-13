@@ -315,7 +315,7 @@ impl Shell {
         let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let lines = engines::ignore_lines(&settings);
         let roots: Vec<PathBuf> = main.iter().map(PathBuf::from).collect();
-        if !engines::swift_could_have_files(&lines, &roots) {
+        if !engines::swift_could_have_files(&lines, &roots, settings.documents_engine) {
             return None;
         }
         let listed = engines::left_out_folders(&lines, &roots);
@@ -369,6 +369,7 @@ fn search_folders(shell: &Shell) -> Folders {
         code_roots: shell.code_folders(),
         code_skipped: settings.code_skipped.clone(),
         ignore: engines::ignore_lines(&settings),
+        documents: settings.documents_engine,
         purpose: purpose_on(&settings, &shell.code_folders()),
     }
 }
@@ -1113,7 +1114,7 @@ fn main() {
             ask, estimate, folders_access, open_privacy_settings, filters_get, filters_check, filters_count, filters_save, limits_get, limits_save, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
-            remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
+            remove_folder, set_skipped, set_skip_types, set_documents_engine, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
             remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, retry_purpose_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
             set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
@@ -1163,6 +1164,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         code_roots: code_folders.clone(),
         code_skipped: settings.code_skipped.clone(),
         ignore: engines::ignore_lines(&settings),
+        documents: settings.documents_engine,
         purpose: purpose_on(&settings, &code_folders),
     }));
     // The Swift searcher: the main folders and what is left out, no code folder (code is the Rust engine's).
@@ -1387,12 +1389,13 @@ fn watch_folders(app: &AppHandle) {
     let folders: Vec<PathBuf> = shell.folders().iter().map(PathBuf::from).collect();
     let code_folders: Vec<PathBuf> = shell.code_folders().iter().map(PathBuf::from).collect();
     let skipped: Vec<PathBuf> = shell.settings.lock().unwrap().skipped.iter().map(PathBuf::from).collect();
+    let documents = shell.settings.lock().unwrap().documents_engine;
     changed(app);
     let index = Some(shell.options.index.clone());
     *shell.watcher.lock().unwrap() = (!folders.is_empty()).then(|| {
         let app = app.clone();
         FolderWatcher::start_dropping(&folders, skipped, index.clone(), Duration::from_secs(2), watcher::LONGEST_WAIT,
-                                      |path| engines::rust_owns_extension(settings::extension_of(&path.to_string_lossy()).as_deref().unwrap_or("")),
+                                      move |path| engines::rust_owns_extension(settings::extension_of(&path.to_string_lossy()).as_deref().unwrap_or(""), documents),
                                       move || run_swift(&app))
     });
     // The Rust engine: one watcher for the plain text in the main folders (soon after a change), one for code (a minute
@@ -2436,6 +2439,24 @@ fn set_skip_types(app: AppHandle, shell: State<'_, Arc<Shell>>, types: String) -
     }
     apply_folders(&app);
     Ok(list)
+}
+
+/// Which engine reads Office files, web pages and rich text ("rust" or "swift"). Both engines plan again: the Rust engine's
+/// config (its types) and the Swift engine's arguments (`--exclude-ext`) are rebuilt by `apply_folders`, and a running one
+/// whose own differ is restarted. A control for it would go in Settings → Folders, beside `set_skip_types`.
+#[tauri::command]
+fn set_documents_engine(app: AppHandle, shell: State<'_, Arc<Shell>>, engine: settings::DocumentsEngine) -> Result<(), String> {
+    let changed = shell.update_settings_if_changed(|settings| {
+        if settings.documents_engine == engine {
+            return Ok((false, false));
+        }
+        settings.documents_engine = engine;
+        Ok((true, true))
+    })?;
+    if changed {
+        apply_folders(&app);
+    }
+    Ok(())
 }
 
 /// Settings → Folders: "Index only at set hours".

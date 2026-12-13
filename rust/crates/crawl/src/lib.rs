@@ -148,7 +148,9 @@ mod relevance;
 mod walk;
 
 pub use changes::{ChangeSet, Delta, Incomplete, Known, Moved, Suspicious, compare};
-pub use config::{CodeFolder, CodeTypes, Config, Enhance, Limits, MAX_THREADS, PLAIN_TEXT_TYPES};
+pub use config::{
+    CodeFolder, CodeTypes, Config, DOCUMENT_TYPES, Enhance, Limits, MAX_THREADS, PLAIN_TEXT_TYPES,
+};
 pub use count::{CountLimits, CountReport, Removed, RootCount};
 pub use files::{FileId, FileList, FileRef};
 pub use fsinfo::is_dataless;

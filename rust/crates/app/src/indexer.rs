@@ -28,6 +28,7 @@
 //! The encoder is opened late: the first time the governor says Go to a stretch that needs it, in the meaning stage. A
 //! run in which every file is known, empty or left out, or in which only the words stage runs, never loads the model.
 
+use crate::docworker;
 use crate::emit::{Sink, event};
 use crate::encoder::{Encoder, EncoderSource};
 use crate::error::{Error, Result};
@@ -95,6 +96,11 @@ pub struct Settings {
     pub restarted: bool,
     /// How a file is read. `read::read_file`, except in a test that needs a file to change under the reader.
     pub reader: fn(&std::path::Path, u64) -> Read,
+    /// How a file of a type that has a reader is looked at before its worker reads it: `read::hash_file`, which hashes it
+    /// without holding it. A test that needs the file to change between the look and the worker replaces it.
+    pub streamer: fn(&std::path::Path, u64) -> Read,
+    /// How the document types that have a reader are read: in a worker process of its own (`docworker`).
+    pub docs: docworker::Config,
     /// Called with the writer just before each commit of words. Nothing, except in a test that needs the index to change
     /// between the look at what is known and the commit.
     pub before_commit: fn(&mut Writer),
@@ -120,6 +126,8 @@ impl Settings {
             wait_with_model: Duration::from_secs(30),
             restarted: false,
             reader: read::read_file,
+            streamer: read::hash_file,
+            docs: docworker::Config::this_program(),
             before_commit: |_| {},
             before_vectors: |_| {},
         }
@@ -236,6 +244,13 @@ impl Group {
 pub(crate) struct MeaningFresh {
     pub(crate) list: VecDeque<i64>,
     pub(crate) set: HashSet<i64>,
+}
+
+/// What of a file is at hand when it is cut: its bytes, or (for a type with a reader) what is known of the file, which a
+/// worker reads.
+enum Payload {
+    Bytes(Vec<u8>),
+    File(read::Stamp),
 }
 
 /// A file taken back from the reader.
@@ -579,6 +594,12 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
         match kind {
             FileKind::Code if engine::kinds::extension_of(path) == "ipynb" => l.max_notebook_bytes,
             FileKind::Code => l.max_code_bytes,
+            // A file with a reader is not held: a deck of hundreds of MB is read by its worker, up to the reader's own
+            // ceiling (`docworker::file_limit`).
+            _ if stretch::needs_reader(kind, path) => l
+                .max_text_bytes
+                .unwrap_or(u64::MAX)
+                .min(docworker::file_limit(&engine::kinds::extension_of(path))),
             _ => l
                 .max_text_bytes
                 .unwrap_or(HARD_TEXT_LIMIT)
@@ -662,6 +683,7 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
     /// The words stage: every file that waits is read, cut and committed, until none is left or something says to stop.
     fn words_stage(&mut self) -> Result<RunEnd> {
         let reader = self.settings.reader;
+        let streamer = self.settings.streamer;
         std::thread::scope(|scope| -> Result<RunEnd> {
             let (job_tx, job_rx) = mpsc::sync_channel::<(FileInfo, u64)>(IN_FLIGHT);
             let (back_tx, back_rx) = mpsc::sync_channel::<Back>(READY);
@@ -670,7 +692,14 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
                 // at the normal one (the main thread said so once).
                 let _ = governor::lower_priority(governor::Scope::Thread);
                 for (info, limit) in job_rx {
-                    let read = reader(std::path::Path::new(&info.path), limit);
+                    // A file with a reader is hashed, not read: its worker is given the open file.
+                    let streamed = kind_of(&info.kind)
+                        .is_some_and(|kind| stretch::needs_reader(kind, &info.path));
+                    let read = if streamed {
+                        streamer(std::path::Path::new(&info.path), limit)
+                    } else {
+                        reader(std::path::Path::new(&info.path), limit)
+                    };
                     if back_tx.send(Back { info, read }).is_err() {
                         break;
                     }
@@ -905,72 +934,184 @@ impl<S: EncoderSource, H: Host> Indexer<S, H> {
             Read::Failed(why) => self.add_mark(group, info, fresh, State::Failed, why),
             Read::Changed | Read::Transient(_) => {}
             Read::Bytes { data, hash, stamp } => {
-                self.stamp_now = Some(stamp);
-                let key = ContentKey {
-                    hash,
-                    variant: stretch::variant(kind, &info.path),
-                };
-                if group.keys.contains_key(&key) {
-                    // The same bytes as a file already taken in this group: one content for both.
-                    self.stats.duplicates += 1;
-                    self.add_link(
-                        group,
-                        info,
-                        kind,
-                        fresh,
-                        key,
-                        "a copy of a file just read".into(),
-                        None,
-                    );
-                    return Ok(());
-                }
-                if self.writer.known(&key)?.is_some() {
-                    self.stats.duplicates += 1;
-                    self.add_link(group, info, kind, fresh, key, "already read".into(), None);
-                    return Ok(());
-                }
-                let prepared = stretch::prepare(
+                self.take_content(group, info, kind, fresh, hash, stamp, Payload::Bytes(data))?;
+            }
+            Read::Streamed {
+                hash,
+                stamp,
+                identity,
+            } => {
+                self.take_content(
+                    group,
+                    info,
                     kind,
-                    &info.path,
-                    &data,
-                    &self.settings.cut,
-                    &self.settings.home,
-                );
-                drop(data);
-                match prepared {
-                    Prepared::Mark { failed, reason } => {
-                        let state = if failed {
-                            State::Failed
-                        } else {
-                            State::Skipped
-                        };
-                        self.add_mark(group, info, fresh, state, reason);
-                    }
-                    Prepared::Content {
-                        title,
-                        pieces,
-                        note,
-                        detail,
-                    } => {
-                        // One commit takes at most `MAX_BATCH_STRETCHES` stretches: what is waiting goes first if this
-                        // content would not fit beside it.
-                        if group.stretches + pieces.len() > store::MAX_BATCH_STRETCHES {
-                            self.commit_words(group)?;
-                        }
-                        let index = group.slots.len();
-                        group.stretches += pieces.len();
-                        group.slots.push(Slot {
-                            key: key.clone(),
-                            title,
-                            pieces: pieces.into_iter().map(piece_state).collect(),
-                        });
-                        group.keys.insert(key.clone(), index);
-                        self.add_link(group, info, kind, fresh, key, note, detail);
-                    }
-                }
+                    fresh,
+                    hash,
+                    stamp,
+                    Payload::File(identity),
+                )?;
             }
         }
         Ok(())
+    }
+
+    /// A file whose bytes (or whose open file, for a type with a reader) are hashed: a copy of what is known or just taken
+    /// is linked; anything else is cut into stretches.
+    #[expect(clippy::too_many_arguments)]
+    fn take_content(
+        &mut self,
+        group: &mut Group,
+        info: FileInfo,
+        kind: FileKind,
+        fresh: bool,
+        hash: [u8; 32],
+        stamp: (u64, i64),
+        payload: Payload,
+    ) -> Result<()> {
+        self.stamp_now = Some(stamp);
+        let key = ContentKey {
+            hash,
+            variant: stretch::variant(kind, &info.path),
+        };
+        if group.keys.contains_key(&key) {
+            // The same bytes as a file already taken in this group: one content for both.
+            self.stats.duplicates += 1;
+            self.add_link(
+                group,
+                info,
+                kind,
+                fresh,
+                key,
+                "a copy of a file just read".into(),
+                None,
+            );
+            return Ok(());
+        }
+        if self.writer.known(&key)?.is_some() {
+            self.stats.duplicates += 1;
+            self.add_link(group, info, kind, fresh, key, "already read".into(), None);
+            return Ok(());
+        }
+        let prepared = match payload {
+            Payload::File(identity) => match self.read_document(&info.path, identity) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    // Not the file's fault (no worker could be started, it changed while it was read, or the run is
+                    // ending): it stays pending and is read again, a few times, as one that changed under the reader.
+                    self.stamp_now = None;
+                    return Ok(());
+                }
+            },
+            Payload::Bytes(data) => stretch::prepare(
+                kind,
+                &info.path,
+                &data,
+                &self.settings.cut,
+                &self.settings.home,
+            ),
+        };
+        match prepared {
+            Prepared::Mark { failed, reason } => {
+                let state = if failed {
+                    State::Failed
+                } else {
+                    State::Skipped
+                };
+                self.add_mark(group, info, fresh, state, reason);
+            }
+            Prepared::Content {
+                title,
+                pieces,
+                note,
+                detail,
+            } => {
+                // One commit takes at most `MAX_BATCH_STRETCHES` stretches: what is waiting goes first if this content
+                // would not fit beside it.
+                if group.stretches + pieces.len() > store::MAX_BATCH_STRETCHES {
+                    self.commit_words(group)?;
+                }
+                let index = group.slots.len();
+                group.stretches += pieces.len();
+                group.slots.push(Slot {
+                    key: key.clone(),
+                    title,
+                    pieces: pieces.into_iter().map(piece_state).collect(),
+                });
+                group.keys.insert(key.clone(), index);
+                self.add_link(group, info, kind, fresh, key, note, detail);
+            }
+        }
+        Ok(())
+    }
+
+    /// The text of a document that has a reader, from a worker that is given the open file, cut as any document is. `Err`
+    /// when the file is to wait: no worker could be started (said as the file's note), the file is not as it was hashed
+    /// (before the worker or after it: it changed), or the indexer was told to stop while the worker ran. The file is then
+    /// read again (`again`, a few times) and is still pending.
+    ///
+    /// The worker's memory is what is left of the limit after this process (`docworker::memory_cap`). If less than a whole
+    /// worker's share is left and the encoder is loaded, the encoder is let go first: the words stage can run with it
+    /// loaded (the meaning stage left it there when a file turned up), and it is loaded again by the next batch.
+    fn read_document(
+        &mut self,
+        path: &str,
+        identity: read::Stamp,
+    ) -> std::result::Result<Prepared, ()> {
+        let file = match read::reopen(std::path::Path::new(path), identity) {
+            Ok(file) => file,
+            Err(Read::Failed(reason)) | Err(Read::Skipped(reason)) => {
+                return Ok(Prepared::Mark {
+                    failed: true,
+                    reason,
+                });
+            }
+            Err(_) => {
+                self.again.push(path.to_owned());
+                return Err(());
+            }
+        };
+        let Ok(input) = file.try_clone() else {
+            self.again.push(path.to_owned());
+            return Err(());
+        };
+        let limit = self.settings.limits.memory_bytes();
+        let mut own = self.host.readings(false).footprint_bytes;
+        if self.model_loaded() && docworker::is_short_of_room(limit, own) {
+            self.drop_model();
+            own = self.host.readings(false).footprint_bytes;
+        }
+        let memory = docworker::memory_cap(limit, own);
+        let stop = self.shared.stop.clone();
+        let extension = engine::kinds::extension_of(path);
+        let outcome = docworker::run(&self.settings.docs, &extension, input, memory, &|| {
+            stop.is_stopped()
+        });
+        // What the worker read is the file as it was hashed only if the open file is still as it was.
+        if matches!(
+            outcome,
+            docworker::Outcome::Text(_) | docworker::Outcome::Failed(_)
+        ) && !read::unchanged(&file, identity)
+        {
+            self.again.push(path.to_owned());
+            return Err(());
+        }
+        match outcome {
+            docworker::Outcome::Text(text) => Ok(stretch::prepare_text(path, &text)),
+            docworker::Outcome::Failed(reason) => Ok(Prepared::Mark {
+                failed: true,
+                reason,
+            }),
+            docworker::Outcome::Stopped => Err(()),
+            docworker::Outcome::Unavailable(why) => {
+                self.say(
+                    "file",
+                    json!({"path": path, "state": "pending", "note": format!("{why}; left for the next sync"),
+                           "done": self.pass.0, "total": self.pass.1}),
+                );
+                self.again.push(path.to_owned());
+                Err(())
+            }
+        }
     }
 
     #[expect(clippy::too_many_arguments)]

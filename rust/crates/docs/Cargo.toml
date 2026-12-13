@@ -1,0 +1,27 @@
+[package]
+name = "docs"
+description = "The words of a document, from its bytes: xlsx, pptx, ods, odp, docx, odt, rtf, html. The port of the Swift engine's portable readers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Reads the zip inside Office and OpenDocument files, in memory. Default features are off (no encryption, no bzip2, lzma,
+# zstd, no time crates); `deflate` is the one method Word and LibreOffice write. At least 9.0.5. Only `ZipArchive::new`,
+# `index_for_name_raw`, `by_index_raw` and `by_index` are used, each entry read through a byte cap: never the extract
+# helpers, which write files by names the archive chooses.
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+# The HTML cleaning patterns of the Swift `plainText(fromHTML:)`, linear-time where NSRegularExpression backtracks.
+# Only patterns whose meaning is the same in both are used; `\s` is spelled out as ICU's class (see `html.rs`).
+regex = "1"
+# The code pages an RTF names with `\ansicpgN` (Windows 874 and 1250-1258, Shift-JIS, GBK, EUC-KR, Big5): its `\'hh`
+# bytes are decoded with them, as Cocoa does. Pure Rust, no features.
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# The oracle example reads the Swift engine's JSON.
+serde_json = "1"

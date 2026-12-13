@@ -34,15 +34,25 @@ rewrite uses.
 ```
  Tauri shell: windows, tray, settings, folder watcher
    │ JSON lines, same protocol
-   ├─► search-anything-engine (Rust) ── owns code and plain text
+   ├─► search-anything-engine (Rust) ── owns code, plain text, Office, web pages and rich text
    │     index    one at a time, in the background, ends when done
    │     search   small; loads the encoder when needed, ends when idle, starts again on the next search
    │     enhance  optional, only for folders that ask for it
-   └─► digup (Swift) ── owns PDF, Office, pictures, audio, video, until each is ported; then it goes
+   └─► digup (Swift) ── owns PDF, .doc, pictures, audio, video, until each is ported; then it goes
 ```
 
 The shell gives each file one owner by its type: the Swift engine is started with `--exclude-ext` for every type the Rust
 engine reads. A search asks both and merges what comes back.
+
+| Owner | Types |
+|---|---|
+| Rust | code (code folders); `txt text md markdown typ`; `xlsx pptx ods odp html htm docx odt rtf` (the `docs` crate, each file read in a worker process of its own) |
+| Swift | `pdf`, `doc`, pictures, audio, video |
+
+The second Rust row moves to Swift as a whole when the setting `documentsEngine` is `swift` (Settings file; both engines plan
+again). A worker is the engine started as `extract <type>`: it is given the document as its open standard input (the indexer opened it without following a link and hashed it through a 64 KiB buffer, never holding it; a zip is read through `Read + Seek`, so a deck of 300 MB costs the worker a few MB), answers
+with the text on stdout, lives at most 30 s, at most 96 to 256 MB (what the indexing process leaves of its limit), and ends with
+its parent. A kill costs one file, `failed` with a short reason; never the batch.
 
 Separate processes are kept on purpose. A crash while reading a strange file can't take the app down, and when the
 process ends all of its memory, the model's included, goes back to the system.
