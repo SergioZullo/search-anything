@@ -625,10 +625,12 @@ function renderProgress() {
     note = "RayDex times its model on this computer once, to tell how long indexing takes here.";
   } else if (state.activity === "indexing" && state.indexing) {
     const { done: count, total } = state.indexing;
-    label = "Reading your files";
-    fraction = total ? count / total : 0;
-    const seconds = timeLeft();
-    time = `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
+    // Every file read and the pass not over: the footer's words, and a bar that isn't full.
+    const over = total > 0 && count >= total;
+    label = over ? (state.line || "Finishing up…") : "Reading your files";
+    fraction = total ? Math.min(0.99, count / total) : 0;
+    const seconds = over ? null : timeLeft();
+    time = over ? "" : `${count.toLocaleString()} of ${total.toLocaleString()}` + (seconds != null ? ` · ${leftText(seconds)}` : "");
     note = "You can search right away: results fill in as RayDex reads your files, newest first.";
   } else if (state.activity === "finishing" && progress.rest) {
     const { done: count, total, files } = progress.rest;
@@ -637,6 +639,8 @@ function renderProgress() {
     const later = selectionPart(main).later, pace = progress.pace || 1;
     time = `${Math.floor(fraction * 100)}%` + (later > 0 ? ` · ${leftText(later * (1 - fraction) * pace)}` : "");
     note = "Everything is searchable; long PDFs and documents are being read past their first pages.";
+  } else if (state.activity === "adding") {
+    ({ label, fraction, time, note } = addingView(state));
   } else if (state.activity === "idle" || (state.activity === "starting" && state.searchable > 0 && !state.pending)) {
     label = state.searchable ? `${state.searchable.toLocaleString()} ${state.searchable === 1 ? "file" : "files"} indexed` : "Up to date";
     done = true;
