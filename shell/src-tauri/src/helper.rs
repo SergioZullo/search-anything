@@ -52,6 +52,13 @@ impl Helper {
         &self.program
     }
 
+    /// The same helper reading its models from `folder`: the folder the models are kept in, or one with none in it when the
+    /// search model is switched off (the engines find a model only by its file in that folder).
+    pub fn in_models(mut self, folder: PathBuf) -> Helper {
+        self.models = folder;
+        self
+    }
+
     /// `args` (the helper's command first) with `--index <folder>` after the command.
     pub fn arguments(&self, args: Vec<String>) -> Vec<String> {
         let mut args = args.into_iter();
@@ -224,7 +231,9 @@ fn reap(child: &mut Child) -> Option<i32> {
 
 /// `digup search-service`: started on the first request, and again after it died.
 pub struct SearchService {
-    launch: Launch,
+    /// How a new process is started. Swapped (`set_models`) when the search model is switched on or off; a running process
+    /// is stopped by whoever swaps it, and the next request starts one with the new launch.
+    launch: Mutex<Launch>,
     running: Arc<Mutex<Option<Searching>>>,
     next_id: AtomicU64,
     on_event: EventSink,
@@ -244,12 +253,19 @@ struct Searching {
 impl SearchService {
     pub fn new(launch: Launch, on_event: impl Fn(Value) + Send + Sync + 'static) -> SearchService {
         SearchService {
-            launch,
+            launch: Mutex::new(launch),
             running: Arc::default(),
             next_id: AtomicU64::new(1),
             on_event: Arc::new(on_event),
             on_start: None,
         }
+    }
+
+    /// The folder the next process reads its models from (`Helper::in_models`).
+    pub fn set_models(&self, folder: &Path) {
+        let mut launch = self.launch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        launch.env.retain(|(key, _)| key != "DIGUP_MODELS");
+        launch.env.push(("DIGUP_MODELS".to_string(), folder.display().to_string()));
     }
 
     /// Requests sent to every process as it starts, before anything else.
@@ -310,7 +326,8 @@ impl SearchService {
     }
 
     fn start(&self) -> Result<Searching, String> {
-        let (child, stdin, stdout) = self.launch.spawn()?;
+        let launch = self.launch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let (child, stdin, stdout) = launch.spawn()?;
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (replies, on_event, slot) = (pending.clone(), self.on_event.clone(), self.running.clone());
@@ -468,64 +485,6 @@ impl IndexService {
         let running = self.running.lock().unwrap().take();
         if let Some(indexing) = running {
             stop(indexing.child, indexing.stdin, "stop");
-        }
-    }
-}
-
-/// `digup download-model`: the model files, from the Hugging Face cache or downloaded with resume, each checked. One at
-/// a time; `run` again while it runs does nothing. Its events ("progress", "done", "error"…) go to `on_event`.
-pub struct ModelDownload {
-    running: Arc<Mutex<Option<(Child, u64)>>>,
-    on_event: EventSink,
-}
-
-impl ModelDownload {
-    pub fn new(on_event: impl Fn(Value) + Send + Sync + 'static) -> ModelDownload {
-        ModelDownload { running: Arc::default(), on_event: Arc::new(on_event) }
-    }
-
-    pub fn run(&self, launch: &Launch) -> Result<(), String> {
-        let mut running = self.running.lock().unwrap();
-        if let Some((child, _)) = running.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return Ok(());
-            }
-        }
-        let (child, stdin, stdout) = launch.spawn()?;
-        drop(stdin);
-        let number = STARTED.fetch_add(1, Ordering::Relaxed);
-        let (on_event, slot) = (self.on_event.clone(), self.running.clone());
-        std::thread::spawn(move || {
-            let mut ended = false;
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                    ended |= event["event"] == "done" || event["event"] == "error";
-                    on_event(event);
-                }
-            }
-            let mut slot = slot.lock().unwrap();
-            if slot.as_ref().is_some_and(|(_, started)| *started == number) {
-                if let Some((mut child, _)) = slot.take() {
-                    reap(&mut child);
-                }
-            }
-            drop(slot);
-            if !ended {
-                // No final word: the helper died (after a finished file, on some Linux systems). What to make of it is
-                // the app's call: the files may all be there.
-                on_event(json!({"event": "stopped"}));
-            }
-        });
-        *running = Some((child, number));
-        Ok(())
-    }
-
-    pub fn stop(&self) {
-        let running = self.running.lock().unwrap().take();
-        if let Some((mut child, _)) = running {
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
 }

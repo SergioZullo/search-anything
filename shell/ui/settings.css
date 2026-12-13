@@ -163,3 +163,12 @@ details.unavailable summary { cursor: pointer; color: var(--lens); width: max-co
 details.unavailable .path-list { padding: 4px 0 0; }
 details.unavailable .path-list div { font-size: 11px; color: var(--secondary); overflow-wrap: anywhere; padding: 2px 0; }
 code.patterns { display: block; margin-top: 2px; font-family: var(--font-mono); font-size: 11px; color: var(--secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Models: each download is a row with its switch, what it adds, its size and its state. */
+.model-row { align-items: flex-start; }
+.model-row input[type="checkbox"] { margin-top: 3px; accent-color: var(--lens); }
+.model-row .name .flag { margin-left: 8px; }
+.model-status { font-size: 12px; color: var(--secondary); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.model-status.problem { color: var(--danger); }
+.model-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.model-row .confirm { margin-top: 8px; }

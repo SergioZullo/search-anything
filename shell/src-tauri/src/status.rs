@@ -341,7 +341,7 @@ impl Status {
 
     /// Something is under way or can't start: Index Now has nothing to add.
     pub fn busy(&self, model: &Value) -> bool {
-        model["state"] != "ready" || self.measuring || self.paused || self.held_until.is_some()
+        !matches!(model["state"].as_str(), Some("ready" | "off")) || self.measuring || self.paused || self.held_until.is_some()
             || matches!(self.activity, Activity::Indexing { .. } | Activity::Finishing { .. })
     }
 
@@ -365,6 +365,9 @@ impl Status {
                 return Some(format!("Matching words only until the model has downloaded ({}%)", (fraction(model) * 100.0) as u64))
             }
             Some("waiting" | "failed") => return Some("Matching words only: the model isn't downloaded".into()),
+            Some("queued") => return Some("Matching words only until the model has downloaded".into()),
+            // Nothing is downloaded by choice (Settings → Models): not a problem, but results are by words.
+            Some("off") => return Some("Matching words only: the search model is off".into()),
             _ => {}
         }
         if let Activity::Indexing { done, total } = self.activity {
@@ -421,6 +424,7 @@ fn download_line(model: &Value) -> Option<String> {
         "downloading" => Some(format!("Downloading the model · {}%", (fraction(model) * 100.0) as u64)),
         "checking" => Some("Checking the model download…".into()),
         "waiting" => Some("Model download: waiting for the network".into()),
+        "queued" => Some("Waiting for another download to finish".into()),
         "failed" => Some("⚠︎ The model download stopped".into()),
         _ => None,
     }
@@ -456,6 +460,39 @@ pub fn number(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_the_search_model_off_words_are_searched_and_indexing_is_not_held_up() {
+        let off = json!({"state": "off"});
+        let status = Status::default();
+        assert_eq!(status.caveat(&off).as_deref(), Some("Matching words only: the search model is off"));
+        assert!(!status.busy(&off), "Index Now has something to do: the words");
+        assert_eq!(status.line(true, &off), "Starting…", "no download line for a download nobody asked for");
+        assert!(status.busy(&json!({"state": "queued"})));
+        assert_eq!(status.line(true, &json!({"state": "queued"})), "Waiting for another download to finish");
+    }
+
+    /// The events a real basic-mode run of the Rust engine gave (no model: `index-service --supervise --backfill`, two text
+    /// files and a picture it doesn't own), as the status reads them with the search model off.
+    #[test]
+    fn a_basic_mode_run_reads_as_done_and_not_as_waiting_or_indexing() {
+        let off = json!({"state": "off"});
+        let mut status = Status::default();
+        let said = |status: &mut Status, event: Value| status.apply_from(Engine::Rust, &event);
+        said(&mut status, json!({"event": "sync", "files": 2, "new": 2, "pending": 2, "searchable": 0, "vectors": 0, "meaning_waiting": 0,
+                                  "left_out": {"/docs": {"other type": 1}}}));
+        assert_eq!(status.line(true, &off), "Indexing 0% · 0 of 2");
+        said(&mut status, json!({"event": "file", "done": 1, "total": 2}));
+        said(&mut status, json!({"event": "file", "done": 2, "total": 2}));
+        said(&mut status, json!({"event": "summary", "new": false}));
+        said(&mut status, json!({"event": "waiting", "for": "model", "files": 2, "pending": 0, "searchable": 2, "vectors": 0, "meaning_waiting": 2}));
+        said(&mut status, json!({"event": "exit", "reason": "model", "status": 0}));
+        assert_eq!(status.caveat(&off).as_deref(), Some("Matching words only: the search model is off"));
+        assert!(!status.busy(&off), "nothing under way, and Index Now has something to look at");
+        assert_eq!(status.progress(&off), None);
+        let line = status.line(true, &off);
+        assert!(!line.contains("Indexing") && !line.contains('⚠'), "{line}");
+    }
 
     #[test]
     fn lines() {

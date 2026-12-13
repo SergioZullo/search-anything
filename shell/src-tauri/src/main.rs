@@ -20,12 +20,13 @@ mod launch;
 mod locks;
 mod mac;
 mod merge;
+mod model_choices;
+mod models;
 mod moments;
 mod options;
 mod places;
 mod preview;
 mod preview_worker;
-mod purpose_model;
 mod razor;
 mod searchers;
 mod settings;
@@ -36,7 +37,7 @@ mod watcher;
 mod wayland;
 
 use engines::{Engine, Turn, Turns};
-use helper::{Helper, IndexService, Launch, ModelDownload, SearchService};
+use helper::{Helper, IndexService, Launch, SearchService};
 use searchers::{Folders, Searchers};
 use hotkey::Method;
 use locks::Ordered;
@@ -68,14 +69,14 @@ const WINDOW: &str = "main";
 /// old flag as it is (set, if the old download was stopped), so a download that was let go still hears its stop and never
 /// takes the new one's place.
 #[derive(Clone, Default)]
-struct PurposeRun {
+struct DownloadRun {
     stop: Arc<AtomicBool>,
     generation: u64,
 }
 
-impl PurposeRun {
+impl DownloadRun {
     /// The run that starts now (this one is kept in `self`).
-    fn begin(&mut self) -> PurposeRun {
+    fn begin(&mut self) -> DownloadRun {
         self.generation += 1;
         self.stop = Arc::new(AtomicBool::new(false));
         self.clone()
@@ -117,11 +118,19 @@ struct Shell {
     count_cancel: Ordered<Option<Arc<AtomicBool>>>,
     /// The Rust engine's program is missing, and that was said.
     engine_said: AtomicBool,
-    model: ModelDownload,
+    /// The search model's two halves are fetched by one thread, in order, with the downloader the descriptions' model uses
+    /// (models.rs). Its stop flag and generation, the thread, and where it is.
+    search_run: Ordered<DownloadRun>,
+    search_thread: Ordered<Option<std::thread::JoinHandle<()>>>,
+    /// One start of the search model's download at a time (`start_search_download`).
+    search_start: Ordered<()>,
+    search_progress: Ordered<model_choices::SearchProgress>,
+    /// A download is running (either): the next waits for it, so that there is one at a time (models::Turn).
+    download_busy: AtomicBool,
     /// The descriptions' model (purpose_model.rs): {"state": "none|downloading|ready|failed", …}, and the stop flag of a
     /// download that is running.
     purpose_model: Ordered<Value>,
-    purpose_run: Ordered<PurposeRun>,
+    purpose_run: Ordered<DownloadRun>,
     /// The thread that downloads it, while one does (ended and waited for when the program quits or the level goes off).
     purpose_thread: Ordered<Option<std::thread::JoinHandle<()>>>,
     /// Held while "does anyone want the model?" is asked and answered by fetching or discarding it, so that the two don't
@@ -167,8 +176,6 @@ struct Shell {
     /// The speed check is running (`measure_then_index`): indexing waits for it, so that the two don't share the
     /// processor.
     measuring: AtomicBool,
-    /// The model download was run once more after it ended without a final word (model_event).
-    model_rerun: AtomicBool,
     /// Folder estimates running (setup's list): the speed check waits for them, for the same reason.
     estimating: AtomicUsize,
     /// A folder was taken out: the next index helper drops its files from the index (`--prune`).
@@ -232,7 +239,7 @@ impl Shell {
     /// The descriptions' model as the window shows it. A file in the models folder that is whole counts as ready.
     fn purpose_model_state(&self) -> Value {
         let state = self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if state["state"] == "none" && purpose_model::present(&self.options.models.folder).is_some() {
+        if state["state"] == "none" && models::present(pin_folder(&self.options, models::Id::Purpose), models::purpose()).is_some() {
             return json!({"state": "ready"});
         }
         state
@@ -241,14 +248,16 @@ impl Shell {
     /// The model file when it is whole and is the pinned one (its SHA-256 is checked once for the file as it is). A file of the
     /// right size that isn't it is said, so that the page shows it, and is not handed to the engine.
     fn verified_purpose_model(&self) -> Option<PathBuf> {
-        let folder = &self.options.models.folder;
-        purpose_model::present(folder)?;
+        // The descriptions' model is kept in the app's own folder, even when the search model is DigUp's (only read), or used
+        // in place from DigUp's when that is where an earlier version put it.
+        let folder = pin_folder(&self.options, models::Id::Purpose);
+        models::present(folder, models::purpose())?;
         // Not stoppable: this is called off the page's thread, as `verified` was.
-        let (found, why) = match purpose_model::verify(folder, &AtomicBool::new(false)) {
-            purpose_model::Check::Good(file) => (Some(file), String::new()),
-            purpose_model::Check::NotTheModel => (None, "the file in the models folder isn't the model this version uses".to_string()),
-            purpose_model::Check::Unreadable(reason) => (None, format!("the model in the models folder can't be read: {reason}")),
-            purpose_model::Check::Stopped => (None, "the model in the models folder wasn't checked".to_string()),
+        let (found, why) = match models::verify(folder, models::purpose(), &AtomicBool::new(false)) {
+            models::Check::Good(file) => (Some(file), String::new()),
+            models::Check::NotTheModel => (None, "the file in the models folder isn't the model this version uses".to_string()),
+            models::Check::Unreadable(reason) => (None, format!("the model in the models folder can't be read: {reason}")),
+            models::Check::Stopped => (None, "the model in the models folder wasn't checked".to_string()),
         };
         if found.is_none() {
             *self.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "failed", "why": why});
@@ -258,19 +267,25 @@ impl Shell {
 
     /// The helper's command lines (helper.rs): every one carries `--index` and the model's folder.
     fn helper(&self) -> Helper {
-        Helper::new(&self.options, self.settings.lock().unwrap().processor_only)
+        // The setting first: asked for in the same statement, `used_models` would wait for the lock this one holds.
+        let processor_only = self.settings.lock().unwrap().processor_only;
+        Helper::new(&self.options, processor_only).in_models(self.used_models())
     }
 
-    /// `download-model`: fetches what's missing of the model, verifies what's there, says done. It always says where to
-    /// (`--to`): the helper's own default is DigUp's folder.
-    fn download_launch(&self) -> Launch {
-        let to = self.options.models.folder.display().to_string();
-        self.launch(vec!["download-model".to_string(), "--to".to_string(), to], "model.log")
+    /// `run` is the newest download of its kind (older ones, let go when the wait for them ran out, say nothing).
+    fn is_newest(&self, current: &Ordered<DownloadRun>, run: &DownloadRun) -> bool {
+        current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation == run.generation
     }
 
-    /// A background helper (indexing, the download), below the person's own programs for the processor.
-    fn launch(&self, args: Vec<String>, log: &str) -> Launch {
-        self.helper().launch(args, self.logs.join(log), true)
+    /// Which downloads are wanted, as the choices, the files and what needs the descriptions' model say now.
+    fn model_wants(&self) -> model_choices::Wants {
+        wants_now(&self.settings, &self.options)
+    }
+
+    /// The folder the helpers are told to read models from: the models folder, or while the search model is off an empty
+    /// place, because the engines find a model only by its file there and the file is kept (DECISIONS 17).
+    fn used_models(&self) -> PathBuf {
+        used_models_folder(self.model_wants(), &self.options.models.folder)
     }
 
     /// The Rust engine's filters and limits are files beside the settings (never in the index folder).
@@ -287,9 +302,12 @@ impl Shell {
             return Err(format!("the engine for code and text files isn't there ({})", self.options.engine.display()));
         }
         let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let wants = self.model_wants();
+        // The descriptions' switches are given as they are, and with the model off none is handed over: the engine then waits
+        // for it and keeps what it wrote (given the levels off it would delete the descriptions, model_choices.rs).
         let mut engine_config = engines::rust_config(&settings, &self.folders(), &self.code_folders());
-        // Only a whole model is handed over: a part that is still arriving is not a model.
-        engine_config.purpose_model = self.verified_purpose_model();
+        // Only a whole model is handed over: a part that is still arriving is not a model. And only a wanted one.
+        engine_config.purpose_model = if wants.purpose { self.verified_purpose_model() } else { None };
         let config = serde_json::to_vec_pretty(&engine_config).map_err(|error| error.to_string())?;
         let limits = serde_json::to_vec_pretty(&engines::rust_limits(&settings)).map_err(|error| error.to_string())?;
         let (config_file, limits_file) = self.config_files();
@@ -300,8 +318,13 @@ impl Shell {
         }
         let args = engines::rust_index_arguments(&config_file, &limits_file, prune);
         // Its supervisor puts the real work under `taskpolicy` itself.
-        let mut launch = Helper::for_engine(&self.options, Engine::Rust, settings.processor_only).launch(args, self.logs.join("engine-index.log"), false);
-        launch.stamp = format!("{}\n{}", String::from_utf8_lossy(&config), String::from_utf8_lossy(&limits));
+        let models = self.used_models();
+        let mut launch = Helper::for_engine(&self.options, Engine::Rust, settings.processor_only)
+            .in_models(models.clone())
+            .launch(args, self.logs.join("engine-index.log"), false);
+        // The folder it reads models from is part of what a running one is told apart by: the same arguments with the search
+        // model switched off or on again are different work.
+        launch.stamp = format!("{}\n{}\n{}", String::from_utf8_lossy(&config), String::from_utf8_lossy(&limits), models.display());
         Ok(launch)
     }
 
@@ -320,7 +343,7 @@ impl Shell {
         }
         let listed = engines::left_out_folders(&lines, &roots);
         let args = engines::swift_index_arguments(&settings, &main, prune, &listed);
-        Some(Helper::new(&self.options, settings.processor_only).launch(args, self.logs.join("index.log"), true).at_utility())
+        Some(Helper::new(&self.options, settings.processor_only).in_models(self.used_models()).launch(args, self.logs.join("index.log"), true).at_utility())
     }
 
     /// Where the code index is (deleted when code search is turned off).
@@ -328,9 +351,6 @@ impl Shell {
         vec![options::text_index(&self.options.index).join("code")]
     }
 
-    fn model_ready(&self) -> bool {
-        self.model_state.lock().unwrap()["state"] == "ready"
-    }
 
     /// The panel sits centered in a window that fills the screen (Settings, on Wayland only).
     fn centers_panel(&self) -> bool {
@@ -371,7 +391,7 @@ fn search_folders(shell: &Shell) -> Folders {
         ignore: engines::ignore_lines(&settings),
         documents: settings.documents_engine,
         pdf: settings.pdf_engine,
-        purpose: purpose_on(&settings, &shell.code_folders()),
+        purpose: purpose_on(&settings, &shell.code_folders()) && shell.model_wants().purpose,
     }
 }
 
@@ -392,13 +412,16 @@ fn update_settings_if_changed_in<R>(
     change: impl FnOnce(&mut Settings) -> Result<(R, bool), String>,
 ) -> Result<R, String> {
     let _saving = save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The change is made to a copy, which is saved first and takes the place of the settings only if that worked: a save that
+    // fails leaves the settings in memory as they were, matching the file.
     let (done, copy) = {
-        let mut settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (done, changed) = change(&mut settings)?;
-        (done, changed.then(|| settings.clone()))
+        let mut copy = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let (done, changed) = change(&mut copy)?;
+        (done, changed.then_some(copy))
     };
     if let Some(copy) = copy {
         copy.save(path).map_err(|error| format!("can't save the settings: {error}"))?;
+        *settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = copy;
     }
     Ok(done)
 }
@@ -411,13 +434,47 @@ fn code_folders_of(options: &Options, settings: &Ordered<Settings>) -> Vec<Strin
     settings.lock().unwrap().code_folders.clone()
 }
 
-/// Whether the descriptions' model is wanted, as the settings are now: a code folder has descriptions on, or the documents
-/// are described (`describeDocuments`). One file serves both, so the download ends only when neither wants it.
+/// Whether the descriptions' model is wanted, as the choices, the files and the settings are now: chosen in Settings → Models,
+/// or needed by a code folder's descriptions or the documents' (`describeDocuments`), and never without the text half it
+/// needs. One file serves both uses, so the download ends only when neither wants it.
 fn purpose_wanted(settings: &Ordered<Settings>, options: &Options) -> bool {
-    // The folders first: asked inside the same statement as the guard, `code_folders_of` waits for the lock the guard holds.
-    let code_folders = code_folders_of(options, settings);
-    let settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    purpose_on(&settings, &code_folders) || settings.describe_documents
+    wants_now(settings, options).purpose
+}
+
+/// What is on disk of each model, whole (by size).
+fn on_disk(folder: &Path) -> model_choices::OnDisk {
+    let has = |id| models::present(folder, models::pin(id)).is_some();
+    model_choices::OnDisk { text: has(models::Id::Text), media: has(models::Id::Media), purpose: has(models::Id::Purpose) }
+}
+
+/// What is on disk of each model: the search halves in the models folder (maybe DigUp's), the descriptions' model where
+/// `pin_folder` says.
+fn on_disk_in(options: &Options) -> model_choices::OnDisk {
+    let search = on_disk(&options.models.folder);
+    model_choices::OnDisk { purpose: models::present(pin_folder(options, models::Id::Purpose), models::purpose()).is_some(), ..search }
+}
+
+/// Something that needs the descriptions' model is switched on (the documents', or a code folder's method descriptions).
+fn dependents_want_purpose_now(shell: &Shell) -> bool {
+    model_choices::dependents_want_purpose(&shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// Which downloads are wanted, as the settings and the files say. The files are looked at after the settings are let go.
+fn wants_now(settings: &Ordered<Settings>, options: &Options) -> model_choices::Wants {
+    let (choices, dependents) = {
+        let settings = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (settings.models, model_choices::dependents_want_purpose(&settings))
+    };
+    model_choices::wants(&choices, on_disk_in(options), dependents)
+}
+
+/// The name of a folder that is never made. With the search model switched off the helpers are told to look for models there:
+/// the model files stay where they are, untouched, and no engine finds one.
+const NOT_IN_USE: &str = "not-in-use";
+
+/// The folder the helpers are told to read models from.
+fn used_models_folder(wants: model_choices::Wants, folder: &Path) -> PathBuf {
+    if wants.text { folder.to_path_buf() } else { folder.join(NOT_IN_USE) }
 }
 
 /// Some code folder has descriptions on (with the structure level on, which they need): searches then ask for the re-rank.
@@ -1117,7 +1174,7 @@ fn main() {
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_documents_engine, set_pdf_engine, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
-            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, set_describe_documents, retry_purpose_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
+            remove_code_folder, turn_off_code, set_code_editor, set_structure, set_purpose, set_describe_documents, retry_purpose_model, models_info, set_model, delete_model, retry_model, window_resized, copy_file, drag_out, set_hotkey, hold_hotkey,
             set_tray_click, check_for_updates, offer_update, set_update_checks, open_licenses, apps_for, open_with,
             set_open_with, clear_open_with, direct_app_for, open_link, preview_text, preview_cancel
         ])
@@ -1183,8 +1240,13 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         let shared = shared_folders.clone();
         move || vec![shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request(engine)]
     };
+    // The search model switched off: the searchers are told to look for it where none is (see `used_models_folder`).
+    let used = used_models_folder(
+        model_choices::wants(&settings.models, on_disk_in(&options), model_choices::dependents_want_purpose(&settings)),
+        &options.models.folder,
+    );
     let rust_search = SearchService::new(
-        Helper::for_engine(&options, Engine::Rust, settings.processor_only).launch(rust_args, logs.join("engine-search.log"), false),
+        Helper::for_engine(&options, Engine::Rust, settings.processor_only).in_models(used.clone()).launch(rust_args, logs.join("engine-search.log"), false),
         {
             let app = handle.clone();
             move |event| search_event(&app, Engine::Rust, event)
@@ -1193,7 +1255,7 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     .told_on_start(told(Engine::Rust));
     let swift_search = SearchService::new(
         // Not in the background: it answers typing.
-        Helper::new(&options, settings.processor_only).launch(swift_args, logs.join("search.log"), false),
+        Helper::new(&options, settings.processor_only).in_models(used.clone()).launch(swift_args, logs.join("search.log"), false),
         {
             let app = handle.clone();
             move |event| search_event(&app, Engine::Swift, event)
@@ -1209,10 +1271,6 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
     let rust_index = IndexService::new({
         let app = handle.clone();
         move |event| index_event(&app, Engine::Rust, event)
-    });
-    let model = ModelDownload::new({
-        let app = handle.clone();
-        move |event| model_event(&app, event)
     });
     // Previews show files from the chosen folders (and the helper's renders, once it says where the index is).
     for root in &settings.folders {
@@ -1239,9 +1297,13 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         rust_crashes: Ordered::new(locks::LEAF, "rust_crashes", Default::default()),
         engine_said: AtomicBool::new(false),
         count_cancel: Ordered::new(locks::LEAF, "count_cancel", None),
-        model,
+        search_run: Ordered::new(locks::LEAF, "search_run", DownloadRun::default()),
+        search_thread: Ordered::new(locks::LEAF, "search_thread", None),
+        search_start: Ordered::new(locks::SEARCH_START, "search_start", ()),
+        search_progress: Ordered::new(locks::LEAF, "search_progress", model_choices::SearchProgress::default()),
+        download_busy: AtomicBool::new(false),
         purpose_model: Ordered::new(locks::LEAF, "purpose_model", json!({"state": "none"})),
-        purpose_run: Ordered::new(locks::LEAF, "purpose_run", PurposeRun::default()),
+        purpose_run: Ordered::new(locks::LEAF, "purpose_run", DownloadRun::default()),
         purpose_thread: Ordered::new(locks::LEAF, "purpose_thread", None),
         purpose_decide: Ordered::new(locks::DECIDE, "purpose_decide", ()),
         model_state: Ordered::new(locks::LEAF, "model_state", json!({"state": "checking"})),
@@ -1265,7 +1327,6 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         debug_query_sent: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         measuring: AtomicBool::new(false),
-        model_rerun: AtomicBool::new(false),
         estimating: AtomicUsize::new(0),
         prune: AtomicBool::new(false),
         logs,
@@ -1329,13 +1390,13 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         warm.swift_files.store(warm.status.lock().unwrap().engine_files(Engine::Swift), Ordering::Relaxed);
         changed(&counted);
     });
-    if shell.options.models.borrowed {
-        // DigUp's model files are all there and are only read: nothing to fetch, and nothing may be written there.
+    // What the person chose to have (Settings → Models) is fetched, or said to be here: DigUp's borrowed files are only read.
+    // Off this thread, as the first state was: it says it with the app's other start-up news, after setup has returned.
+    {
         let handle = handle.clone();
-        tauri::async_runtime::spawn(async move { model_event(&handle, json!({"event": "done"})) });
-    } else if let Err(error) = shell.model.run(&shell.download_launch()) {
-        model_event(&handle, json!({"event": "error", "message": error}));
+        std::thread::spawn(move || start_search_download(&handle));
     }
+    adopt_digups_purpose_model(&handle);
     if !shell.folders().is_empty() || !shell.code_folders().is_empty() {
         watch_folders(&handle);
     } else {
@@ -1428,11 +1489,25 @@ fn watch_folders(app: &AppHandle) {
 fn may_index(shell: &Shell, engine: Engine) -> bool {
     // Removing a folder needs a helper to prune the index, even without a model; with no folder at all, nothing starts.
     engines::may_start(!shell.folders().is_empty() || !shell.code_folders().is_empty(), shell.prune.load(Ordering::SeqCst),
-                       shell.model_ready())
+                       engine_has_its_models(shell, engine))
         && !shell.measuring.load(Ordering::SeqCst) && !shell.quitting.load(Ordering::SeqCst) && {
             let status = shell.status.lock().unwrap();
             !status.paused && (engine == Engine::Rust || status.held_until.is_none())
         }
+}
+
+/// The models `engine` needs are in, or it needs none. The Rust engine indexes words with none and adds meaning when the text
+/// half is there; the Swift engine loads both halves together (`LlamaModels.complete`) and does nothing without them, so it
+/// is not started at all unless both are chosen and in. What it would have read is listed (`model_choices::left_out`).
+fn engine_has_its_models(shell: &Shell, engine: Engine) -> bool {
+    engine_models_ready(shell.model_wants(), on_disk_in(&shell.options), engine)
+}
+
+fn engine_models_ready(wants: model_choices::Wants, there: model_choices::OnDisk, engine: Engine) -> bool {
+    match engine {
+        Engine::Rust => !wants.text || there.text,
+        Engine::Swift => wants.text && wants.media && there.text && there.media,
+    }
 }
 
 /// What a start of indexing is for.
@@ -1601,7 +1676,7 @@ fn delete_code_index(shell: &Arc<Shell>) {
 
 fn stop_helpers(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>();
-    shell.model.stop();
+    stop_download(&shell.search_run, &shell.search_thread);
     shell.swift_index.stop();
     shell.rust_index.stop();
     shell.searchers.stop();
@@ -1613,7 +1688,7 @@ fn stop_purpose_download(shell: &Shell) {
     stop_download(&shell.purpose_run, &shell.purpose_thread);
 }
 
-fn stop_download(run: &Ordered<PurposeRun>, thread: &Ordered<Option<std::thread::JoinHandle<()>>>) {
+fn stop_download(run: &Ordered<DownloadRun>, thread: &Ordered<Option<std::thread::JoinHandle<()>>>) {
     /// The longest the caller (which may be the main thread) waits for the download's thread. It looks at the stop flag every
     /// 250 ms while curl runs and between the 8 MB pieces of a checksum, so it is gone in well under this; past it the
     /// thread is let go (curl is already killed, and the thread ends when it next looks).
@@ -1631,21 +1706,19 @@ fn stop_download(run: &Ordered<PurposeRun>, thread: &Ordered<Option<std::thread:
     }
 }
 
-/// Ends the download and removes what it had fetched (`.part` and its `.pid`, which can be most of 1.3 GB), and tells the page
-/// there is none. A whole model file is left alone. For when nobody wants the model any more.
+/// Ends the download and tells the page there is none. What it had fetched (`.part`, which can be most of 1.3 GB) and a whole
+/// model file are left: only the delete command throws bytes away, and a part is picked up where it stopped if the model is
+/// switched on again. For when nobody wants the model any more.
 fn discard_download(
     folder: &Path,
-    run: &Ordered<PurposeRun>,
+    run: &Ordered<DownloadRun>,
     thread: &Ordered<Option<std::thread::JoinHandle<()>>>,
     state: &Ordered<Value>,
 ) {
     stop_download(run, thread);
-    let part = folder.join(format!("{}.part", purpose_model::FILE));
-    // A curl a dead program left on the part would write it again after it is removed.
-    // A curl a dead program left on the part would write it again after it is removed.
-    purpose_model::end_orphan(&part);
-    let _ = std::fs::remove_file(&part);
-    let _ = std::fs::remove_file(format!("{}.pid", part.display()));
+    let part = folder.join(format!("{}.part", models::purpose().file));
+    // A curl a dead program left on the part would go on writing it: ended (only its id file goes, not the part).
+    models::end_orphan(&part);
     *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "none"});
 }
 
@@ -1654,7 +1727,7 @@ fn discard_download(
 fn discard_unwanted_purpose_download(shell: &Shell) {
     let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !purpose_wanted(&shell.settings, &shell.options) {
-        discard_download(&shell.options.models.folder, &shell.purpose_run, &shell.purpose_thread, &shell.purpose_model);
+        discard_download(&shell.options.own_models, &shell.purpose_run, &shell.purpose_thread, &shell.purpose_model);
     }
 }
 
@@ -1664,7 +1737,7 @@ fn fetch_purpose_model_if_wanted(app: &AppHandle, only_if_absent: bool) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     let _deciding = shell.purpose_decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let wanted = purpose_wanted(&shell.settings, &shell.options);
-    if wanted && (!only_if_absent || purpose_model::present(&shell.options.models.folder).is_none()) {
+    if wanted && (!only_if_absent || models::present(pin_folder(&shell.options, models::Id::Purpose), models::purpose()).is_none()) {
         fetch_purpose_model(app);
     }
 }
@@ -1672,7 +1745,7 @@ fn fetch_purpose_model_if_wanted(app: &AppHandle, only_if_absent: bool) {
 /// Runs a download's body so that a panic ends in a failed state (and a new download may start: the start refuses while the
 /// state says "checking" or "downloading") instead of leaving it as it was. Only the newest download writes the state. Gives
 /// back whether the body panicked. (A release build aborts on a panic, as its profile says; this holds in builds that unwind.)
-fn guarded_download(state: &Ordered<Value>, run: &Ordered<PurposeRun>, generation: u64, body: impl FnOnce()) -> bool {
+fn guarded_download(state: &Ordered<Value>, run: &Ordered<DownloadRun>, generation: u64, body: impl FnOnce()) -> bool {
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err();
     if panicked {
         let current = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation == generation;
@@ -1778,7 +1851,7 @@ fn show_panel(app: &AppHandle) {
     let _ = panel.emit("panel-shown", ());
     // The Rust searcher starts and loads its model now, while the person types.
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    if !shell.quitting.load(Ordering::SeqCst) && (!shell.code_folders().is_empty() || !shell.folders().is_empty()) {
+    if !shell.quitting.load(Ordering::SeqCst) && shell.model_wants().text && (!shell.code_folders().is_empty() || !shell.folders().is_empty()) {
         tauri::async_runtime::spawn(async move { shell.searchers.warm().await });
     }
     if cfg!(debug_assertions) {
@@ -2298,13 +2371,33 @@ async fn set_purpose(app: AppHandle, shell: State<'_, Arc<Shell>>, folder: Strin
     })?;
     if changed {
         if on {
-            fetch_purpose_model_if_wanted(&app, false);
+            descriptions_switched_on(&app, &shell)?;
         } else {
             // Nobody wants the model any more: the download ends and what it had fetched goes (it can be most of 1.3 GB).
             discard_unwanted_purpose_download(&shell);
         }
         tell_searchers(&app);
         run_index(&app);
+    }
+    Ok(())
+}
+
+/// Something that needs the descriptions' model was switched on: the model is wanted (and the text half it needs), as if it
+/// had been switched on in Settings → Models, and is fetched if it isn't here (1.3 GB, once, from the pinned address).
+fn descriptions_switched_on(app: &AppHandle, shell: &Shell) -> Result<(), String> {
+    let there = on_disk_in(&shell.options);
+    let changes = shell.update_settings_if_changed(|settings| {
+        let before = settings.models;
+        let changes = model_choices::dependents_switched_on(settings, there);
+        let changed = settings.models != before;
+        Ok((changes, changed))
+    })?;
+    if changes.iter().any(|(id, _)| *id != models::Id::Purpose) {
+        // The text half came on with it: the helpers and the downloads follow.
+        models_applied(app);
+    } else {
+        fetch_purpose_model_if_wanted(app, false);
+        emit_models(app);
     }
     Ok(())
 }
@@ -2321,7 +2414,7 @@ async fn set_describe_documents(app: AppHandle, shell: State<'_, Arc<Shell>>, on
     let changed = set_describe_documents_in(&shell.save_lock, &shell.settings, &shell.settings_path, on)?;
     if changed {
         if on {
-            fetch_purpose_model_if_wanted(&app, false);
+            descriptions_switched_on(&app, &shell)?;
         } else {
             discard_unwanted_purpose_download(&shell);
         }
@@ -2345,7 +2438,13 @@ fn set_describe_documents_in(save_lock: &Ordered<()>, settings: &Ordered<Setting
 
 /// Settings → Code: the model's download again, after it failed or was left unfinished.
 #[tauri::command]
-fn retry_purpose_model(app: AppHandle) {
+fn retry_purpose_model(app: AppHandle, shell: State<'_, Arc<Shell>>) {
+    // Descriptions are on and the model was switched off in Models: the button there reads "Switch on", and does.
+    let (dependents, wanted) = (dependents_want_purpose_now(&shell), shell.model_wants().purpose);
+    if dependents && !wanted {
+        let _ = descriptions_switched_on(&app, &shell);
+        return;
+    }
     fetch_purpose_model_if_wanted(&app, false);
 }
 
@@ -2376,10 +2475,10 @@ fn resume_purpose_model(app: &AppHandle) {
 /// engine gets it (a new config) when it is whole.
 fn fetch_purpose_model(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    let folder = shell.options.models.folder.clone();
+    let folder = pin_folder(&shell.options, models::Id::Purpose).to_path_buf();
     {
         let mut state = shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(state["state"].as_str(), Some("downloading" | "checking")) {
+        if matches!(state["state"].as_str(), Some("downloading" | "checking" | "queued")) {
             return;
         }
         *state = json!({"state": "checking"});
@@ -2396,19 +2495,28 @@ fn fetch_purpose_model(app: &AppHandle) {
 }
 
 /// The download thread's work: check what is here, or fetch it, and say how it went.
-fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, run: &PurposeRun) {
+fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, run: &DownloadRun) {
     // A download that was let go (the wait for it ran out) and a newer one may run together for a moment: only the
     // newest says anything, so an old end can't write over what the new one is doing.
     let say = |state: Value| -> bool {
-        let current = shell.purpose_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation == run.generation;
+        let current = shell.is_newest(&shell.purpose_run, run);
         if current {
             *shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
             let _ = app.emit("purpose-model", shell.purpose_model_state());
         }
         current
     };
+    let pin = models::purpose();
+    // `folder` is the app's own (`Options::own_models`), never DigUp's: that one is only read (an earlier version wrote the
+    // model there when the search model was DigUp's).
+    // When the file is DigUp's (used in place) it is only checked: a download goes to our own folder, never there.
+    if purpose_is_digups(&shell.options) && models::present(folder, pin).is_none() {
+        say(json!({"state": "failed", "why": "the model in DigUp's folder is no longer there"}));
+        return;
+    }
+    let folder: &Path = if purpose_is_digups(&shell.options) { folder } else { &shell.options.own_models };
     // A model that is here and is the right one is only said to be ready (its sum is worked out here, off the page's thread).
-    if purpose_model::verified_unless_stopped(folder, &run.stop).is_some() {
+    if models::verified_unless_stopped(folder, pin, &run.stop).is_some() {
         if say(json!({"state": "ready"})) {
             run_index(app);
         }
@@ -2420,28 +2528,410 @@ fn download_purpose_model(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, ru
         say(json!({"state": "none"}));
         return;
     }
-    if !say(json!({"state": "downloading", "bytes": 0, "total": purpose_model::BYTES})) {
+    // One download at a time: this waits for the search model's, and says so.
+    let Some(_turn) = models::Turn::take(&shell.download_busy, &run.stop, || {
+        say(json!({"state": "queued"}));
+    }) else {
+        say(json!({"state": "none"}));
+        return;
+    };
+    if !say(json!({"state": "downloading", "bytes": 0, "total": pin.bytes})) {
         return;
     }
-    let url = purpose_model::url();
-    let fetch = purpose_model::Fetch { url: &url, proto: "=https", bytes: purpose_model::BYTES, sha256: purpose_model::SHA256 };
+    let url = pin.url();
+    let fetch = models::Fetch { file: pin.file, url: &url, proto: "=https", bytes: pin.bytes, sha256: pin.sha256 };
     let told = std::sync::atomic::AtomicU64::new(0);
-    let outcome = purpose_model::download(folder, &fetch, &run.stop, |bytes| {
-        // At most about every 16 MB, and the last: the window asks nothing more often.
-        if bytes == purpose_model::BYTES || bytes.saturating_sub(told.load(Ordering::Relaxed)) >= (16 << 20) {
-            told.store(bytes, Ordering::Relaxed);
-            say(json!({"state": "downloading", "bytes": bytes, "total": purpose_model::BYTES}));
-        }
-    });
+    let outcome = models::download_retrying(
+        folder,
+        &fetch,
+        &run.stop,
+        |bytes| {
+            // At most about every 16 MB, and the last: the window asks nothing more often.
+            if bytes == pin.bytes || bytes.saturating_sub(told.load(Ordering::Relaxed)) >= (16 << 20) {
+                told.store(bytes, Ordering::Relaxed);
+                say(json!({"state": "downloading", "bytes": bytes, "total": pin.bytes}));
+            }
+        },
+        |why, _, offline| {
+            let problem = if offline { format!("Waiting for the network: {why}") } else { why.to_string() };
+            say(json!({"state": "downloading", "bytes": told.load(Ordering::Relaxed), "total": pin.bytes, "problem": problem}));
+        },
+        |wait| models::wait_unless_stopped(wait, &run.stop),
+    );
     let state = match outcome {
-        purpose_model::Outcome::Done => json!({"state": "ready"}),
-        purpose_model::Outcome::Stopped => json!({"state": "none"}),
-        purpose_model::Outcome::Failed(why) => json!({"state": "failed", "why": why}),
+        models::Outcome::Done => json!({"state": "ready"}),
+        models::Outcome::Stopped => json!({"state": "none"}),
+        // `download_retrying` ends only with these three: a break is waited out or becomes a `Failed`.
+        models::Outcome::Failed(why) | models::Outcome::Dropped(why) | models::Outcome::Offline(why) | models::Outcome::Throttled(why, _) => json!({"state": "failed", "why": why}),
     };
     let ready = state["state"] == "ready";
     if say(state) && ready {
         run_index(app);
     }
+}
+
+// MARK: Models (Settings → Models, DECISIONS 17)
+
+/// Everything the page shows about the models: each download, whether it is on, its state, and what is not indexed while the
+/// Swift engine can't run.
+fn models_view(shell: &Shell) -> Value {
+    let wants = shell.model_wants();
+    let folder = &shell.options.models.folder;
+    let there = on_disk_in(&shell.options);
+    let progress = shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let running = shell.search_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|thread| !thread.is_finished());
+    let purpose = shell.purpose_model_state();
+    let borrowed = shell.options.models.borrowed;
+    let items: Vec<Value> = models::TABLE
+        .iter()
+        .map(|pin| {
+            let (on, present) = (wants.get(pin.id), there.get(pin.id));
+            let shown = if pin.id == models::Id::Purpose {
+                // The descriptions' model has its own download and its own state.
+                let state = match purpose["state"].as_str() {
+                    Some("none") | None => if present { "ready" } else { "none" },
+                    Some(other) => other,
+                };
+                let state = if present && state != "downloading" { "ready" } else { state };
+                model_choices::Shown {
+                    state: ["none", "queued", "downloading", "checking", "ready", "failed"].into_iter().find(|known| *known == state).unwrap_or("none"),
+                    bytes: purpose["bytes"].as_u64().unwrap_or(0),
+                    why: purpose["why"].as_str().map(str::to_string),
+                    problem: purpose["problem"].as_str().map(str::to_string),
+                }
+            } else {
+                model_choices::shown_half(pin.id, present, on, running, &progress)
+            };
+            json!({
+                "id": pin.id.key(), "title": pin.title, "enables": pin.enables, "size": pin.size_shown, "total": pin.bytes,
+                "on": on, "present": present, "state": shown.state, "bytes": shown.bytes, "why": shown.why, "problem": shown.problem,
+                "needs": pin.requires.map(|id| models::pin(id).title),
+                "needsId": pin.requires.map(models::Id::key),
+                // A file (or what a download left of one) may be deleted when nothing uses it, and only from the app's own folder:
+                // DigUp's search model is only read, the descriptions' model is always ours.
+                "canDelete": (present || has_part(pin_folder(&shell.options, pin.id), pin)) && !on && (!borrowed || pin.id == models::Id::Purpose),
+            })
+        })
+        .collect();
+    let left: Vec<Value> = model_choices::left_out(wants, engines::Owners::of(&shell.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
+        .into_iter()
+        .map(|left| {
+            let title = models::pin(left.needs).title;
+            let note = format!("Not indexed: {}. They need “{title}”.", left.what);
+            json!({"what": left.what, "needs": left.needs.key(), "note": note})
+        })
+        .collect();
+    json!({
+        "folder": folder.display().to_string(), "borrowed": borrowed, "items": items, "left": left,
+        // Nothing chosen: only the words in files are searched.
+        "basic": !wants.text,
+    })
+}
+
+fn emit_models(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let _ = app.emit("models", models_view(&shell));
+}
+
+/// The folder a model is kept in: the search halves where the search model is; the descriptions' model in the app's own, or,
+/// when ours has none and DigUp's Models folder has one that has been checked against the pinned SHA-256 (an earlier version
+/// wrote it there), in DigUp's, where it is used in place and only read.
+fn pin_folder(options: &Options, id: models::Id) -> &Path {
+    if id != models::Id::Purpose {
+        return &options.models.folder;
+    }
+    let pin = models::purpose();
+    match &options.digup_models {
+        Some(theirs) if models::present(&options.own_models, pin).is_none() && models::known_good(theirs, pin) => theirs,
+        _ => &options.own_models,
+    }
+}
+
+/// The descriptions' model is DigUp's file, used in place.
+fn purpose_is_digups(options: &Options) -> bool {
+    options.digup_models.as_deref().is_some_and(|theirs| pin_folder(options, models::Id::Purpose) == theirs)
+}
+
+/// Checks, once and off the page's thread, a descriptions' model in DigUp's folder that ours has no copy of; when it is the
+/// pinned one, it is used where it is (`pin_folder`) and the app follows. Nothing is written there.
+fn adopt_digups_purpose_model(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    let pin = models::purpose();
+    let Some(theirs) = shell.options.digup_models.clone() else { return };
+    if models::present(&shell.options.own_models, pin).is_some() || models::present(&theirs, pin).is_none() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Read only: one pass over the file (1.3 GB, at low priority of this thread), remembered by size and date.
+        if matches!(models::verify(&theirs, pin, &AtomicBool::new(false)), models::Check::Good(_)) {
+            models_applied(&app);
+        }
+    });
+}
+
+/// A download of `pin` left a part in `folder`.
+fn has_part(folder: &Path, pin: &models::Pin) -> bool {
+    folder.join(format!("{}.part", pin.file)).is_file() || folder.join(format!("{}.partial", pin.file)).is_file()
+}
+
+/// Removes what a download of `pin` left (its part, the id of its curl, the Swift helper's partial). The whole file is not
+/// touched: only the delete command removes that.
+fn remove_partial_files(folder: &Path, pin: &models::Pin) {
+    let part = folder.join(format!("{}.part", pin.file));
+    // A curl a dead program left on the part would write it again after it is removed.
+    models::end_orphan(&part);
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(format!("{}.pid", part.display()));
+    let _ = std::fs::remove_file(folder.join(format!("{}.partial", pin.file)));
+}
+
+/// (Re)starts the thread that fetches the search model's halves that are chosen and not here, one after the other, and says
+/// the state (`model_event`). What a half that is no longer chosen had fetched goes; a whole file stays.
+fn start_search_download(app: &AppHandle) {
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    // One start at a time: two that overlapped could each begin a run and one would lose its stop flag.
+    let starting = shell.search_start.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wants = shell.model_wants();
+    let folder = shell.options.models.folder.clone();
+    // A half switched off keeps what it had fetched, as it keeps a whole file: only the delete command removes either.
+    let missing: Vec<models::Id> =
+        models::SEARCH_HALVES.into_iter().filter(|id| wants.get(*id) && models::present(&folder, models::pin(*id)).is_none()).collect();
+    let running = shell.search_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|thread| !thread.is_finished());
+    // What it was started for and is not here yet: a half that has arrived since is no longer what it is fetching.
+    let target: Vec<models::Id> = shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).target.iter()
+        .copied().filter(|id| models::present(&folder, models::pin(*id)).is_none()).collect();
+    // DigUp's folder is only read, and holds both halves: nothing is fetched into it. And a download that is fetching just
+    // what is missing is not stopped for a change of something else.
+    let plan = model_choices::plan_search_download(&missing, shell.options.models.borrowed, running.then_some(target.as_slice()));
+    if plan == model_choices::Plan::Keep {
+        drop(starting);
+        emit_models(app);
+        return;
+    }
+    stop_download(&shell.search_run, &shell.search_thread);
+    *shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        model_choices::SearchProgress { target: missing.clone(), ..model_choices::SearchProgress::default() };
+    if plan == model_choices::Plan::Nothing {
+        drop(starting);
+        model_event(app, json!({"event": if wants.text { "done" } else { "off" }}));
+        emit_models(app);
+        return;
+    }
+    let run = shell.search_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin();
+    let thread_app = app.clone();
+    let handle = std::thread::spawn(move || {
+        let shell = thread_app.state::<Arc<Shell>>().inner().clone();
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| download_search_halves(&thread_app, &shell, &folder, &run)));
+        if body.is_err() && shell.is_newest(&shell.search_run, &run) {
+            model_event(&thread_app, json!({"event": "error", "message": "the download stopped without saying why"}));
+            emit_models(&thread_app);
+        }
+    });
+    *shell.search_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+    drop(starting);
+    emit_models(app);
+}
+
+/// The download thread's work: each chosen half that is missing, with the shell's downloader, one transfer at a time (this
+/// waits for the descriptions' model's if that is running). A half that arrives is used at once: the Rust engine starts
+/// meaning with the text half, the Swift engine when both are in.
+fn download_search_halves(app: &AppHandle, shell: &Arc<Shell>, folder: &Path, run: &DownloadRun) {
+    let newest = || shell.is_newest(&shell.search_run, run);
+    let progress = |change: &dyn Fn(&mut model_choices::SearchProgress)| {
+        if newest() {
+            change(&mut shell.search_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    };
+    let say = |event: Value| {
+        if newest() {
+            model_event(app, event);
+            emit_models(app);
+        }
+    };
+    let wants = shell.model_wants();
+    let chosen: Vec<models::Id> = models::SEARCH_HALVES.into_iter().filter(|id| wants.get(*id)).collect();
+    let total: u64 = chosen.iter().map(|id| models::pin(*id).bytes).sum();
+    let have = |chosen: &[models::Id]| -> u64 {
+        chosen.iter().filter(|id| models::present(folder, models::pin(**id)).is_some()).map(|id| models::pin(*id).bytes).sum()
+    };
+    let Some(_turn) = models::Turn::take(&shell.download_busy, &run.stop, || {
+        progress(&|state| state.waiting_for_turn = true);
+        say(json!({"event": "queued"}));
+    }) else {
+        return;
+    };
+    progress(&|state| state.waiting_for_turn = false);
+    for id in chosen.iter().copied() {
+        let pin = models::pin(id);
+        if models::present(folder, pin).is_some() {
+            continue;
+        }
+        progress(&|state| state.current = Some((id, 0)));
+        let before = have(&chosen);
+        say(json!({"event": "progress", "all_bytes": before, "all_total": total}));
+        let url = pin.url();
+        let fetch = models::Fetch { file: pin.file, url: &url, proto: "=https", bytes: pin.bytes, sha256: pin.sha256 };
+        let told = std::sync::atomic::AtomicU64::new(0);
+        let outcome = models::download_retrying(
+            folder,
+            &fetch,
+            &run.stop,
+            |bytes| {
+                // At most about every 8 MB, and the last: the pages ask nothing more often.
+                if bytes == pin.bytes || bytes.saturating_sub(told.load(Ordering::Relaxed)) >= (8 << 20) {
+                    told.store(bytes, Ordering::Relaxed);
+                    progress(&|state| {
+                        state.current = Some((id, bytes));
+                        state.problem = None;
+                    });
+                    say(json!({"event": "progress", "all_bytes": before + bytes, "all_total": total}));
+                }
+            },
+            |why, _, offline| {
+                let problem = if offline { format!("Waiting for the network: {why}") } else { why.to_string() };
+                progress(&|state| state.problem = Some(problem.clone()));
+                say(json!({"event": if offline { "offline" } else { "retry" }, "message": problem}));
+            },
+            |wait| models::wait_unless_stopped(wait, &run.stop),
+        );
+        match outcome {
+            models::Outcome::Done => {
+                progress(&|state| state.current = None);
+                emit_models(app);
+                // A service that started before this file was here keeps saying "no model" until it ends: start it afresh.
+                shell.searchers.stop();
+                run_index(app);
+            }
+            // Stopped by a change of choice (the one that stopped it says the new state) or by quitting.
+            models::Outcome::Stopped => return,
+            models::Outcome::Failed(why) | models::Outcome::Dropped(why) | models::Outcome::Offline(why) | models::Outcome::Throttled(why, _) => {
+                progress(&|state| {
+                    state.failed = Some((id, why.clone()));
+                    state.current = None;
+                });
+                say(json!({"event": "error", "message": why}));
+                return;
+            }
+        }
+    }
+    say(json!({"event": "done"}));
+}
+
+/// After any change of the model choices: the helpers read the models folder (or none) as the choices now say, the downloads
+/// follow what is wanted, and indexing starts again with it. Off the page's thread: stopping a search helper can take a while.
+fn models_applied(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let shell = app.state::<Arc<Shell>>().inner().clone();
+        let used = shell.used_models();
+        shell.searchers.rust.set_models(&used);
+        shell.searchers.swift.set_models(&used);
+        // Each service starts again at its next question: one that found no model would go on saying so, and one that holds a
+        // model that is switched off must let go of it.
+        shell.searchers.stop();
+        discard_unwanted_purpose_download(&shell);
+        start_search_download(&app);
+        fetch_purpose_model_if_wanted(&app, true);
+        tell_searchers(&app);
+        run_index(&app);
+        emit_models(&app);
+    });
+}
+
+/// Settings → Models: everything about the downloads.
+#[tauri::command]
+fn models_info(shell: State<'_, Arc<Shell>>) -> Value {
+    models_view(&shell)
+}
+
+/// Settings → Models: a download switched on or off. On also switches on what it needs (the text half), and says so in the
+/// answer's items; off also switches off what needs it (the text half: the pictures half and the descriptions' model), and leaves what uses the descriptions' model as it was. Off never deletes a
+/// file: `delete_model` does, when the person asks.
+#[tauri::command]
+fn set_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String, on: bool) -> Result<Value, String> {
+    let id = models::Id::from_key(&id).ok_or_else(|| format!("{id} isn't a model"))?;
+    let there = on_disk_in(&shell.options);
+    if on && shell.options.models.borrowed && id != models::Id::Purpose && !there.get(id) {
+        return Err("This model is DigUp's, which RayDex only reads, so it can't be downloaded here.".to_string());
+    }
+    // Saved first: the choices in memory change only if the file did.
+    let changes = shell.update_settings_if_changed(|settings| {
+        let before = settings.models;
+        let changes = model_choices::turn(settings, id, on, there);
+        let changed = settings.models != before;
+        Ok((changes, changed))
+    })?;
+    // From now on the folder is the person's own: it is not given up for DigUp's if a file of it is deleted.
+    let _ = places::mark_chosen(&shell.options.own_models);
+    if !changes.is_empty() {
+        models_applied(&app);
+    }
+    Ok(models_view(&shell))
+}
+
+/// Settings → Models: the file of a model that is switched off, deleted to give its space back. Only when nothing wants it,
+/// and never in DigUp's folder.
+#[tauri::command]
+async fn delete_model(app: AppHandle, shell: State<'_, Arc<Shell>>, id: String) -> Result<Value, String> {
+    let id = models::Id::from_key(&id).ok_or_else(|| format!("{id} isn't a model"))?;
+    // DigUp's search model is only read; the descriptions' model is the app's own.
+    if shell.options.models.borrowed && id != models::Id::Purpose {
+        return Err("These models are DigUp's, which RayDex only reads, so they can't be deleted here.".to_string());
+    }
+    let pin = models::pin(id);
+    let folder = pin_folder(&shell.options, id).to_path_buf();
+    // Only inside the app's own folder, whatever the settings or the options say: DigUp's file is only read.
+    if !folder.join(pin.file).starts_with(&shell.options.own_models) {
+        return Err(format!("“{}” is DigUp's file, which RayDex only reads, so it can't be deleted here.", pin.title));
+    }
+    if shell.model_wants().get(id) {
+        return Err(format!("“{}” is switched on. Switch it off first.", pin.title));
+    }
+    // Whatever is fetching it stops first, and no download starts while the files go (a switch on at the same moment waits
+    // for the turn); a download that is still ending is waited for a few seconds.
+    if id == models::Id::Purpose {
+        stop_purpose_download(&shell);
+    } else {
+        stop_download(&shell.search_run, &shell.search_thread);
+    }
+    let Some(_turn) = models::Turn::take_within(&shell.download_busy, Duration::from_secs(10)) else {
+        return Err("A download is still ending. Try again in a moment.".to_string());
+    };
+    if shell.model_wants().get(id) {
+        return Err(format!("“{}” was switched on. Switch it off first.", pin.title));
+    }
+    let _ = places::mark_chosen(&shell.options.own_models);
+    remove_partial_files(&folder, pin);
+    match std::fs::remove_file(folder.join(pin.file)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("can't delete {}: {error}", pin.file)),
+    }
+    if id == models::Id::Purpose {
+        *shell.purpose_model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state": "none"});
+    }
+    drop(_turn);
+    if id != models::Id::Purpose {
+        // The other half may have been fetching: stopping the thread stopped it too.
+        let app = app.clone();
+        std::thread::spawn(move || start_search_download(&app));
+    }
+    let _ = app.emit("models", models_view(&shell));
+    Ok(models_view(&shell))
+}
+
+/// Settings → Models: a download that failed or was left unfinished, again.
+#[tauri::command]
+fn retry_model(app: AppHandle, id: String) -> Result<(), String> {
+    let id = models::Id::from_key(&id).ok_or_else(|| format!("{id} isn't a model"))?;
+    if id == models::Id::Purpose {
+        fetch_purpose_model_if_wanted(&app, false);
+    } else {
+        let app = app.clone();
+        std::thread::spawn(move || start_search_download(&app));
+    }
+    Ok(())
 }
 
 /// Settings → Folders: the folders skipped inside the ones searched.
@@ -2999,6 +3489,9 @@ fn index_ended(app: &AppHandle, engine: Engine, event: &Value) {
     }
 }
 
+/// What the search model's download says, as the state the setup window, the tray and Settings show (`model_state`):
+/// `progress` and `file` and `retry` while it runs, `queued` behind another download, `done` when what is chosen is here, `off`
+/// when none of it is chosen, `error` when it gave up.
 fn model_event(app: &AppHandle, event: Value) {
     if cfg!(debug_assertions) && event["event"] != "progress" {
         println!("model: {event}");
@@ -3010,28 +3503,18 @@ fn model_event(app: &AppHandle, event: Value) {
             let (bytes, total) = (event["all_bytes"].as_f64().unwrap_or(0.0), event["all_total"].as_f64().unwrap_or(1.0));
             json!({"state": "downloading", "bytes": bytes, "total": total})
         }
-        "file" => json!({"state": "downloading", "from": event["from"]}),
-        "verifying" => json!({"state": "checking"}),
-        "waiting" => json!({"state": "waiting"}),
+        "file" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"]}),
+        "queued" => json!({"state": "queued"}),
         // Where it got to stays shown while it waits to try again.
+        // No network: the same bytes, and the state the setup window and the tray say "waiting for the network" for.
+        "offline" => json!({"state": "waiting", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),
         "retry" => json!({"state": "downloading", "bytes": before["bytes"], "total": before["total"], "problem": event["message"]}),
-        "done" => {
-            shell.model_rerun.store(false, Ordering::SeqCst);
-            json!({"state": "ready"})
-        }
+        "done" => json!({"state": "ready"}),
+        "off" => json!({"state": "off"}),
         "error" => json!({"state": "failed", "message": event["message"]}),
-        // The helper ended without saying done or why. The files may all be there (it died after the last one on
-        // some Linux systems before 0.7.0-beta.2): run it once more, which verifies them and says done, or goes on.
-        "stopped" => {
-            if !shell.model_rerun.swap(true, Ordering::SeqCst) && shell.model.run(&shell.download_launch()).is_ok() {
-                json!({"state": "checking"})
-            } else {
-                json!({"state": "failed", "message": "the download stopped"})
-            }
-        }
         _ => return,
     };
-    let ready = state["state"] == "ready";
+    let ready = matches!(state["state"].as_str(), Some("ready" | "off"));
     *shell.model_state.lock().unwrap() = state.clone();
     let _ = app.emit("model", state);
     changed(app);
@@ -3044,8 +3527,10 @@ fn model_event(app: &AppHandle, event: Value) {
 /// the index; estimates on Linux and Windows go by it until indexing has measured enough itself), then indexing.
 fn measure_then_index(app: &AppHandle) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
-    // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there).
-    if cfg!(target_os = "macos") {
+    // A Mac times itself without the model (Metal, and Vision for the OCR that indexing runs there). The check times the whole
+    // model, both halves, so without them there is nothing to time and the estimates stay on the fixed costs.
+    let wants = shell.model_wants();
+    if cfg!(target_os = "macos") || !(wants.text && wants.media) {
         return run_index(app);
     }
     if shell.measuring.swap(true, Ordering::SeqCst) {
@@ -3433,7 +3918,7 @@ mod tests {
 
     #[test]
     fn a_new_download_does_not_reset_the_stop_of_one_that_was_let_go() {
-        let mut run = super::PurposeRun::default();
+        let mut run = super::DownloadRun::default();
         let first = run.begin();
         run.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let second = run.begin();
@@ -3474,20 +3959,21 @@ mod tests {
     }
 
     #[test]
-    fn a_download_nobody_wants_any_more_loses_its_part_and_pid_and_is_stopped() {
+    fn a_download_nobody_wants_any_more_is_stopped_and_keeps_its_part_for_delete_to_remove() {
         let folder = Scratch::new("discard");
-        let part = folder.0.join(format!("{}.part", crate::purpose_model::FILE));
-        let pid = folder.0.join(format!("{}.part.pid", crate::purpose_model::FILE));
-        let whole = folder.0.join(crate::purpose_model::FILE);
+        let part = folder.0.join(format!("{}.part", crate::models::purpose().file));
+        let pid = folder.0.join(format!("{}.part.pid", crate::models::purpose().file));
+        let whole = folder.0.join(crate::models::purpose().file);
         for file in [&part, &pid, &whole] {
             fs::write(file, b"x").unwrap();
         }
-        let run = leaf("run", super::PurposeRun::default());
+        let run = leaf("run", super::DownloadRun::default());
         let stop = run.lock().unwrap().begin().stop;
         let thread = leaf("thread", None);
         let state = leaf("state", serde_json::json!({"state": "downloading"}));
         super::discard_download(&folder.0, &run, &thread, &state);
-        assert!(!part.exists() && !pid.exists(), "the part and its pid file go");
+        assert!(part.exists(), "the part stays: only the delete command throws bytes away");
+        assert!(!pid.exists(), "the id of a curl that is gone goes");
         assert!(whole.exists(), "a whole model is not the download's to delete");
         assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(state.lock().unwrap()["state"], "none");
@@ -3498,7 +3984,7 @@ mod tests {
     fn discarding_the_download_ends_a_curl_a_dead_program_left_on_the_part() {
         use std::process::{Command, Stdio};
         let folder = Scratch::new("discard-orphan");
-        let part = folder.0.join(format!("{}.part", crate::purpose_model::FILE));
+        let part = folder.0.join(format!("{}.part", crate::models::purpose().file));
         let pipe = folder.0.join("silent");
         assert!(Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
         let mut orphan = Command::new("curl")
@@ -3511,7 +3997,7 @@ mod tests {
             .unwrap();
         fs::write(format!("{}.pid", part.display()), orphan.id().to_string()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let (run, thread, state) = (leaf("run", super::PurposeRun::default()), leaf("thread", None), leaf("state", serde_json::json!({})));
+        let (run, thread, state) = (leaf("run", super::DownloadRun::default()), leaf("thread", None), leaf("state", serde_json::json!({})));
         super::discard_download(&folder.0, &run, &thread, &state);
         let ended = (0..40).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -3537,7 +4023,7 @@ mod tests {
 
     #[test]
     fn a_download_thread_that_panics_leaves_a_failed_state_and_not_checking() {
-        let run = leaf("run", super::PurposeRun::default());
+        let run = leaf("run", super::DownloadRun::default());
         let generation = run.lock().unwrap().begin().generation;
         let state = leaf("state", serde_json::json!({"state": "checking"}));
         let panicked = super::guarded_download(&state, &run, generation, || panic!("the hash thread broke"));
@@ -3548,6 +4034,234 @@ mod tests {
         run.lock().unwrap().begin();
         super::guarded_download(&state, &run, generation, || panic!("late"));
         assert_eq!(state.lock().unwrap()["state"], "downloading");
+    }
+
+    /// A models folder as an install has it: a sparse file of each pinned size (`present` goes by size), for the ones named.
+    fn models_folder(name: &str, have: &[crate::models::Id]) -> Scratch {
+        let folder = Scratch::new(name);
+        for id in have {
+            let pin = crate::models::pin(*id);
+            fs::File::create(folder.0.join(pin.file)).unwrap().set_len(pin.bytes).unwrap();
+        }
+        folder
+    }
+
+    fn wants_for(settings: &str, folder: &Path) -> crate::model_choices::Wants {
+        let settings: crate::settings::Settings = serde_json::from_str(settings).unwrap();
+        crate::model_choices::wants(&settings.models, super::on_disk(folder), crate::model_choices::dependents_want_purpose(&settings))
+    }
+
+    #[test]
+    fn the_descriptions_model_is_kept_in_our_own_folder_when_the_search_model_is_digups() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let digup = models_folder("borrowed-digup", &[Text, Media, Purpose]);
+        let ours = models_folder("borrowed-ours", &[]);
+        let mut options = crate::options::Options::parse(
+            ["--index", "i", "--models", "m"].map(String::from),
+            crate::places::Os::Linux,
+            &crate::places::Env::default(),
+        )
+        .unwrap();
+        options.models = crate::places::Models { folder: digup.0.clone(), borrowed: true };
+        options.own_models = ours.0.clone();
+        // A model file in DigUp's folder under the descriptions' name is not ours: only our own folder is looked in.
+        assert_eq!(super::on_disk_in(&options), crate::model_choices::Wants { text: true, media: true, purpose: false });
+        let with_ours = models_folder("borrowed-ours-has", &[Purpose]);
+        options.own_models = with_ours.0.clone();
+        assert!(super::on_disk_in(&options).purpose);
+        assert_eq!(super::pin_folder(&options, Purpose), with_ours.0);
+        assert_eq!(super::pin_folder(&options, Text), digup.0);
+    }
+
+    #[test]
+    fn a_descriptions_model_an_old_version_left_in_digups_folder_is_used_in_place_once_checked() {
+        use crate::models::Id::Purpose;
+        let digup = models_folder("old-bug-digup", &[Purpose]);
+        let ours = models_folder("old-bug-ours", &[]);
+        let mut options = crate::options::Options::parse(
+            ["--index", "i", "--models", "m"].map(String::from),
+            crate::places::Os::Linux,
+            &crate::places::Env::default(),
+        )
+        .unwrap();
+        options.own_models = ours.0.clone();
+        options.digup_models = Some(digup.0.clone());
+        let theirs = digup.0.join(crate::models::purpose().file);
+        // Present by size only, not yet checked against the pinned sum: not used (and one is fetched into ours).
+        assert_eq!(super::pin_folder(&options, Purpose), ours.0);
+        assert!(!super::on_disk_in(&options).purpose);
+        crate::models::pretend_checked(&theirs);
+        assert_eq!(super::pin_folder(&options, Purpose), digup.0, "checked: used where it is");
+        assert!(super::purpose_is_digups(&options));
+        assert!(super::on_disk_in(&options).purpose);
+        // A copy of ours takes over, and DigUp's file is not touched.
+        let copy = ours.0.join(crate::models::purpose().file);
+        fs::File::create(&copy).unwrap().set_len(crate::models::purpose().bytes).unwrap();
+        assert_eq!(super::pin_folder(&options, Purpose), ours.0);
+        assert!(theirs.exists());
+    }
+
+    #[test]
+    fn a_file_in_digups_folder_is_not_the_apps_to_delete() {
+        use crate::models::Id::Purpose;
+        let source = include_str!("main.rs");
+        let from = source.find("async fn delete_model(").unwrap();
+        let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        assert!(body.contains("starts_with(&shell.options.own_models)"), "refused by path, not only by a flag");
+        assert!(body.contains("DigUp's file"), "and it says whose it is");
+        let _ = Purpose;
+    }
+
+    #[test]
+    fn a_part_a_download_left_is_seen_as_a_thing_to_delete() {
+        use crate::models::Id::Media;
+        let folder = models_folder("part-seen", &[]);
+        let pin = crate::models::pin(Media);
+        assert!(!super::has_part(&folder.0, pin));
+        fs::write(folder.0.join(format!("{}.part", pin.file)), b"x").unwrap();
+        assert!(super::has_part(&folder.0, pin));
+    }
+
+    #[test]
+    fn what_is_on_disk_is_what_is_there_whole() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let none = models_folder("disk-none", &[]);
+        assert_eq!(super::on_disk(&none.0), crate::model_choices::OnDisk::default());
+        let search = models_folder("disk-search", &[Text, Media]);
+        assert_eq!(super::on_disk(&search.0), crate::model_choices::Wants { text: true, media: true, purpose: false });
+        // A file of the wrong size is a part, or something else: not a model.
+        let wrong = Scratch::new("disk-wrong");
+        fs::write(wrong.0.join(crate::models::pin(Text).file), b"short").unwrap();
+        assert!(!super::on_disk(&wrong.0).text);
+        let all = models_folder("disk-all", &[Text, Media, Purpose]);
+        assert!(super::on_disk(&all.0).purpose);
+    }
+
+    #[test]
+    fn an_existing_install_with_its_models_on_disk_and_no_choices_in_its_settings_behaves_as_before() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let before = r#"{"folders": ["/docs"], "setUp": true}"#;
+        let search = models_folder("existing-search", &[Text, Media]);
+        assert_eq!(wants_for(before, &search.0), crate::model_choices::Wants { text: true, media: true, purpose: false });
+        let all = models_folder("existing-all", &[Text, Media, Purpose]);
+        assert_eq!(wants_for(before, &all.0), crate::model_choices::Wants { text: true, media: true, purpose: true }, "the descriptions' model it has counts as chosen");
+    }
+
+    #[test]
+    fn an_existing_install_without_its_models_asks_for_the_search_halves_as_it_always_did() {
+        let none = models_folder("existing-none", &[]);
+        assert_eq!(wants_for(r#"{"folders": ["/docs"], "setUp": true}"#, &none.0), crate::model_choices::Wants { text: true, media: true, purpose: false });
+    }
+
+    #[test]
+    fn a_new_install_wants_the_search_halves_and_not_the_big_model() {
+        let none = models_folder("new-install", &[]);
+        assert_eq!(wants_for("{}", &none.0), crate::model_choices::Wants { text: true, media: true, purpose: false });
+    }
+
+    #[test]
+    fn with_every_model_off_the_files_stay_where_they_are_and_nothing_is_wanted() {
+        use crate::models::Id::{Media, Purpose, Text};
+        let all = models_folder("off-with-files", &[Text, Media, Purpose]);
+        let off = r#"{"models": {"text": false, "media": false, "purpose": false}}"#;
+        assert_eq!(wants_for(off, &all.0), crate::model_choices::Wants::default());
+        assert!(super::on_disk(&all.0).text, "switching off took nothing off the disk");
+    }
+
+    #[test]
+    fn the_helpers_read_models_from_the_folder_only_while_the_text_half_is_wanted() {
+        let folder = Path::new("/m/Models");
+        let on = crate::model_choices::Wants { text: true, media: true, purpose: false };
+        assert_eq!(super::used_models_folder(on, folder), folder);
+        let off = super::used_models_folder(crate::model_choices::Wants::default(), folder);
+        assert_ne!(off, folder);
+        assert!(off.starts_with(folder), "below it, a place that is never made: the files are not touched");
+        assert!(!off.exists());
+    }
+
+    #[test]
+    fn the_rust_engine_needs_no_model_to_start_and_the_swift_engine_needs_both_halves() {
+        use crate::engines::Engine::{Rust, Swift};
+        use crate::model_choices::Wants;
+        let none = Wants::default();
+        let both = Wants { text: true, media: true, purpose: false };
+        // Basic mode: everything off. The Rust engine runs (words), the Swift engine does not.
+        assert!(super::engine_models_ready(none, none, Rust));
+        assert!(!super::engine_models_ready(none, none, Swift));
+        // The text half is chosen and not here yet: the Rust engine waits for it (as it always waited for the model).
+        assert!(!super::engine_models_ready(both, none, Rust));
+        // Text here, pictures half still coming: the Rust engine goes, the Swift engine waits.
+        let text = Wants { text: true, ..none };
+        assert!(super::engine_models_ready(both, text, Rust));
+        assert!(!super::engine_models_ready(both, text, Swift));
+        assert!(super::engine_models_ready(both, both, Swift));
+        // Only the text half chosen: the Swift engine is never started, whatever is on disk.
+        assert!(!super::engine_models_ready(text, both, Swift));
+    }
+
+    #[test]
+    fn what_a_download_leaves_goes_when_it_is_switched_off_and_the_whole_file_does_not() {
+        use crate::models::Id::Media;
+        let folder = models_folder("partials", &[Media]);
+        let pin = crate::models::pin(Media);
+        for name in [format!("{}.part", pin.file), format!("{}.part.pid", pin.file), format!("{}.partial", pin.file)] {
+            fs::write(folder.0.join(name), b"x").unwrap();
+        }
+        super::remove_partial_files(&folder.0, pin);
+        let left: Vec<String> = fs::read_dir(&folder.0).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [pin.file], "only the whole file");
+    }
+
+    /// Only `delete_model` removes a model's file: switching off, discarding a download and applying choices never do.
+    #[test]
+    fn only_the_delete_command_removes_a_models_whole_file() {
+        let source = include_str!("main.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let removals: Vec<usize> = production.match_indices("remove_file(folder.join(pin.file))").map(|(at, _)| at).collect();
+        assert_eq!(removals.len(), 1, "one place removes a model's file");
+        let start = production.find("fn delete_model(").unwrap();
+        let end = start + production[start..].find("\n}\n").unwrap();
+        assert!(removals[0] > start && removals[0] < end, "and it is the delete command");
+        for command in ["fn set_model(", "fn models_applied(", "fn start_search_download(", "fn descriptions_switched_on("] {
+            let from = production.find(command).unwrap();
+            let body = &production[from..from + production[from..].find("\n}\n").unwrap()];
+            assert!(!body.contains("remove_file(") || body.contains("remove_partial_files"), "{command} removes a file");
+            assert!(!body.contains("folder.join(pin.file)") && !body.contains("remove_dir"), "{command} reaches for a model file");
+        }
+    }
+
+    #[test]
+    fn nothing_is_downloaded_into_digups_folder_and_nothing_is_deleted_there() {
+        let source = include_str!("main.rs");
+        for command in ["fn delete_model(", "fn start_search_download("] {
+            let from = source.find(command).unwrap();
+            let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
+            assert!(body.contains("models.borrowed"), "{command} does not look at whether the folder is DigUp's");
+        }
+        // The descriptions' model is kept in the app's own folder, so it can be fetched and deleted when the search model is
+        // DigUp's: what fetches it never looks at the models folder.
+        let method = source.find("fn verified_purpose_model(").unwrap();
+        assert!(!source[method..method + source[method..].find("\n    }\n").unwrap()].contains("options.models.folder"));
+        for command in ["fn fetch_purpose_model(", "fn download_purpose_model("] {
+            let from = source.find(command).unwrap();
+            let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
+            assert!(!body.contains("options.models.folder"), "{command} reaches for the search model's folder");
+        }
+        let set = &source[source.find("fn set_model(").unwrap()..];
+        assert!(set[..set.find("\n}\n").unwrap()].contains("models.borrowed"));
+    }
+
+    /// Every command that changes what is chosen has the helpers, the downloads and indexing follow.
+    #[test]
+    fn a_change_of_choice_applies_to_the_helpers_the_downloads_and_indexing() {
+        let source = include_str!("main.rs");
+        let from = source.find("fn models_applied(").unwrap();
+        let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        for needed in ["set_models(", "searchers.stop()", "start_search_download(", "fetch_purpose_model_if_wanted(", "discard_unwanted_purpose_download(", "run_index("] {
+            assert!(body.contains(needed), "{needed}");
+        }
+        let set = &source[source.find("fn set_model(").unwrap()..];
+        assert!(set[..set.find("\n}\n").unwrap()].contains("models_applied("));
     }
 
     use std::fs;

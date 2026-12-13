@@ -8,13 +8,15 @@
 //! The order (outermost first; a lock may be taken while holding only locks above it in this list):
 //!
 //! 1. `RUN`: one start of indexing at a time (`Shell::run_lock`). Held for as long as a start takes.
-//! 2. `SAVE`: one settings save at a time (`Shell::save_lock`).
-//! 3. `DECIDE`: whether the descriptions' model is wanted, decided and acted on (fetched or discarded) as one step.
-//! 4. `TURNS`: whose turn it is to index.
-//! 5. `STATUS`: what indexing is doing.
-//! 6. `SETTINGS`: the settings (the status's snapshot asks for the folders while it is held, so `SETTINGS` is below
+//! 2. `SEARCH_START`: one start of the search model's download at a time. Held while the old download is stopped and the
+//!    new one begun, which asks for the settings (to know what is wanted) and the download's own locks, so it is above them.
+//! 3. `SAVE`: one settings save at a time (`Shell::save_lock`).
+//! 4. `DECIDE`: whether the descriptions' model is wanted, decided and acted on (fetched or discarded) as one step.
+//! 5. `TURNS`: whose turn it is to index.
+//! 6. `STATUS`: what indexing is doing.
+//! 7. `SETTINGS`: the settings (the status's snapshot asks for the folders while it is held, so `SETTINGS` is below
 //!    `STATUS`).
-//! 7. `LEAF`: every other lock in `Shell`. None is held while another one is taken, and none is held while a lock above
+//! 8. `LEAF`: every other lock in `Shell`. None is held while another one is taken, and none is held while a lock above
 //!    it is taken. Several are taken one after the other, never together.
 //!
 //! Two more rules that the ranks can't show:
@@ -33,6 +35,7 @@
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
 
 pub const RUN: u8 = 10;
+pub const SEARCH_START: u8 = 15;
 pub const SAVE: u8 = 20;
 pub const DECIDE: u8 = 25;
 pub const TURNS: u8 = 30;
@@ -154,6 +157,15 @@ mod tests {
             let _outer = status.lock();
         }));
         assert!(result.is_err(), "settings then status is the wrong way round");
+    }
+
+    #[test]
+    fn the_search_downloads_start_lock_is_outside_the_settings_and_the_leaf_locks_it_asks_for() {
+        let (start, settings, leaf) =
+            (Ordered::new(SEARCH_START, "search_start", ()), Ordered::new(SETTINGS, "settings", ()), Ordered::new(LEAF, "leaf", ()));
+        let _start = start.lock();
+        let _settings = settings.lock();
+        let _leaf = leaf.lock();
     }
 
     #[test]

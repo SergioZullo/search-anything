@@ -87,13 +87,30 @@ pub fn models_complete(folder: &Path) -> bool {
     MODEL_FILES.iter().all(|name| folder.join(name).is_file())
 }
 
+/// The name of the file the app leaves in its own models folder when the person has made a choice about the models there
+/// (switched one, deleted one): the folder is theirs from then on, empty or not.
+pub const CHOSEN_MARK: &str = ".chosen";
+
+/// Our folder has anything in it (a model, a part of one, the mark of a choice): it has been used, and DigUp's is not looked at
+/// again, however much of ours is gone since.
+fn has_been_used(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Leaves the mark of a choice in `ours` (made if it isn't there).
+pub fn mark_chosen(ours: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(ours)?;
+    std::fs::write(ours.join(CHOSEN_MARK), b"")
+}
+
 /// `--models` (taken as it is, and downloaded to if it lacks files), else ours when it has both files, else DigUp's when
-/// it has both (read-only), else ours (the download goes there).
+/// it has both (read-only) and ours has never been used, else ours (the download goes there). Ours is not given up for
+/// DigUp's because a file of it was deleted: the person's own folder stays theirs.
 pub fn choose_models(given: Option<PathBuf>, ours: &Path, digup: Option<&Path>) -> Models {
     if let Some(folder) = given {
         return Models { folder, borrowed: false };
     }
-    if !models_complete(ours) {
+    if !models_complete(ours) && !has_been_used(ours) {
         if let Some(theirs) = digup.filter(|folder| models_complete(folder)) {
             return Models { folder: theirs.to_path_buf(), borrowed: true };
         }
@@ -181,9 +198,30 @@ mod tests {
     #[test]
     fn digups_models_are_borrowed_when_ours_are_not_all_there_and_its_are() {
         let (ours, theirs) = (temp("c-ours"), temp("c-theirs"));
-        fill(&ours, &MODEL_FILES[..1]);
         fill(&theirs, &MODEL_FILES);
         assert_eq!(choose_models(None, &ours, Some(&theirs)), Models { folder: theirs, borrowed: true });
+    }
+
+    #[test]
+    fn a_half_deleted_from_ours_does_not_hand_the_folder_to_digup() {
+        // Own folder complete and DigUp's complete; the pictures half is deleted from ours and the app starts again.
+        let (ours, theirs) = (temp("e-ours"), temp("e-theirs"));
+        fill(&ours, &MODEL_FILES);
+        fill(&theirs, &MODEL_FILES);
+        std::fs::remove_file(ours.join(MODEL_FILES[1])).unwrap();
+        assert_eq!(choose_models(None, &ours, Some(&theirs)), Models { folder: ours.clone(), borrowed: false });
+        // Both deleted: the mark of the choice keeps it ours.
+        std::fs::remove_file(ours.join(MODEL_FILES[0])).unwrap();
+        mark_chosen(&ours).unwrap();
+        assert_eq!(choose_models(None, &ours, Some(&theirs)), Models { folder: ours, borrowed: false });
+    }
+
+    #[test]
+    fn a_part_of_a_download_in_ours_keeps_it_ours() {
+        let (ours, theirs) = (temp("f-ours"), temp("f-theirs"));
+        fill(&theirs, &MODEL_FILES);
+        std::fs::write(ours.join("embeddinggemma-2-Q8_0.gguf.part"), b"x").unwrap();
+        assert!(!choose_models(None, &ours, Some(&theirs)).borrowed);
     }
 
     #[test]
