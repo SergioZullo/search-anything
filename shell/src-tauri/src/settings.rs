@@ -73,9 +73,35 @@ pub struct Settings {
     /// under the list of file types to leave out, with the same cost line as the code folders' ("1.3 GB, once"), and call
     /// `set_describe_documents`.
     pub describe_documents: bool,
+    /// Which model downloads the person chose (Settings → Models). A choice never made is absent: see `model_choices`.
+    pub models: ModelChoices,
     /// What indexing may use (memory, speed, threads, when the person is active, low power, battery), as the governor
     /// names them. The hours stay in `index_hours` above; the engine is given them from there.
     pub limits: governor::Limits,
+}
+
+/// Which model downloads were chosen, by `models::Id`: `Some(true)` on, `Some(false)` off, `None` never chosen (a settings
+/// file from before the choice existed has none). What `None` means is decided in `model_choices::wants`, from what is on
+/// disk, so an install that has its models keeps using them and nothing is deleted or fetched by the change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelChoices {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<bool>,
+}
+
+impl ModelChoices {
+    pub fn set(&mut self, id: crate::models::Id, choice: Option<bool>) {
+        match id {
+            crate::models::Id::Text => self.text = choice,
+            crate::models::Id::Media => self.media = choice,
+            crate::models::Id::Purpose => self.purpose = choice,
+        }
+    }
 }
 
 /// Who reads the document types that have a reader in Rust.

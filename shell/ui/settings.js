@@ -27,6 +27,7 @@ let removing = null;         // the folder whose removal is being confirmed
 let access = new Map();      // folder → the shell's look at it (folders_access): readable, refused, missing
 let codeSummaries = null;    // what's indexed under each code folder
 let removingCode = null;     // the code folder whose removal is being confirmed
+let deleting = null;         // the model whose file's deletion is being confirmed
 
 // MARK: Tabs
 
@@ -212,10 +213,19 @@ function renderFields() {
   $("hours-end").value = clock(hours.end);
 }
 
-/// The "Describe documents" switch and its note: as saved, and the model's download named until it is here.
+/// The "Describe documents" switch and its note: as saved, and the model's download named until it is here. Switched on, it
+/// also switches on what the model needs, and the note says so while that is still off.
 function renderDescribe() {
   $("describe-documents").checked = Boolean(info.describeDocuments);
   $("describe-info").textContent = describeNote(info.code?.purposeModel);
+  const items = info.models?.items || [];
+  const purpose = items.find((item) => item.id === "purpose");
+  const also = purpose && !$("describe-documents").checked ? alsoTurnsOn(purpose, items) : "";
+  if (also) $("describe-info").textContent += ` ${also}`;
+  // On, with its model switched off in Models: it waits, and keeps what it wrote.
+  if (purpose && !purpose.on && $("describe-documents").checked) {
+    $("describe-info").textContent = `Waiting: “${purpose.title}” is switched off in Models. What was written is kept.`;
+  }
 }
 
 /// The "Read PDFs with the new engine (test)" switch: on when the saved PDF engine is "rust".
@@ -340,6 +350,9 @@ function costLine(methods, outlined, capped = false) {
 /// What the model's download is doing, as a line under the switch while it is on, and whether it can be tried again.
 function modelLine() {
   const model = info.code?.purposeModel || {};
+  // Switched off in Models while this is on: nothing downloads, and what was written is kept. The same command switches it on.
+  const item = (info.models?.items || []).find((one) => one.id === "purpose");
+  if (item && !item.on) return { text: `Waiting: “${item.title}” is switched off in Models.`, retry: true, label: "Switch on" };
   if (model.state === "downloading") {
     const percent = model.total ? Math.min(99, Math.floor((100 * (model.bytes || 0)) / model.total)) : 0;
     return { text: `Downloading the model… ${percent}%`, retry: false };
@@ -367,7 +380,7 @@ function purposeOption(folder) {
     const line = box.checked ? modelLine() : { text: "", retry: false };
     note.textContent = line.text;
     if (line.retry) {
-      const again = element("button", "retry", "Try again");
+      const again = element("button", "retry", line.label || "Try again");
       again.onclick = () => invoke("retry_purpose_model").catch(fail);
       note.append(" ", again);
     }
@@ -612,11 +625,92 @@ function renderOpenWith(list = info.openWith || []) {
   }
 }
 
+// MARK: Models
+
+/// The list of downloads: each with its switch, what it adds, its size and state. Switching on downloads it; switching off
+/// stops using it and keeps the file, with a button to delete it and give the space back.
+function renderModels() {
+  const models = info.models || { items: [], left: [] };
+  $("models-summary").textContent = modelsSummary(models);
+  $("model-rows").replaceChildren(...models.items.map(modelRow));
+  const left = leftOutNote(models.left);
+  $("models-left").hidden = !left;
+  $("models-left").textContent = left;
+  pathButton($("models-path"), models.folder);
+  $("models-shared").hidden = models.borrowed !== true;
+}
+
+function modelRow(item) {
+  const row = element("div", "row model-row");
+  const box = element("input");
+  box.type = "checkbox";
+  box.checked = item.on;
+  box.id = `model-${item.id}`;
+  box.disabled = info.models.borrowed === true && !item.present;
+  const text = element("div", "text");
+  const name = element("label", "name", item.title);
+  name.htmlFor = box.id;
+  name.append(element("span", "flag", item.size));
+  text.append(name, element("div", "path", item.enables));
+  const status = modelStatus(item);
+  const line = element("div", `model-status${status.tone ? ` ${status.tone}` : ""}`, status.text);
+  text.append(line);
+  // What comes with it, said where the person decides: on brings what it needs; off takes with it what needs it.
+  const together = item.on ? alsoTurnsOff(item, info.models.items) : [alsoTurnsOn(item, info.models.items)].filter(Boolean);
+  if (item.on && together.length) text.append(element("div", "path", `Switching it off also switches off ${together.map((title) => `“${title}”`).join(" and ")}.`));
+  else if (!item.on && together.length) text.append(element("div", "path", together[0]));
+  const actions = element("div", "model-actions");
+  if (status.retry) {
+    const again = element("button", "retry", "Try again");
+    again.onclick = () => invoke("retry_model", { id: item.id }).catch(fail);
+    actions.append(again);
+  }
+  if (item.canDelete && deleting !== item.id) {
+    const remove = element("button", "", "Delete…");
+    remove.title = `Delete the file and free ${item.size}`;
+    remove.onclick = () => { deleting = item.id; renderModels(); };
+    actions.append(remove);
+  }
+  if (deleting === item.id) {
+    const sure = element("div", "confirm");
+    sure.append(element("p", "", deleteQuestion(item)));
+    const buttons = element("div", "actions");
+    const cancel = element("button", "", "Cancel");
+    cancel.onclick = () => { deleting = null; renderModels(); };
+    const go = element("button", "danger", "Delete");
+    go.onclick = async () => {
+      try {
+        info.models = await invoke("delete_model", { id: item.id });
+      } catch (error) {
+        fail(error);
+      }
+      deleting = null;
+      renderModels();
+    };
+    buttons.append(cancel, go);
+    sure.append(buttons);
+    text.append(sure);
+  }
+  box.addEventListener("change", async () => {
+    $("problem").hidden = true;
+    try {
+      info.models = await invoke("set_model", { id: item.id, on: box.checked });
+      renderModels();
+      renderDescribe();
+    } catch (error) {
+      box.checked = !box.checked;
+      fail(error);
+    }
+  });
+  row.append(box, text, actions);
+  return row;
+}
+
 // MARK: Storage
 
 function renderStorage() {
   const storage = info.storage || {}, model = (info.state || {}).model || {};
-  const states = { ready: "Downloaded", checking: "Checking…", waiting: "Waiting for the network", failed: "The download stopped" };
+  const states = { ready: "Downloaded", off: "Switched off", queued: "Waiting for another download", checking: "Checking…", waiting: "Waiting for the network", failed: "The download stopped" };
   $("model-status").textContent = model.state === "downloading"
     ? `Downloading · ${model.total ? Math.floor((100 * model.bytes) / model.total) : 0}%` : states[model.state] || "";
   pathButton($("model-path"), storage.models);
@@ -1062,6 +1156,7 @@ $("battery").addEventListener("change", () => {
 
 async function refresh() {
   info = await invoke("settings_info");
+  info.models = await invoke("models_info");
   renderGeneral();
   renderStatus();
   renderFolders();
@@ -1070,6 +1165,7 @@ async function refresh() {
   renderPdf();
   renderStorage();
   renderCode();
+  renderModels();
   renderOpenWith();
   if (!$("folders").hidden) loadSummaries();
   if (!$("code").hidden) loadCodeSummaries();
@@ -1083,6 +1179,7 @@ let summariesTimer = null;
 // The descriptions' model while it downloads.
 tauri.event.listen("purpose-model", ({ payload }) => {
   if (!info.code) return;
+  invoke("models_info").then((models) => { info.models = models; renderModels(); renderDescribe(); }).catch(() => {});
   const was = (info.code.purposeModel || {}).state;
   info.code.purposeModel = payload;
   if (payload.state !== was || payload.state !== "downloading") {
@@ -1092,6 +1189,13 @@ tauri.event.listen("purpose-model", ({ payload }) => {
   else for (const note of document.querySelectorAll(".purpose-note")) {
     if (note.textContent.startsWith("Downloading")) note.textContent = modelLine().text;
   }
+});
+
+// The models: a download going on, or a switch changed from elsewhere.
+tauri.event.listen("models", ({ payload }) => {
+  info.models = payload;
+  renderModels();
+  renderDescribe();
 });
 
 tauri.event.listen("state", ({ payload }) => {

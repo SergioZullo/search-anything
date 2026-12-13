@@ -23,6 +23,9 @@ pub struct Options {
     pub index_given: bool,
     /// Where the model files are (DIGUP_MODELS for the helpers) and where a download goes (places.rs).
     pub models: Models,
+    /// This app's own models folder: where the descriptions' model (which engines are given by its path) is kept and fetched
+    /// even when `models` is DigUp's, which is only read. The same as `models.folder` unless that is borrowed.
+    pub own_models: PathBuf,
     /// The folders to search and keep indexed, instead of the settings' (dev runs; setup is then skipped).
     pub roots: Vec<PathBuf>,
     /// Code search's folders, instead of the settings' (dev runs).
@@ -78,6 +81,7 @@ impl Options {
             index: PathBuf::new(),
             index_given: false,
             models: Models { folder: PathBuf::new(), borrowed: false },
+            own_models: PathBuf::new(),
             roots: Vec::new(),
             code_roots: Vec::new(),
             hotkey: None,
@@ -135,10 +139,14 @@ impl Options {
                 .ok_or("can't tell where the index goes: pass --index, or set HOME (LOCALAPPDATA on Windows)")?,
         };
         options.models = match models {
-            Some(folder) => Models { folder, borrowed: false },
+            Some(folder) => {
+                options.own_models = folder.clone();
+                Models { folder, borrowed: false }
+            }
             None => {
                 let ours = places::data_folder(os, env).map(|data| data.join("Models"));
                 let ours = ours.ok_or("can't tell where the model goes: pass --models, or set HOME")?;
+                options.own_models = ours.clone();
                 let digup = places::digup_folder(os, env).map(|data| data.join("Models"));
                 places::choose_models(None, &ours, digup.as_deref())
             }
@@ -286,12 +294,14 @@ mod tests {
     fn models_given_are_used_as_they_are() {
         let options = parse(Os::Linux, &["--models", "/m"]).unwrap();
         assert_eq!(options.models, Models { folder: "/m".into(), borrowed: false });
+        assert_eq!(options.own_models, PathBuf::from("/m"));
     }
 
     #[test]
     fn the_models_folder_is_ours_when_digups_is_not_there() {
         let options = parse(Os::Linux, &[]).unwrap();
         assert_eq!(options.models.folder, PathBuf::from("/home/me/.local/share/raydex/Models"));
+        assert_eq!(options.own_models, options.models.folder);
     }
 
     #[test]

@@ -20,7 +20,7 @@ How the app works today, where it is going, and the limits it has to keep. Measu
         │ links it                  │ starts it, JSON lines
         ▼                           ▼
  DigUpKit ◄──────────────── digup (Sources/digup)
- crawl, read, store, rank           index-service · search-service · estimate · download-model
+ crawl, read, store, rank           index-service · search-service · estimate · download-model (the Mac app's)
         │
         ▼
  LlamaRuntime ─► llama.cpp (C++, Metal) ─► EmbeddingGemma 2
@@ -64,6 +64,26 @@ the engine is signed with no entitlements and does not link the PDF crate.
 
 Separate processes are kept on purpose. A crash while reading a strange file can't take the app down, and when the
 process ends all of its memory, the model's included, goes back to the system.
+
+### Models
+
+Nothing is downloaded that the person didn't choose, and with nothing the app still indexes and finds files by their words
+(DECISIONS 17). Settings → Models lists each download with what it adds, its size and its state; each has a switch.
+
+| Model | Size | Adds | Needs |
+|---|---|---|---|
+| Text half (EmbeddingGemma 2) | 310 MB | "Find text by meaning": vectors for code, text, documents; the query's vector | |
+| Pictures half | 555 MB | "Find photos and scanned pages": the Swift engine (pictures, sound, video, `.doc`, PDFs by default) | text half |
+| Qwen3.5-2B | 1.3 GB | "Summaries and document descriptions" | text half |
+
+New installs have the two search halves on, as before, and the 1.3 GB model off; an install keeps what it has; flipping a switch
+is the only thing that writes a choice. Off never deletes (Delete… does, after asking), and switching the text half off leaves what uses the descriptions' model as it was: the engine waits for the model and keeps what it wrote. The descriptions' model is kept in RayDex's own folder even when the search model is DigUp's (read only). One downloader (`models.rs`) fetches all
+of them, one at a time, resumed, checked by size and SHA-256 before a file gets its name.
+
+**Basic mode** (the text half off): the Rust engine writes the words of everything it owns and leaves the vectors owed; search
+matches words. The Swift engine needs both halves and is not started without them, so pictures, sound, video and `.doc` are not
+indexed, nor PDFs while `pdfEngine` is `swift` (the default) nor Office files while `documentsEngine` is `swift`: the page says
+which model brings them in.
 
 ### Crates (`rust/`)
 
@@ -177,7 +197,7 @@ and after, and switching a level off just deletes its rows. A summary is made ag
 The language model and the encoder are never loaded together, and both go through the governor. What a summary says is a
 guess by a model: it is used for finding and is labelled as such wherever it is shown.
 
-The model (1.3 GB) is downloaded by the app, once, only when a person switches descriptions on for a folder: from a pinned address, with limits on connecting, speed and time, resumed after a restart, stopped when the app quits, and given its name only after its size and SHA-256 are checked. A model that fails on several methods in a row stops the level for that run without counting against any file.
+The model (1.3 GB) is downloaded by the app, once, only when a person switches it on in Settings → Models or switches descriptions on for a folder or for the documents (which switches it on): from a pinned address, with limits on connecting, speed and time, resumed after a restart, stopped when the app quits, and given its name only after its size and SHA-256 are checked. A model that fails on several methods in a row stops the level for that run without counting against any file.
 
 A third level, **Describe documents**, is off by default and needs neither of the two above. After the words and the meaning of the
 documents' index are done, the same model writes one or two sentences on what each document is about, from the start of its text,

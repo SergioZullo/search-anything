@@ -1,11 +1,11 @@
-//! The model that writes the descriptions of methods (the purpose level, DECISIONS 14): where it comes from, and how it is
-//! fetched. It is downloaded only when a person switches descriptions on for a folder, never at first launch: 1.3 GB.
+//! The models the app can download, all of them optional (DECISIONS 17): one table of pins, and the one downloader that
+//! fetches them. A person chooses each in Settings → Models; with none, the app still finds files by their words.
 //!
-//! The address is pinned to one revision of the repository, and the file is the one with this size and SHA-256, whatever
-//! the server sends. It is written under a name of its own (`….part`, so a stop or a crash leaves something to resume)
-//! and gets its final name only after both checks, so a file with the final name is always a whole, checked one (the same
-//! rule as the embedding model's, which the Swift helper downloads). The transfer itself is `curl`, which every system
-//! this app runs on has; the checks are ours.
+//! Every address is pinned to one revision of its repository, and a file is the one with its size and SHA-256, whatever the
+//! server sends. It is written under a name of its own (`….part`, so a stop or a crash leaves something to resume) and gets
+//! its final name only after both checks, so a file with the final name is always a whole, checked one (the same rule as
+//! the Swift helper's `download-model` follows, which the Mac app still uses). The transfer itself is `curl`, which every
+//! system this app runs on has; the checks are ours.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -14,17 +14,125 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// The model's file name, in the folder of models.
-pub const FILE: &str = "Qwen3.5-2B-Q4_K_M.gguf";
-const REPOSITORY: &str = "unsloth/Qwen3.5-2B-GGUF";
-const REVISION: &str = "f6d5376be1edb4d416d56da11e5397a961aca8ae";
-/// Its size in bytes.
-pub const BYTES: u64 = 1_280_835_840;
-/// Its SHA-256, lowercase hex.
-pub const SHA256: &str = "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223";
-/// The pinned address.
-pub fn url() -> String {
-    format!("https://huggingface.co/{REPOSITORY}/resolve/{REVISION}/{FILE}")
+// MARK: The table
+
+/// Which download. A fourth would go here: Qwen's picture part (668 MB), which lets descriptions read pictures. It would
+/// have its own row below and `requires` the descriptions' model; nothing else in the shell names a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Id {
+    /// EmbeddingGemma 2's text half: finds text by meaning.
+    Text,
+    /// EmbeddingGemma 2's picture and sound half: finds photos, scanned pages, audio and video by meaning.
+    Media,
+    /// Qwen3.5-2B: writes summaries of methods and descriptions of documents.
+    Purpose,
+}
+
+impl Id {
+    /// The name the pages use for it (`models_info`'s `id`).
+    pub const fn key(self) -> &'static str {
+        match self {
+            Id::Text => "text",
+            Id::Media => "media",
+            Id::Purpose => "purpose",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Id> {
+        TABLE.iter().map(|pin| pin.id).find(|id| id.key() == key)
+    }
+}
+
+/// One file the app may download.
+#[derive(Debug)]
+pub struct Pin {
+    pub id: Id,
+    /// The file's name in the models folder.
+    pub file: &'static str,
+    repository: &'static str,
+    revision: &'static str,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// Its SHA-256, lowercase hex.
+    pub sha256: &'static str,
+    /// What it adds, in the words the page shows.
+    pub title: &'static str,
+    pub enables: &'static str,
+    /// The size as the page shows it before anything is downloaded.
+    pub size_shown: &'static str,
+    /// What has to be chosen with it: it can't work alone.
+    pub requires: Option<Id>,
+}
+
+impl Pin {
+    /// The pinned address.
+    pub fn url(&self) -> String {
+        format!("https://huggingface.co/{}/resolve/{}/{}", self.repository, self.revision, self.file)
+    }
+}
+
+/// The pins. The first two are `ModelFiles.text` and `.media` in Sources/DigUpKit/ModelFiles.swift (a test reads that file and
+/// compares); the third is the descriptions' model.
+pub const TABLE: [Pin; 3] = [
+    Pin {
+        id: Id::Text,
+        file: "embeddinggemma-2-Q8_0.gguf",
+        repository: "ggml-org/embeddinggemma-2-GGUF",
+        revision: "bfcd298762cc34d0357ece5ebdd31791a3a374d8",
+        bytes: 309_855_456,
+        sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+        title: "Find text by meaning",
+        enables: "Finds notes, documents and code by what they mean, not only by the words they use.",
+        size_shown: "310 MB",
+        requires: None,
+    },
+    Pin {
+        id: Id::Media,
+        file: "mmproj-embeddinggemma-2-Q8_0.gguf",
+        repository: "ggml-org/embeddinggemma-2-GGUF",
+        revision: "bfcd298762cc34d0357ece5ebdd31791a3a374d8",
+        bytes: 554_821_024,
+        sha256: "c4a8a52691ecef40618438928bdf9e68379b854e24166f292592353db0aab64f",
+        title: "Find photos and scanned pages",
+        enables: "Reads pictures, scanned pages, sound and video, and PDF and .doc files too.",
+        size_shown: "555 MB",
+        requires: Some(Id::Text),
+    },
+    Pin {
+        id: Id::Purpose,
+        file: "Qwen3.5-2B-Q4_K_M.gguf",
+        repository: "unsloth/Qwen3.5-2B-GGUF",
+        revision: "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+        bytes: 1_280_835_840,
+        sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+        title: "Summaries and document descriptions",
+        enables: "Writes a sentence about each method of your code, and about each document, so they can be found by what they do.",
+        size_shown: "1.3 GB",
+        requires: Some(Id::Text),
+    },
+];
+
+/// The pin for `id`.
+pub fn pin(id: Id) -> &'static Pin {
+    match id {
+        Id::Text => &TABLE[0],
+        Id::Media => &TABLE[1],
+        Id::Purpose => &TABLE[2],
+    }
+}
+
+/// The descriptions' model.
+pub fn purpose() -> &'static Pin {
+    pin(Id::Purpose)
+}
+
+/// The two halves of the search model, in the order they are fetched.
+pub const SEARCH_HALVES: [Id; 2] = [Id::Text, Id::Media];
+
+/// The file, when it is in `folder` at the right size. Whole and checked by the way it got its name.
+pub fn present(folder: &Path, pin: &Pin) -> Option<PathBuf> {
+    let file = folder.join(pin.file);
+    std::fs::metadata(&file).ok().filter(|m| m.is_file() && m.len() == pin.bytes).map(|_| file)
 }
 
 /// How often a running download looks at its stop flag and its size.
@@ -33,12 +141,6 @@ const POLL: Duration = Duration::from_millis(250);
 const MAX_REDIRECTS: &str = "5";
 /// Size of the pieces the checksum reads.
 const READ_PIECE: usize = 8 << 20;
-
-/// The file, when it is in `folder` at the right size. Whole and checked by the way it got its name.
-pub fn present(folder: &Path) -> Option<PathBuf> {
-    let file = folder.join(FILE);
-    std::fs::metadata(&file).ok().filter(|m| m.is_file() && m.len() == BYTES).map(|_| file)
-}
 
 /// The SHA-256 of a file as lowercase hex, read in pieces of 8 MB. With `stop`, a look at it between pieces: a stop gives an
 /// `Interrupted` error.
@@ -67,15 +169,30 @@ thread_local! {
     static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What a file's size and modification time were when its SHA-256 was last checked in this process.
-type Checked = Option<(PathBuf, u64, std::time::SystemTime, bool)>;
-static CHECKED: std::sync::Mutex<Checked> = std::sync::Mutex::new(None);
+/// What a file's size and modification time were when its SHA-256 was last checked in this process, and whether it was the
+/// pinned one. One entry per file, at most `MOST_CHECKED` (the table has three; a file a person points `--models` at that
+/// is not in it would only evict).
+type Checked = Vec<(PathBuf, u64, std::time::SystemTime, bool)>;
+const MOST_CHECKED: usize = 8;
+static CHECKED: std::sync::Mutex<Checked> = std::sync::Mutex::new(Vec::new());
+
+fn remembered(known: &Checked, file: &Path, size: u64, modified: std::time::SystemTime) -> Option<bool> {
+    known.iter().find(|(path, s, m, _)| path == file && *s == size && *m == modified).map(|entry| entry.3)
+}
+
+fn remember(known: &mut Checked, file: &Path, size: u64, modified: std::time::SystemTime, good: bool) {
+    known.retain(|(path, ..)| path != file);
+    if known.len() >= MOST_CHECKED {
+        known.remove(0);
+    }
+    known.push((file.to_path_buf(), size, modified, good));
+}
 
 /// `verified`, giving up (None) when `stop` is set: looked at between the 8 MB pieces, so a stop is heard within a few
 /// hundredths of a second whatever the disk (the program quitting or a person switching descriptions off must not wait for
 /// 1.3 GB to be read). A file given up on is not remembered as bad.
-pub fn verified_unless_stopped(folder: &Path, stop: &AtomicBool) -> Option<PathBuf> {
-    verified_as(&present(folder)?, SHA256, Some(stop))
+pub fn verified_unless_stopped(folder: &Path, pin: &Pin, stop: &AtomicBool) -> Option<PathBuf> {
+    verified_as(&present(folder, pin)?, pin.sha256, Some(stop))
 }
 
 fn verified_as(file: &Path, sha256: &str, stop: Option<&AtomicBool>) -> Option<PathBuf> {
@@ -129,9 +246,9 @@ pub enum Check {
 
 /// [`verified_unless_stopped`] saying why it failed, so that the page can tell a file that isn't the model from one that
 /// couldn't be read.
-pub fn verify(folder: &Path, stop: &AtomicBool) -> Check {
-    match present(folder) {
-        Some(file) => check_in(&CHECKED, &file, SHA256, Some(stop)),
+pub fn verify(folder: &Path, pin: &Pin, stop: &AtomicBool) -> Check {
+    match present(folder, pin) {
+        Some(file) => check_in(&CHECKED, &file, pin.sha256, Some(stop)),
         None => Check::NotTheModel,
     }
 }
@@ -143,10 +260,8 @@ fn check_in(known: &std::sync::Mutex<Checked>, file: &Path, sha256: &str, stop: 
     let Some(mut known) = lock_unless_stopped(known, stop) else {
         return Check::Stopped;
     };
-    if let Some((path, s, m, good)) = known.as_ref() {
-        if path == file && *s == size && *m == modified {
-            return if *good { Check::Good(file.to_path_buf()) } else { Check::NotTheModel };
-        }
+    if let Some(good) = remembered(&known, file, size, modified) {
+        return if good { Check::Good(file.to_path_buf()) } else { Check::NotTheModel };
     }
     // Held while the file is read: a second asker waits for the answer instead of reading it as well.
     let good = match sha256_of(file, stop) {
@@ -156,7 +271,7 @@ fn check_in(known: &std::sync::Mutex<Checked>, file: &Path, sha256: &str, stop: 
         // Any other error says nothing about the bytes: not remembered as bad.
         Err(error) => return Check::Unreadable(error.to_string()),
     };
-    *known = Some((file.to_path_buf(), size, modified, good));
+    remember(&mut known, file, size, modified, good);
     if good { Check::Good(file.to_path_buf()) } else { Check::NotTheModel }
 }
 
@@ -170,7 +285,7 @@ fn remember_verified(file: &Path, stop: &AtomicBool) {
     let Some(mut known) = lock_unless_stopped(&CHECKED, Some(stop)) else {
         return;
     };
-    *known = Some((file.to_path_buf(), size, modified, true));
+    remember(&mut known, file, size, modified, true);
 }
 
 /// How a download ended.
@@ -180,13 +295,17 @@ pub enum Outcome {
     Done,
     /// It was stopped; what was fetched is kept to resume.
     Stopped,
-    /// It failed, in words a person reads. A transfer that stopped is kept to resume; a file that is not the expected one
-    /// is deleted.
+    /// It failed, in words a person reads, and trying again is pointless: a file that is not the expected one is deleted.
     Failed(String),
+    /// The transfer broke off (a dropped link, a server that answered nothing): what was fetched is kept to resume, and
+    /// trying again after a wait may well work.
+    Dropped(String),
 }
 
-/// What a fetch is asked for. `proto` is what curl may speak (`=https`); only a test passes another.
+/// What a fetch is asked for. `file` is the final name in the folder. `proto` is what curl may speak (`=https`); only a test
+/// passes another.
 pub struct Fetch<'a> {
+    pub file: &'a str,
     pub url: &'a str,
     pub proto: &'a str,
     pub bytes: u64,
@@ -200,7 +319,8 @@ pub fn download(folder: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: i
     if let Err(error) = std::fs::create_dir_all(folder) {
         return Outcome::Failed(format!("can't make {}: {error}", folder.display()));
     }
-    let (file, part) = (folder.join(FILE), folder.join(format!("{FILE}.part")));
+    let (file, part) = (folder.join(fetch.file), folder.join(format!("{}.part", fetch.file)));
+    adopt_partial(folder, fetch.file);
     if file.is_file() {
         // A file with the final name that isn't the right one (left by hand, or by a different version) is replaced.
         if std::fs::metadata(&file).is_ok_and(|m| m.len() == fetch.bytes) {
@@ -254,6 +374,91 @@ pub fn download(folder: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: i
             Outcome::Done
         }
         Err(error) => Outcome::Failed(format!("can't finish the download: {error}")),
+    }
+}
+
+/// How many times a transfer that broke off is tried again before the download is given up (a flaky link resumes where it
+/// stopped), as the Swift helper's own `download-model` did.
+pub const MOST_DROPS: u32 = 20;
+
+/// The wait after the `drops`-th break: 2, 4, 8 … seconds, a minute at most.
+pub fn wait_after(drops: u32) -> Duration {
+    Duration::from_secs((1u64 << drops.min(6)).min(60))
+}
+
+/// Waits `wait`, looking at `stop` every tenth of a second; false when it was set.
+pub fn wait_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
+    let began = std::time::Instant::now();
+    while began.elapsed() < wait {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(wait));
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+/// [`download`], and again after each break of the transfer (up to `MOST_DROPS`), resuming what was fetched. `on_drop` is told
+/// why and for how long it waits; `pause` does the waiting and says false when a stop ended it.
+pub fn download_retrying(
+    folder: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: impl Fn(u64), on_drop: impl Fn(&str, Duration),
+    pause: impl Fn(Duration) -> bool,
+) -> Outcome {
+    let mut drops = 0;
+    loop {
+        match download(folder, fetch, stop, &progress) {
+            Outcome::Dropped(why) => {
+                drops += 1;
+                if drops > MOST_DROPS {
+                    return Outcome::Failed(why);
+                }
+                let wait = wait_after(drops);
+                on_drop(&why, wait);
+                if !pause(wait) {
+                    return Outcome::Stopped;
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The turn to download. One transfer at a time, whichever model: two would share the person's connection and disk for hours
+/// and each take twice as long to be of any use. Held until it is dropped.
+pub struct Turn<'a>(&'a AtomicBool);
+
+impl<'a> Turn<'a> {
+    /// Waits for the turn (looking at `stop` every quarter second) and takes it. `waiting` is called once if it has to wait.
+    /// None when `stop` was set first.
+    pub fn take(busy: &'a AtomicBool, stop: &AtomicBool, waiting: impl FnOnce()) -> Option<Turn<'a>> {
+        let mut waiting = Some(waiting);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return Some(Turn(busy));
+            }
+            if let Some(waiting) = waiting.take() {
+                waiting();
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A transfer the Swift helper left (`<name>.partial`, the same bytes from the start of the same file) becomes the part to
+/// resume, when there is none: the checksum at the end says whether it was right.
+fn adopt_partial(folder: &Path, file: &str) {
+    let (partial, part) = (folder.join(format!("{file}.partial")), folder.join(format!("{file}.part")));
+    if partial.is_file() && !part.exists() {
+        let _ = std::fs::rename(&partial, &part);
     }
 }
 
@@ -358,7 +563,10 @@ fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl
                     break Outcome::Done;
                 }
                 let first = message.lines().next().unwrap_or("").trim();
-                break Outcome::Failed(if first.is_empty() { "the download stopped".into() } else { format!("the download stopped: {first}") });
+                let why = if first.is_empty() { "the download stopped".to_string() } else { format!("the download stopped: {first}") };
+                // What trying again can't change: an address curl won't speak or understand (1, 3), a server that answers
+                // "no" (22: the pinned revision is gone, or the file). The rest (no network, a timeout, a reset) may pass.
+                break if matches!(status.code(), Some(1 | 3 | 22)) { Outcome::Failed(why) } else { Outcome::Dropped(why) };
             }
             Ok(None) => {}
             Err(error) => {
@@ -377,6 +585,14 @@ fn fetch_part(part: &Path, fetch: &Fetch<'_>, stop: &AtomicBool, progress: &impl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_id_finds_its_own_pin() {
+        for pin in &TABLE {
+            assert_eq!(super::pin(pin.id).file, pin.file);
+        }
+        assert_eq!(TABLE.len(), 3);
+    }
 
     /// A scratch folder under the system's temporary folder, removed when the test ends.
     struct Scratch(PathBuf);
@@ -411,17 +627,79 @@ mod tests {
     /// The SHA-256 of "abc": a known answer.
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
+    /// The name a test's model has in its folder.
+    const FILE: &str = "model.gguf";
+
     fn fetch<'a>(url: &'a str, bytes: u64, sha256: &'a str) -> Fetch<'a> {
-        Fetch { url, proto: "=file", bytes, sha256 }
+        Fetch { file: FILE, url, proto: "=file", bytes, sha256 }
+    }
+
+    /// A string literal after `label:` in Swift source, and a number after it.
+    fn swift_text(source: &str, after: &str, label: &str) -> String {
+        let from = source.find(after).unwrap_or_else(|| panic!("{after} not in ModelFiles.swift"));
+        let tail = &source[from..];
+        let at = tail.find(label).unwrap_or_else(|| panic!("{label} not after {after}")) + label.len();
+        let tail = tail[at..].trim_start();
+        let tail = tail.strip_prefix('"').unwrap_or_else(|| panic!("no text after {label}"));
+        tail[..tail.find('"').unwrap()].to_string()
+    }
+
+    fn swift_number(source: &str, after: &str, label: &str) -> u64 {
+        let from = source.find(after).unwrap();
+        let tail = &source[from..];
+        let at = tail.find(label).unwrap() + label.len();
+        tail[at..].trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect::<String>().parse().unwrap()
+    }
+
+    /// The two search halves are the Swift helper's own pins: the same name, size, SHA-256 and address, read from its source,
+    /// so the two can't drift (the Mac app still downloads with Swift's).
+    #[test]
+    fn the_search_halves_are_pinned_exactly_as_the_swift_source_pins_them() {
+        let swift = include_str!("../../../Sources/DigUpKit/ModelFiles.swift");
+        let repository = swift_text(swift, "public static let repository", "=");
+        let revision = swift_text(swift, "public static let revision", "=");
+        for (id, swift_name) in [(Id::Text, "public static let text"), (Id::Media, "public static let media")] {
+            let pin = pin(id);
+            assert_eq!(pin.file, swift_text(swift, swift_name, "name:"), "{id:?} name");
+            assert_eq!(pin.bytes, swift_number(swift, swift_name, "bytes:"), "{id:?} bytes");
+            assert_eq!(pin.sha256, swift_text(swift, swift_name, "sha256:"), "{id:?} sha256");
+            assert_eq!(pin.url(), format!("https://huggingface.co/{repository}/resolve/{revision}/{}", pin.file), "{id:?} address");
+        }
+    }
+
+    /// The descriptions' model keeps the pin it had in `purpose_model.rs`.
+    #[test]
+    fn the_descriptions_model_keeps_its_pin() {
+        let pin = purpose();
+        assert_eq!(
+            pin.url(),
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+        );
+        assert_eq!((pin.file, pin.bytes), ("Qwen3.5-2B-Q4_K_M.gguf", 1_280_835_840));
+        assert_eq!(pin.sha256, "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223");
     }
 
     #[test]
-    fn the_address_is_pinned_to_the_revision_and_the_file() {
-        assert_eq!(
-            url(),
-            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
-        );
-        assert_eq!((BYTES, SHA256.len()), (1_280_835_840, 64));
+    fn every_pin_has_a_whole_sum_a_unique_name_and_a_size_that_is_shown() {
+        for (at, pin) in TABLE.iter().enumerate() {
+            assert_eq!(pin.sha256.len(), 64, "{}", pin.file);
+            assert!(pin.sha256.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)), "{}: lowercase hex", pin.file);
+            assert!(pin.url().starts_with("https://huggingface.co/"), "{}", pin.file);
+            assert!(!pin.title.is_empty() && !pin.enables.is_empty() && !pin.size_shown.is_empty(), "{}", pin.file);
+            assert_eq!(TABLE.iter().filter(|other| other.file == pin.file).count(), 1, "{} twice", pin.file);
+            assert_eq!(Id::from_key(pin.id.key()), Some(pin.id));
+            assert_eq!(TABLE.iter().position(|other| other.id == pin.id), Some(at), "one row each");
+        }
+    }
+
+    /// The size on the page is the file's size, rounded the way the page's other numbers are.
+    #[test]
+    fn the_size_shown_is_the_size_of_the_file() {
+        for pin in &TABLE {
+            let megabytes = pin.bytes as f64 / 1e6;
+            let shown = if megabytes >= 1000.0 { format!("{:.1} GB", megabytes / 1000.0) } else { format!("{megabytes:.0} MB") };
+            assert_eq!(pin.size_shown, shown, "{}", pin.file);
+        }
     }
 
     #[test]
@@ -444,6 +722,17 @@ mod tests {
         assert_eq!(std::fs::read(folder.join(FILE)).unwrap(), b"abc");
         assert!(!folder.join(format!("{FILE}.part")).exists());
         assert_eq!(seen.lock().unwrap().last(), Some(&3));
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_yet_is_made_for_the_first_download() {
+        let _turn = take_turn();
+        let (source, base) = (temp("mk-src"), temp("mk-base"));
+        std::fs::write(source.join("m"), b"abc").unwrap();
+        let folder = base.join("never").join("made");
+        let url = format!("file://{}", source.join("m").display());
+        assert_eq!(download(&folder, &fetch(&url, 3, ABC), &AtomicBool::new(false), |_| {}), Outcome::Done);
+        assert_eq!(std::fs::read(folder.join(FILE)).unwrap(), b"abc");
     }
 
     #[test]
@@ -476,7 +765,7 @@ mod tests {
     fn a_transfer_that_fails_keeps_what_it_has_and_says_so() {
         let folder = temp("fail-to");
         let outcome = download(&folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {});
-        assert!(matches!(outcome, Outcome::Failed(ref why) if why.contains("stopped")), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Dropped(ref why) if why.contains("stopped")), "{outcome:?}");
         assert!(!folder.join(FILE).exists());
     }
 
@@ -485,7 +774,7 @@ mod tests {
         let (source, folder) = (temp("proto-src"), temp("proto-to"));
         std::fs::write(source.join("m"), b"abc").unwrap();
         let url = format!("file://{}", source.join("m").display());
-        let pinned = Fetch { url: &url, proto: "=https", bytes: 3, sha256: ABC };
+        let pinned = Fetch { file: FILE, url: &url, proto: "=https", bytes: 3, sha256: ABC };
         let outcome = download(&folder, &pinned, &AtomicBool::new(false), |_| {});
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
         assert!(!folder.join(FILE).exists());
@@ -503,9 +792,10 @@ mod tests {
     #[test]
     fn present_is_a_file_of_the_right_size() {
         let folder = temp("present");
-        assert!(present(&folder).is_none());
-        std::fs::write(folder.join(FILE), b"short").unwrap();
-        assert!(present(&folder).is_none(), "wrong size");
+        let pin = pin(Id::Purpose);
+        assert!(present(&folder, pin).is_none());
+        std::fs::write(folder.join(pin.file), b"short").unwrap();
+        assert!(present(&folder, pin).is_none(), "wrong size");
     }
 
     #[test]
@@ -670,12 +960,12 @@ mod tests {
         if std::fs::File::open(&file).is_ok() {
             return;
         }
-        let known = std::sync::Mutex::new(None);
+        let known = std::sync::Mutex::new(Vec::new());
         let checked = check_in(&known, &file, ABC, None);
         let outcome = download(&folder, &fetch("file:///unused", 3, ABC), &AtomicBool::new(false), |_| {});
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(checked, Check::Unreadable(_)), "{checked:?}");
-        assert!(known.lock().unwrap().is_none(), "an unreadable file was remembered as bad");
+        assert!(known.lock().unwrap().is_empty(), "an unreadable file was remembered as bad");
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
         assert_eq!(std::fs::read(&file).unwrap(), b"abc", "a file that could not be read was thrown away");
     }
@@ -696,7 +986,7 @@ mod tests {
         let folder = temp("lock-stop");
         let file = folder.join("m");
         std::fs::write(&file, b"abc").unwrap();
-        let known = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let known = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = known.clone();
         // Another check holds the lock (a 1.3 GB file being read) for a while.
         let holder = std::thread::spawn(move || {
@@ -735,5 +1025,97 @@ mod tests {
         let outcome = sha256_of(&file, Some(&stop));
         println!("stopped at {:?} after the flag was set at 100 ms: {outcome:?}", began.elapsed());
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn the_wait_between_tries_doubles_to_a_minute() {
+        let waits: Vec<u64> = (1..=8).map(|drops| wait_after(drops).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    #[test]
+    fn a_transfer_that_keeps_breaking_is_tried_again_and_then_given_up_with_the_reason() {
+        let folder = temp("retry-fail");
+        let (told, paused) = (std::sync::Mutex::new(0u32), std::sync::Mutex::new(Vec::new()));
+        let outcome = download_retrying(
+            &folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {},
+            |why, _| {
+                assert!(why.contains("stopped"), "{why}");
+                *told.lock().unwrap() += 1;
+            },
+            |wait| {
+                paused.lock().unwrap().push(wait);
+                true
+            },
+        );
+        assert!(matches!(outcome, Outcome::Failed(ref why) if why.contains("stopped")), "{outcome:?}");
+        assert_eq!(*told.lock().unwrap(), MOST_DROPS);
+        assert_eq!(paused.lock().unwrap().len(), MOST_DROPS as usize);
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_between_tries_ends_the_download_and_keeps_the_part() {
+        let folder = temp("retry-stop");
+        std::fs::write(folder.join(format!("{FILE}.part")), b"a").unwrap();
+        let outcome = download_retrying(&folder, &fetch("file:///no/such/file", 3, ABC), &AtomicBool::new(false), |_| {}, |_, _| {}, |_| false);
+        assert_eq!(outcome, Outcome::Stopped);
+        assert!(folder.join(format!("{FILE}.part")).exists());
+    }
+
+    #[test]
+    fn a_wait_hears_a_stop_at_once() {
+        let began = std::time::Instant::now();
+        assert!(!wait_unless_stopped(Duration::from_secs(30), &AtomicBool::new(true)));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_partial_the_swift_helper_left_is_resumed_as_the_part() {
+        let (source, folder) = (temp("partial-src"), temp("partial-to"));
+        std::fs::write(source.join("m"), b"abc").unwrap();
+        std::fs::write(folder.join(format!("{FILE}.partial")), b"ab").unwrap();
+        let url = format!("file://{}", source.join("m").display());
+        assert_eq!(download(&folder, &fetch(&url, 3, ABC), &AtomicBool::new(false), |_| {}), Outcome::Done);
+        assert!(!folder.join(format!("{FILE}.partial")).exists(), "taken over, not left beside");
+    }
+
+    #[test]
+    fn what_was_checked_is_remembered_for_each_file_and_the_list_has_a_limit() {
+        let mut known = Checked::new();
+        let now = std::time::SystemTime::now();
+        for number in 0..MOST_CHECKED + 3 {
+            remember(&mut known, Path::new(&format!("/m/{number}")), 1, now, true);
+        }
+        assert_eq!(known.len(), MOST_CHECKED);
+        assert_eq!(remembered(&known, Path::new("/m/0"), 1, now), None, "the oldest went");
+        assert_eq!(remembered(&known, Path::new("/m/10"), 1, now), Some(true));
+        remember(&mut known, Path::new("/m/10"), 1, now, false);
+        assert_eq!(remembered(&known, Path::new("/m/10"), 1, now), Some(false), "one entry per file");
+        assert_eq!(known.len(), MOST_CHECKED);
+    }
+
+    #[test]
+    fn downloads_take_turns_and_a_waiting_one_is_told_to_wait_and_hears_a_stop() {
+        let busy = AtomicBool::new(false);
+        let first = Turn::take(&busy, &AtomicBool::new(false), || panic!("nobody is ahead")).expect("free");
+        let told = std::cell::Cell::new(0);
+        let stopped = AtomicBool::new(true);
+        assert!(Turn::take(&busy, &stopped, || told.set(told.get() + 1)).is_none(), "stopped while another has the turn");
+        drop(first);
+        assert!(Turn::take(&busy, &AtomicBool::new(false), || {}).is_some(), "free again once the first is dropped");
+    }
+
+    #[test]
+    fn a_download_that_waits_for_the_turn_goes_when_the_other_ends() {
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        let first = Turn::take(&busy, &AtomicBool::new(false), || {}).unwrap();
+        let waiting = busy.clone();
+        let told = std::sync::Arc::new(AtomicBool::new(false));
+        let said = told.clone();
+        let second = std::thread::spawn(move || Turn::take(&waiting, &AtomicBool::new(false), || said.store(true, Ordering::SeqCst)).is_some());
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(told.load(Ordering::SeqCst), "it said it was waiting");
+        drop(first);
+        assert!(second.join().unwrap(), "and went on when the first was done");
     }
 }

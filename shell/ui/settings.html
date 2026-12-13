@@ -13,6 +13,7 @@
     <button role="tab" data-tab="folders">Folders</button>
     <button role="tab" data-tab="filters">Filters</button>
     <button role="tab" data-tab="code">Code</button>
+    <button role="tab" data-tab="models">Models</button>
     <button role="tab" data-tab="storage">Storage</button>
   </nav>
   <main class="settings">
@@ -276,15 +277,29 @@
       </div>
     </section>
 
-    <section class="tab" id="storage" role="tabpanel" hidden>
-      <h3>Model</h3>
+    <section class="tab" id="models" role="tabpanel" hidden>
+      <p class="intro">RayDex finds files by the words in them with nothing downloaded. Each model below is a download you
+        choose: it runs on this computer, and nothing is sent anywhere.</p>
+      <p class="note" id="models-summary" role="status"></p>
+      <div class="card list" id="model-rows"></div>
+      <p class="note" id="models-left" role="status" hidden></p>
+      <p class="note problem" id="models-problem" role="alert" hidden></p>
+      <h3>Location</h3>
       <div class="card facts">
-        <div class="fact"><span>EmbeddingGemma 2</span><span>Google · Apache 2.0 · 865 MB</span></div>
-        <div class="fact"><span>Status</span><span id="model-status"></span></div>
+        <div class="fact"><span>Models folder</span><button class="path-button" id="models-path"></button></div>
+      </div>
+      <p class="note" id="models-shared" hidden>These models are shared with DigUp: RayDex reads DigUp's copy. It doesn't
+        download or delete anything there.</p>
+    </section>
+
+    <section class="tab" id="storage" role="tabpanel" hidden>
+      <h3>Models</h3>
+      <div class="card facts">
+        <div class="fact"><span>Search model</span><span id="model-status"></span></div>
         <div class="fact"><span>Location</span><button class="path-button" id="model-path"></button></div>
       </div>
-      <p class="note" id="model-shared" hidden>This model is shared with DigUp: RayDex reads DigUp's copy and doesn't
-        download another.</p>
+      <p class="note" id="model-shared" hidden>The models are shared with DigUp: RayDex reads DigUp's copy and doesn't
+        download another. Choose what to download in the Models tab.</p>
       <h3>Index</h3>
       <div class="card facts">
         <div class="fact"><span>Size on disk</span><span id="index-size"></span></div>
@@ -292,7 +307,7 @@
       </div>
       <h3>Privacy</h3>
       <p class="privacy-text">RayDex reads the folders you choose and keeps what it learns in its index, on this
-        computer. It goes online only to download its model, once, and to check for updates (General), which sends nothing
+        computer. It goes online only to download the models you choose, once each, and to check for updates (General), which sends nothing
         about your files.</p>
       <p class="note"><span id="version"></span> <button class="link inline" id="licenses" hidden>Licenses</button></p>
     </section>
@@ -303,6 +318,7 @@
   <script src="filters-core.js"></script>
   <script src="folders-core.js"></script>
   <script src="describe-core.js"></script>
+  <script src="models-core.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>
