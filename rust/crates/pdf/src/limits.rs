@@ -10,14 +10,15 @@ use std::time::Duration;
 /// for a whole file.
 pub const MAX_PAGES_PER_CALL: usize = 200;
 
-/// The longest side of a rendered page, in pixels: 1400 normally, 2000 for the Arabic re-read. Anything larger is
-/// refused, so one bad argument cannot ask for a gigabyte.
-pub const MAX_RENDER_PIXELS: u32 = 2000;
+/// The longest side of a rendered page, in pixels: 1400 normally, 2000 for the Arabic re-read, and up to 2048 for a
+/// preview (Swift's render op clamps its request to 2048). Anything larger is refused, so one bad argument cannot ask for
+/// a gigabyte.
+pub const MAX_RENDER_PIXELS: u32 = 2048;
 
-/// The most bytes a rendered page may take as the 3-byte RGB it is handed over in: 2000 x 2000 x 3 = 12,000,000 (a US
+/// The most bytes a rendered page may take as the 3-byte RGB it is handed over in: 2048 x 2048 x 3 = 12,582,912 (a US
 /// Letter page at 1400 takes 1082 x 1400 x 3 = 4.5 MB; a square one 5.9 MB). While it renders, PDFium's own 4-byte
-/// bitmap and the 4-byte copy `pdfium-render` makes of it are alive too: 11 bytes a pixel at the peak, so up to 44 MB at
-/// 2000 x 2000. Measured: rendering 120 Letter pages one after the other peaked at 17.7 MB against 4.4 MB for text only.
+/// bitmap and the 4-byte copy `pdfium-render` makes of it are alive too: 11 bytes a pixel at the peak, so up to 46 MB at
+/// 2048 x 2048. Measured: rendering 120 Letter pages one after the other peaked at 17.7 MB against 4.4 MB for text only.
 pub const MAX_BITMAP_BYTES: usize = (MAX_RENDER_PIXELS as usize) * (MAX_RENDER_PIXELS as usize) * 3;
 
 /// The most text kept from one page, in bytes. Swift embeds the first 4000 characters of a page and indexes all of it.
@@ -60,3 +61,12 @@ pub const RENDER_PIXELS: u32 = 1400;
 
 /// The long side for the second reading of a page whose Arabic lost letters (macOS 15 and later).
 pub const ARABIC_RENDER_PIXELS: u32 = 2000;
+
+/// The most bytes of the JPEG of a page picture. A page of text at quality 80 took 5.7 KB at 300 px, 46 KB at 1024 px and 135 KB at 2048 px
+/// (page 5 of the testbed's Sailing log, 2026-12-13, release build). A page that is a photograph at full size is the worst
+/// case, about a tenth of its 12.6 MB of RGB (estimated, not measured). 4 MiB is some thirty times the text page and above
+/// that estimate; a picture that comes out larger is an error, not a truncated file.
+pub const MAX_JPEG_BYTES: usize = 4 << 20;
+
+/// The JPEG quality of a page picture, 1 to 100. 80 keeps small print legible and is about a third the size of 95.
+pub const JPEG_QUALITY: u8 = 80;

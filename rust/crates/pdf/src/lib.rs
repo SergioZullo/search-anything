@@ -11,6 +11,7 @@ mod limits;
 mod ocr;
 mod problem;
 mod range;
+mod render;
 mod types;
 
 use std::fs::File;
@@ -24,6 +25,7 @@ pub use limits::*;
 pub use ocr::{available as ocr_available, text as ocr_text};
 pub use problem::PageTextProblem;
 pub use range::{BIG_PDF_PAGES, MAX_PAGES, PDF_STEP, clamped, later_steps, pages_to_read};
+pub use render::jpeg_of;
 pub use types::{Bitmap, Outcome, Page, Request, Stopped};
 
 /// A loaded PDFium. Cheap to copy around: the library is one per process and every read goes through one lock, so two
@@ -145,10 +147,22 @@ impl PdfReader {
 
     /// Page `number` (from 1) as a picture fitted into a square of `pixels`, for a preview (Swift `renderPage`).
     pub fn render_page(&self, path: &Path, number: usize, pixels: u32) -> Result<Bitmap, PdfError> {
+        let file = File::open(path).map_err(|_| PdfError::cant_open())?;
+        self.render_page_of(file, number, pixels)
+    }
+
+    /// `render_page` on a file that is already open (the PDF reader's render mode is given the document as its standard
+    /// input). Read from its start, closed when the call returns.
+    pub fn render_page_of(
+        &self,
+        file: File,
+        number: usize,
+        pixels: u32,
+    ) -> Result<Bitmap, PdfError> {
         if pixels == 0 || pixels > MAX_RENDER_PIXELS {
             return Err(PdfError::BadRenderSize { pixels });
         }
-        library::with_document(path, |document| {
+        library::with_file(file, |document| {
             let no_page = || PdfError::Unreadable(format!("no page {number}"));
             let index = number
                 .checked_sub(1)

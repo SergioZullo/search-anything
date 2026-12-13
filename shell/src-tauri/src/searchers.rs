@@ -148,14 +148,13 @@ impl Searchers {
                     Engine::Swift => self.swift.ask(request).await,
                 }
             }
-            // A page of a PDF the Rust engine reads has no picture to show: it reads the page's words and renders nothing, and
-            // sending the question to the Swift engine would start its 800 MB searcher for a preview. The panel and the
-            // window take the refusal as "no picture" and show the page's words (the passage) as they do for any hit
-            // without one.
+            // A page of a PDF the Rust engine reads is drawn by the Rust engine (the PDF reader program, one at a time, within
+            // its limits), so the Swift searcher, 800 MB, is not started for a preview. A page that cannot be drawn is an error
+            // here, and the panel and the window show the page's words (the passage) as they do for any hit without a picture.
             "render" if request["kind"] == "pdf" && self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pdf == crate::settings::PdfEngine::Rust => {
-                Err("the Rust engine keeps no pictures of pages".to_string())
+                self.rust.ask(request).await
             }
-            // Pictures, pages and video are the Swift engine's.
+            // Pictures and video, and the pages of PDFs the Swift engine reads, are the Swift engine's.
             "render" => self.swift.ask(request).await,
             "embed_ahead" | "prewarm" if code => self.rust.ask(request).await,
             "embed_ahead" | "prewarm" => {
@@ -338,6 +337,42 @@ mod tests {
         let reply = run(both.ask(question(true))).unwrap();
         assert_eq!(reply["hits"].as_array().map(Vec::len), Some(1));
         assert!(!both.swift.is_running());
+        both.stop();
+    }
+
+    #[test]
+    fn the_picture_of_a_page_of_a_pdf_the_rust_engine_reads_is_asked_of_the_rust_engine_alone() {
+        let both = searchers(stand_in("r", MD, "0", false), stand_in("s", PDF, "0", false), 5);
+        both.folders.lock().unwrap().pdf = crate::settings::PdfEngine::Rust;
+        let reply = run(both.ask(json!({"op": "render", "path": "/a/y.pdf", "kind": "pdf", "loc": 3, "pixels": 1024}))).unwrap();
+        assert_eq!(reply["op"], "render");
+        assert!(both.rust.is_running() && !both.swift.is_running(), "a Rust PDF's preview must not start the Swift engine");
+        both.stop();
+    }
+
+    #[test]
+    fn the_picture_of_a_page_of_a_pdf_the_swift_engine_reads_is_asked_of_the_swift_engine() {
+        let both = searchers(stand_in("r", MD, "0", false), stand_in("s", PDF, "0", false), 5);
+        let reply = run(both.ask(json!({"op": "render", "path": "/a/y.pdf", "kind": "pdf", "loc": 3, "pixels": 1024}))).unwrap();
+        assert_eq!(reply["op"], "render");
+        assert!(both.swift.is_running() && !both.rust.is_running());
+        both.stop();
+    }
+
+    #[test]
+    fn a_picture_the_rust_engine_cannot_make_is_an_error_and_not_an_empty_answer() {
+        let both = searchers(stand_in("r", MD, "0", true), stand_in("s", PDF, "0", false), 5);
+        both.folders.lock().unwrap().pdf = crate::settings::PdfEngine::Rust;
+        assert!(run(both.ask(json!({"op": "render", "path": "/a/y.pdf", "kind": "pdf", "loc": 3}))).is_err());
+        both.stop();
+    }
+
+    #[test]
+    fn a_picture_of_a_video_is_asked_of_the_swift_engine_whoever_reads_pdfs() {
+        let both = searchers(stand_in("r", MD, "0", false), stand_in("s", PDF, "0", false), 5);
+        both.folders.lock().unwrap().pdf = crate::settings::PdfEngine::Rust;
+        run(both.ask(json!({"op": "render", "path": "/a/v.mp4", "kind": "video", "loc": 3}))).unwrap();
+        assert!(both.swift.is_running() && !both.rust.is_running());
         both.stop();
     }
 

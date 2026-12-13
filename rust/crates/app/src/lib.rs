@@ -17,6 +17,7 @@ pub mod indexer;
 pub mod lines;
 pub mod meaning;
 pub mod oneshot;
+pub mod pictures;
 pub mod purpose;
 pub mod read;
 pub mod search;

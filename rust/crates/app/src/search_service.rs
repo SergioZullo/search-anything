@@ -8,14 +8,17 @@
 //! - `embed_ahead` `{q, code}`, `text` `{segment}`, `reload`, `folders`, `prewarm`, `status`, `summaries`, `quit`.
 //!
 //! The model loads at the first query (or `prewarm`) and goes after `encoder_idle`; the process ends after `idle`
-//! without a request, so its memory is back with the system. Left out: `render` (pictures, pages and video are not
-//! indexed by this engine).
+//! without a request, so its memory is back with the system. `render` `{path, kind: "pdf", loc, pixels}` is a PDF page's
+//! picture, made by the PDF reader and answered as `{image: <path of a JPEG in <index>/previews>}` (`pictures`); the other
+//! kinds (images and video) are the Swift engine's.
 
+use crate::docworker::Config;
 use crate::emit::{Sink, event};
 use crate::encoder::{Encoder, EncoderSource};
 use crate::error::{Error, Result};
 use crate::identity::Side;
 use crate::index_view::IndexView;
+use crate::pictures::Pictures;
 use crate::search::{Found, Hit, PURPOSE_TOP, Query, Searcher};
 use engine::query::{code_query, prompts};
 use serde_json::{Map, Value, json};
@@ -116,6 +119,7 @@ pub struct SearchService<S: EncoderSource> {
     types: Vec<String>,
     sink: Arc<dyn Sink>,
     clock: Box<dyn Fn() -> Instant + Send>,
+    pictures: Pictures,
 }
 
 fn is_inside(path: &str, folder: &str) -> bool {
@@ -140,7 +144,6 @@ impl<S: EncoderSource> SearchService<S> {
     pub fn new(options: Options, source: S, sink: Arc<dyn Sink>) -> Result<SearchService<S>> {
         let now = Instant::now();
         let mut service = SearchService {
-            options,
             source,
             encoder: None,
             state: EncoderState::Stopped,
@@ -155,6 +158,8 @@ impl<S: EncoderSource> SearchService<S> {
             types: Vec::new(),
             sink,
             clock: Box::new(Instant::now),
+            pictures: Pictures::new(options.index.join("previews"), Config::this_program()),
+            options,
         };
         service.open_searcher();
         Ok(service)
@@ -165,6 +170,12 @@ impl<S: EncoderSource> SearchService<S> {
         self.last = clock();
         self.last_query = self.last;
         self.clock = clock;
+        self
+    }
+
+    /// For tests: the PDF reader (and the limits it is held to) that makes the pictures.
+    pub fn with_pdf_reader(mut self, reader: Config) -> Self {
+        self.pictures = self.pictures.with_reader(reader);
         self
     }
 
@@ -666,6 +677,18 @@ impl<S: EncoderSource> SearchService<S> {
         })
     }
 
+    /// A PDF page's picture. Only a file in the folders searched is read, when those are known.
+    fn render(&mut self, request: &Value) -> Result<Value> {
+        if let (Some(path), Some(roots)) = (request["path"].as_str(), &self.roots)
+            && !is_searched(path, roots, &self.skipped)
+        {
+            return Err(Error::Usage(
+                "that file is not in the folders searched".into(),
+            ));
+        }
+        Ok(json!({"image": self.pictures.of(request)?}))
+    }
+
     /// One request. `Ok(None)` is `quit`.
     pub fn handle(&mut self, request: &Value) -> Result<Option<Value>> {
         let op = request["op"].as_str().unwrap_or("");
@@ -731,6 +754,7 @@ impl<S: EncoderSource> SearchService<S> {
                 json!({"ok": true, "encoder": self.state.name(), "vectors": vectors})
             }
             "status" => self.status()?,
+            "render" => self.render(request)?,
             "quit" => return Ok(None),
             "too_long" => return Err(Error::Usage("the request was longer than 1 MB".into())),
             QUEUE_FULL_OP => {

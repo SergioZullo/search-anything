@@ -17,6 +17,10 @@ pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfi
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 thiserror = "2"
+# The picture of a page for a preview, as JPEG (`render.rs`). Pure Rust, no dependencies of its own, no `unsafe` in the
+# build we use (its SIMD code is behind the `simd` feature, which is off). `png` would be larger for a page of text and
+# the preview wants a small file; `image` brings a dozen decoders the app has no use for.
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

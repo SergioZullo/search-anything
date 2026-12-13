@@ -35,6 +35,10 @@
 //! together, in one commit, so a file is never half stored; what a later step that fails costs is in `Indexer::read_pdf`.
 //! Without the reader program a PDF waits ([`Config::pdf_reader`]).
 //!
+//! The same reader draws a page for a preview: `search-anything-pdf render <milliseconds> <pdfium> <page> <pixels>`, answered
+//! as one frame tagged `J` that holds a JPEG ([`run_render`]), held to [`RENDER_MEMORY_CAP`], [`RENDER_CPU`] and
+//! [`RENDER_WALL`], one at a time, at most [`MAX_RENDER_BYTES`] of picture.
+//!
 //! Every queue and buffer here has a size written beside it: the file (never held by the parent; the worker's buffer is
 //! 64 KiB, and the zip reader's own limits hold what it takes), the frame (a header of 5 bytes, then a body of at most
 //! [`MAX_TEXT_BYTES`], or [`MAX_ERROR_BYTES`] for an error, in one `Vec` of exactly that length, read by one thread),
@@ -128,7 +132,7 @@ pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
 /// The most memory a PDF's worker may use. A scan read by Apple Vision peaked at 85 MB (`/usr/bin/time -l`, 2026-12-13,
 /// the one-page Scan of the testbed, release build; Vision is most of it) and a worker that renders a page at the
-/// 2000-pixel limit holds up to 44 MB of bitmaps besides (`pdf::MAX_BITMAP_BYTES`): 256 MiB is well above both.
+/// 2048-pixel limit holds up to 46 MB of bitmaps besides (`pdf::MAX_BITMAP_BYTES`): 256 MiB is well above both.
 ///
 /// It is also what fits the whole process under its 400 MB limit, which an earlier 320 MiB did not: while the worker
 /// lives the process holds its own use (66 MB at most with the encoder let go, measured on the text bomb 2026-12-13),
@@ -166,7 +170,7 @@ pub fn pdf_memory_cap(limit_bytes: u64, own_bytes: Option<u64>) -> u64 {
     }
 }
 
-/// What a PDF worker needs beside the file: rendered pages (the largest, 2000 pixels, takes 44 MB at its peak). Vision
+/// What a PDF worker needs beside the file: rendered pages (the largest, 2048 pixels, takes 46 MB at its peak). Vision
 /// is added where it exists ([`VISION_NEED`]).
 const PDF_RENDER_NEED: u64 = 48 << 20;
 
@@ -601,6 +605,7 @@ fn hear(mut from: impl Read) -> Option<Heard> {
     let most = match head[0] {
         b'E' => MAX_ERROR_BYTES,
         b'P' => MAX_PDF_FRAME_BYTES,
+        b'J' => MAX_RENDER_BYTES,
         _ => MAX_TEXT_BYTES,
     };
     if len > most {
@@ -803,6 +808,111 @@ pub fn run_pdf(
         Supervised::Verdict(Outcome::Stopped) => PdfOutcome::Stopped,
         Supervised::Verdict(Outcome::Text(_)) => PdfOutcome::Failed(STOPPED_WORDS.into()),
     }
+}
+
+// ----- A page's picture ------------------------------------------------------------------------------------------
+
+/// The most bytes of the JPEG of a page the reader hands over (`pdf::MAX_JPEG_BYTES`; a test holds the two together). The
+/// reader refuses to make a larger one, and this side refuses to hear one.
+pub const MAX_RENDER_BYTES: usize = 4 << 20;
+
+/// The sides a picture may be asked at: Swift's render op clamps to 32 and 2048 (`SearchService.render`).
+pub const RENDER_PIXELS_MIN: u32 = 32;
+/// See [`RENDER_PIXELS_MIN`]; `pdf::MAX_RENDER_PIXELS`.
+pub const RENDER_PIXELS_MAX: u32 = 2048;
+
+/// The most memory the reader may use to render one page. A page at 2048 pixels holds up to 46 MB of bitmaps (PDFium's
+/// 4-byte bitmap, the copy `pdfium-render` makes of it and the 3-byte RGB) plus the library and the JPEG encoder; a Letter
+/// page measured 11 MB of peak footprint at 1024 pixels and 31 MB at 2048 (2026-12-13, release build; `rust/DECISIONS.md`),
+/// so a square page at 2048 is some 55 MB. 160 MiB is about three times that. A page that takes PDFium gigabytes to parse
+/// (the audit's text bomb) is killed by this cap, 0.25 s after it is started (measured, test).
+pub const RENDER_MEMORY_CAP: u64 = 160 << 20;
+
+/// The most processor time one render may use. A page renders in milliseconds to a second (measured, DECISIONS.md); a page
+/// that PDFium takes longer for is not one a preview waits for.
+pub const RENDER_CPU: Duration = Duration::from_secs(10);
+
+/// The most time one render may take by the clock, the reader's own deadline being this and 5 s more. The search service
+/// answers one question at a time, so this is also the longest a search can wait behind a preview.
+pub const RENDER_WALL: Duration = Duration::from_secs(15);
+
+/// The renders running at once, in this process: one. A preview is asked for as a person scrolls, and a second PDFium
+/// would be a second 46 MB bitmap and a second processor; the next waits its turn.
+static RENDERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The picture of page `page` (from 1) of `input`, the open PDF, as a JPEG of the long side `pixels` (at most
+/// [`RENDER_PIXELS_MAX`]), made by the PDF reader in a worker held to [`RENDER_MEMORY_CAP`], [`RENDER_CPU`] and
+/// [`RENDER_WALL`] (`memory` lowers the first, as for [`run_pdf`]). The words of the error are the reader's, or say which limit it passed.
+pub fn run_render(
+    config: &Config,
+    input: std::fs::File,
+    pdfium: &std::path::Path,
+    page: u32,
+    pixels: u32,
+    memory: u64,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    if !(RENDER_PIXELS_MIN..=RENDER_PIXELS_MAX).contains(&pixels) {
+        return Err(format!(
+            "a picture of {pixels} pixels is not between {RENDER_PIXELS_MIN} and {RENDER_PIXELS_MAX}"
+        ));
+    }
+    if !config.pdf_reader.is_file() {
+        return Err(format!(
+            "the PDF reader is not installed ({})",
+            config.pdf_reader.display()
+        ));
+    }
+    // The limits of the worker's own configuration count when they are stricter (a test's), never when they are looser.
+    let config = Config {
+        cpu: config.cpu.min(RENDER_CPU),
+        wall: config.wall.min(RENDER_WALL),
+        ..config.clone()
+    };
+    let before = ["render".to_owned()];
+    let after = [
+        pdfium.display().to_string(),
+        page.to_string(),
+        pixels.to_string(),
+    ];
+    // A poisoned lock held nothing that matters: it only keeps two renders apart.
+    let _one_at_a_time = RENDERING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match supervise(
+        &config,
+        &Launch {
+            program: &config.pdf_reader,
+            before: &before,
+            after: &after,
+        },
+        input,
+        memory.min(RENDER_MEMORY_CAP),
+        RENDER_MEMORY_CAP,
+        PDF_POLL,
+        cancel,
+    ) {
+        Supervised::Frame(b'J', body) if !body.is_empty() => Ok(body),
+        Supervised::Frame(tag, body) => match decode(tag, body) {
+            Some(Outcome::Failed(words)) => Err(words),
+            _ => Err(STOPPED_WORDS.into()),
+        },
+        Supervised::Verdict(Outcome::Failed(words) | Outcome::Later(words)) => Err(words),
+        Supervised::Verdict(Outcome::Stopped | Outcome::Text(_)) => Err(STOPPED_WORDS.into()),
+    }
+}
+
+/// The reader's answer for a rendered page: one frame tagged `J` whose body is the JPEG, or an error frame when it is
+/// larger than [`MAX_RENDER_BYTES`]. The PDF reader (`search-anything-pdf render`) writes it.
+pub fn render_frame(jpeg: &[u8]) -> Vec<u8> {
+    if jpeg.is_empty() || jpeg.len() > MAX_RENDER_BYTES {
+        return error_frame("unreadable: the page's picture is too large");
+    }
+    let mut out = Vec::with_capacity(HEAD + jpeg.len());
+    out.push(b'J');
+    out.extend_from_slice(&u32::try_from(jpeg.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(jpeg);
+    out
 }
 
 const NO_NEXT: u32 = u32::MAX;
@@ -1231,6 +1341,8 @@ mod tests {
         assert_eq!(PDF_MAX_PAGES, pdf::MAX_PAGES);
         assert_eq!(PDF_CALL_TEXT_BYTES, pdf::MAX_CALL_TEXT_BYTES);
         assert_eq!(PDF_PAGE_TEXT_BYTES, pdf::MAX_PAGE_TEXT_BYTES);
+        assert_eq!(MAX_RENDER_BYTES, pdf::MAX_JPEG_BYTES);
+        assert_eq!(RENDER_PIXELS_MAX, pdf::MAX_RENDER_PIXELS);
         assert_eq!(vision_available(), pdf::ocr_available());
         assert_eq!(
             std::ffi::OsString::from(PDFIUM_FILE),
