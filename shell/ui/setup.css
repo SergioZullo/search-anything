@@ -109,6 +109,9 @@ button.primary:disabled { opacity: 0.45; }
 button.link { background: none; border: 0; color: var(--lens); padding: 10px 2px 0; }
 
 .note { font-size: 11px; color: var(--secondary); margin-top: 18px; }
+.add-row { display: flex; gap: 16px; }
+.note.tight { margin-top: 6px; }
+#code-folders h3 { margin-top: 18px; }
 
 .keys { display: flex; gap: 6px; margin: 8px 0 4px; }
 .key {
